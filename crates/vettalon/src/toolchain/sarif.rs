@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::report::{ReportFinding, ToolchainReport};
 use crate::audit::schema::Severity;
 
-/// `(id, name, short description)` for every rule in `tc-rules-2`.
+/// `(id, name, short description)` for every rule in `tc-rules-3`.
 pub const RULES: &[(&str, &str, &str)] = &[
     (
         "TC001",
@@ -74,6 +74,11 @@ pub const RULES: &[(&str, &str, &str)] = &[
         "Downloads content over the skill's own instruction files",
     ),
     (
+        "TC014",
+        "implicit-template-payload",
+        "Implicit execution payload in a reusable documentation template",
+    ),
+    (
         "MC001",
         "unpinned-launcher-package",
         "npx/bunx/pnpm dlx/uvx/pipx run without an exact version",
@@ -104,6 +109,11 @@ pub const RULES: &[(&str, &str, &str)] = &[
         "npm package spec that is not a valid name[@version]; not looked up",
     ),
     (
+        "MC007",
+        "mcp-server-shadowing",
+        "MCP server name collides across definitions within the same agent",
+    ),
+    (
         "PN001",
         "changed-since-pin",
         "Item content differs from its pin",
@@ -113,6 +123,26 @@ pub const RULES: &[(&str, &str, &str)] = &[
         "PN003",
         "pinned-item-missing",
         "Pinned item no longer discovered",
+    ),
+    (
+        "PN004",
+        "capability-escalation-since-pin",
+        "Changed item adds a high-risk capability since its pin",
+    ),
+    (
+        "CF001",
+        "capability-flow-exfiltration",
+        "A credential-reading item can compose with a network egress item",
+    ),
+    (
+        "CF002",
+        "capability-flow-lethal-trifecta",
+        "Combined untrusted input, private data access and execution or network egress",
+    ),
+    (
+        "CF003",
+        "capability-flow-privilege-chain",
+        "An untrusted input item can compose with a persistence writer",
     ),
 ];
 
@@ -206,6 +236,10 @@ mod tests {
         let mut ids: Vec<&str> = RULES.iter().map(|r| r.0).collect();
         ids.sort();
         ids.dedup();
+        assert_eq!(ids.len(), 28);
         assert_eq!(ids.len(), RULES.len());
+        for rule in ["TC014", "MC007", "CF001", "CF002", "CF003", "PN004"] {
+            assert!(ids.contains(&rule));
+        }
     }
 }

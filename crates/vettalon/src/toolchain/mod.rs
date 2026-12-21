@@ -19,8 +19,10 @@ use sha2::{Digest, Sha256};
 
 use crate::audit::schema::Severity;
 
+pub mod capabilities;
 mod cli;
 pub mod content;
+mod ddipe;
 pub mod discover;
 pub mod mcp;
 mod npm;
@@ -36,7 +38,7 @@ pub use cli::{AuditOptions, Format, cmd_audit, cmd_pin, cmd_pins, parse_fail_on}
 pub const EXIT_INCOMPLETE: i32 = 2;
 
 /// Version of the static rule set; recorded in every report.
-pub const RULES_VERSION: &str = "tc-rules-2";
+pub const RULES_VERSION: &str = "tc-rules-3";
 /// JSON schema id of the audit report.
 pub const SCHEMA: &str = "vettalon.toolchain/1";
 /// Hidden override of the user's home directory (tests only).

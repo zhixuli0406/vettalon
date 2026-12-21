@@ -9,6 +9,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use super::capabilities::{
+    Capability, analyze_capability_flows, capability_strings, extract_item_capabilities,
+};
 use super::discover::{Discovered, Discovery, discover};
 use super::npm::{self, NpmSpec, NpmUse};
 use super::pins::{self, PinRecord, PinStore};
@@ -68,6 +71,7 @@ pub struct AuditOptions {
 /// Discovery plus every rule except the pin rules.
 struct Analysis {
     disc: Discovery,
+    capabilities: Vec<Vec<Capability>>,
     /// `(item index, finding)`.
     findings: Vec<(usize, RawFinding)>,
     incomplete: Vec<String>,
@@ -126,8 +130,11 @@ async fn analyze(
     let disc = discover(sel, max_file_bytes, display);
     let mut findings = Vec::new();
     let mut uses = Vec::new();
+    let mut capabilities = Vec::with_capacity(disc.items.len());
     for (i, item) in disc.items.iter().enumerate() {
-        findings.extend(item_findings(item).into_iter().map(|f| (i, f)));
+        let local = item_findings(item);
+        capabilities.push(extract_item_capabilities(item, &local));
+        findings.extend(local.into_iter().map(|f| (i, f)));
         for s in &item.mcp {
             match npm::npm_package(&s.entry) {
                 Some(NpmSpec::Package { name, version }) => uses.push(NpmUse {
@@ -147,6 +154,7 @@ async fn analyze(
     let mal_dir = crate::util::vettalon_home().join("mal-index");
     let mc002 = npm::check(&uses, online, &mal_dir).await;
     findings.extend(mc002.findings);
+    findings.extend(mcp::shadowing(&disc.items));
     let mut incomplete = disc.incomplete.clone();
     incomplete.extend(mc002.incomplete);
     for item in &disc.items {
@@ -155,6 +163,7 @@ async fn analyze(
     incomplete.dedup();
     Analysis {
         disc,
+        capabilities,
         findings,
         incomplete,
     }
@@ -222,22 +231,46 @@ fn pn001(item: &Discovered, pin: &PinRecord) -> RawFinding {
     )
 }
 
-/// Pin state of an item and its PN001 / PN002 finding, if any.
-fn pin_state(item: &Discovered, store: &PinStore, project: &str) -> (PinState, Option<RawFinding>) {
+/// Pin state and findings from a single lookup of the item's baseline.
+fn pin_state(
+    item: &Discovered,
+    store: &PinStore,
+    project: &str,
+    capabilities: &[Capability],
+) -> (PinState, [Option<RawFinding>; 2]) {
     let key = project_key(item, project);
     match store.find(&item.id, key.as_deref()) {
-        Some(pin) if pin.hash == item.hash => (PinState::Match, None),
-        Some(pin) => (PinState::Changed, Some(pn001(item, pin))),
+        Some(pin) if pin.hash == item.hash => (PinState::Match, [None, None]),
+        Some(pin) => {
+            let added = pin.added_high_risk(capabilities);
+            let escalation = (!added.is_empty()).then(|| {
+                RawFinding::new(
+                    "PN004",
+                    Severity::High,
+                    Some(&item.path),
+                    None,
+                    &format!(
+                        "high-risk capabilities added since pin: {}",
+                        added.join(", ")
+                    ),
+                    "",
+                )
+            });
+            (PinState::Changed, [Some(pn001(item, pin)), escalation])
+        }
         None => (
             PinState::Unpinned,
-            Some(RawFinding::new(
-                "PN002",
-                Severity::Info,
-                Some(item.path.as_path()),
+            [
+                Some(RawFinding::new(
+                    "PN002",
+                    Severity::Info,
+                    Some(item.path.as_path()),
+                    None,
+                    "not pinned (record it with `vettalon toolchain pin`)",
+                    "",
+                )),
                 None,
-                "not pinned (record it with `vettalon toolchain pin`)",
-                "",
-            )),
+            ],
         ),
     }
 }
@@ -259,10 +292,8 @@ fn build_report(
     let mut raw: Vec<(usize, RawFinding)> = a.findings;
     let mut items = Vec::new();
     for (i, item) in a.disc.items.iter().enumerate() {
-        let (pin, f) = pin_state(item, store, &project);
-        if let Some(f) = f {
-            raw.push((i, f));
-        }
+        let (pin, findings) = pin_state(item, store, &project, &a.capabilities[i]);
+        raw.extend(findings.into_iter().flatten().map(|finding| (i, finding)));
         items.push(ReportItem {
             id: item.id.clone(),
             agent: item.agent,
@@ -278,6 +309,7 @@ fn build_report(
             },
             complete: item.incomplete.is_empty(),
             incomplete_reasons: item.incomplete.clone(),
+            capabilities: capability_strings(&a.capabilities[i]),
         });
     }
     raw.sort_by(|(ia, fa), (ib, fb)| {
@@ -336,6 +368,20 @@ fn build_report(
             push(&clean_text(&pin.id), f, Some(clean_text(&pin.path)));
         }
     }
+    let graph = analyze_capability_flows(&a.disc.items, &a.capabilities);
+    for chain in &graph.chains {
+        let item = format!("{}:composition", chain.agent.as_str());
+        findings.push(ReportFinding {
+            id: format!("{}:{item}:1", chain.rule),
+            rule: chain.rule.clone(),
+            severity: chain.severity,
+            item,
+            file: None,
+            line: None,
+            message: super::message(&chain.summary),
+            excerpt: String::new(),
+        });
+    }
     let summary = ReportSummary {
         items: items.len(),
         findings_by_severity: severity_counts(&findings),
@@ -355,6 +401,7 @@ fn build_report(
         online,
         items,
         findings,
+        capability_graph: (!graph.nodes.is_empty()).then_some(graph),
         summary,
     }
 }
@@ -518,6 +565,7 @@ pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32
             hash: it.hash.clone(),
             pinned_at: now.clone(),
             files: it.files.clone(),
+            capabilities: Some(capability_strings(&a.capabilities[i])),
         });
     }
     if let Err(e) = pins::save(&dir, &store) {
@@ -678,6 +726,7 @@ mod tests {
             online: false,
             items: vec![],
             findings: vec![],
+            capability_graph: None,
             summary: ReportSummary {
                 items: 0,
                 findings_by_severity: Default::default(),

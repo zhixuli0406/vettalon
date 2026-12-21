@@ -301,7 +301,7 @@ vettalon toolchain pin                        # record the current hashes (refus
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-Commands, discovery locations, rules (TC001–TC013, MC001–MC006, PN001–PN003) and the report schema: [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md).
+The `tc-rules-3` audit checks cross-item capability flows, implicit payloads in reusable templates, MCP name shadowing, and high-risk capability escalation since a pin. See the commands, rule catalog, and report schema in [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md).
 
 Offline (air-gapped) deployment: [docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md).
 

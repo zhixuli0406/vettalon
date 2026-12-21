@@ -1,9 +1,10 @@
 //! MCP server entries: redaction, canonical hash and rules MC001, MC003,
-//! MC004, MC005 (MC002 lives in [`super::npm`]).
+//! MC004, MC005, MC007 (MC002 lives in [`super::npm`]).
 //!
 //! An entry holds raw config values, secrets included, so it has no
 //! `Debug`/`Serialize`: everything that leaves this module is redacted.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -11,9 +12,10 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::content::FileRecord;
+use super::discover::{Discovered, McpSite};
 use super::{
-    RawFinding, URL_REDACTED, clean_text, is_secret_name, is_secret_shaped, keyed_hex,
-    redact_url_with, redacted, rules, sha256_hex,
+    Agent, Kind, RawFinding, Scope, URL_REDACTED, clean_text, is_secret_name, is_secret_shaped,
+    keyed_hex, redact_url_with, redacted, rules, sha256_hex,
 };
 use crate::audit::schema::Severity;
 
@@ -76,6 +78,48 @@ impl McpEntry {
 
     pub fn url(&self) -> Option<&str> {
         self.raw.get("url").and_then(Value::as_str)
+    }
+
+    /// Inspect raw arguments for endpoints without exposing them in findings.
+    pub(super) fn has_remote_stdio_arg(&self, args: &[String]) -> bool {
+        self.command().is_some()
+            && args
+                .iter()
+                .any(|arg| super::capabilities::has_remote_url(arg))
+    }
+
+    pub(super) fn has_secret_key(&self, args: &[String]) -> bool {
+        let secret_key = |key: &str| {
+            let key = key
+                .trim()
+                .trim_start_matches('-')
+                .replace('-', "_")
+                .to_ascii_uppercase();
+            matches!(
+                key.as_str(),
+                "TOKEN"
+                    | "SECRET"
+                    | "API_KEY"
+                    | "PASSWORD"
+                    | "CREDENTIAL"
+                    | "AWS_ACCESS_KEY"
+                    | "AWS_ACCESS_KEY_ID"
+            ) || ["_TOKEN", "_SECRET", "_API_KEY", "_PASSWORD", "_CREDENTIAL"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
+        };
+        self.raw
+            .get("env")
+            .and_then(Value::as_object)
+            .is_some_and(|env| env.keys().any(|key| secret_key(key)))
+            || args.iter().any(|arg| {
+                let key = arg.split('=').next().unwrap_or_default();
+                secret_key(
+                    key.trim_start_matches(['$', '{'])
+                        .trim_start_matches("env:")
+                        .trim_end_matches('}'),
+                )
+            })
     }
 
     fn redacted_value(&self, mode: Redact) -> Value {
@@ -355,7 +399,7 @@ fn after_subcommand<'a>(args: &'a [String], words: &[&str]) -> Option<&'a [Strin
         .then(|| &args[pos + 1..])
 }
 
-fn base_name(command: &str) -> String {
+pub(super) fn base_name(command: &str) -> String {
     let base = command
         .rsplit(['/', '\\'])
         .next()
@@ -521,7 +565,7 @@ fn mc001(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFi
     }
 }
 
-fn loopback(host: &str) -> bool {
+pub(super) fn loopback(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     h.eq_ignore_ascii_case("localhost")
         || h.to_ascii_lowercase().ends_with(".localhost")
@@ -628,6 +672,98 @@ fn mc005(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFi
             &entry.display_command_line().unwrap_or_default(),
         ));
     }
+}
+
+/// Compare effective names per agent and only expose item IDs in diagnostics.
+pub(super) fn shadowing(items: &[Discovered]) -> Vec<(usize, RawFinding)> {
+    struct Definition<'a> {
+        index: usize,
+        item: &'a Discovered,
+        site: &'a McpSite,
+        hash: String,
+    }
+    let mut groups: BTreeMap<(Agent, String), Vec<Definition<'_>>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        for site in &item.mcp {
+            let name = site.entry.name.trim().to_ascii_lowercase();
+            groups
+                .entry((item.agent, name))
+                .or_default()
+                .push(Definition {
+                    index,
+                    item,
+                    site,
+                    hash: site.entry.hash(),
+                });
+        }
+    }
+    let mut out = Vec::new();
+    for definitions in groups.values_mut().filter(|group| group.len() > 1) {
+        definitions.sort_by(|a, b| {
+            a.item
+                .id
+                .cmp(&b.item.id)
+                .then(a.site.file.cmp(&b.site.file))
+                .then(a.site.line.cmp(&b.site.line))
+                .then(a.hash.cmp(&b.hash))
+        });
+        let users = definitions
+            .iter()
+            .filter(|def| def.item.scope == Scope::User);
+        let standalone = users.clone().filter(|def| def.item.kind != Kind::Plugin);
+        let user_base = users.clone().next();
+        let user_conflict =
+            user_base.and_then(|first| users.clone().find(|def| def.hash != first.hash));
+        let standalone_base = standalone.clone().next();
+        let standalone_conflict =
+            standalone_base.and_then(|first| standalone.clone().find(|def| def.hash != first.hash));
+        let mut first_by_scope = BTreeMap::new();
+        for def in definitions.iter() {
+            let first = first_by_scope.entry(def.item.scope).or_insert(def);
+            let (base, conflict) = if def.item.scope == Scope::Project {
+                (user_base, user_conflict)
+            } else if def.item.kind == Kind::Plugin {
+                (standalone_base, standalone_conflict)
+            } else {
+                (None, None)
+            };
+            let shadow = base.map(|base| {
+                if base.hash == def.hash {
+                    conflict.unwrap_or(base)
+                } else {
+                    base
+                }
+            });
+            let (other, severity, action) = if let Some(other) = shadow {
+                let level = if other.hash == def.hash {
+                    Severity::Medium
+                } else {
+                    Severity::High
+                };
+                (other, level, "shadows")
+            } else if first.hash != def.hash {
+                (*first, Severity::Medium, "conflicts with")
+            } else {
+                continue;
+            };
+            out.push((
+                def.index,
+                RawFinding::new(
+                    "MC007",
+                    severity,
+                    Some(&def.site.file),
+                    def.site.line,
+                    &format!(
+                        "MCP definition {action} {} ({} scope)",
+                        other.item.id,
+                        other.item.scope.as_str()
+                    ),
+                    "",
+                ),
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

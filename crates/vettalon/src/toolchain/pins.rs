@@ -49,9 +49,29 @@ pub struct PinRecord {
     pub pinned_at: String,
     /// Per-file (skills, plugins) or per-field (MCP) hashes.
     pub files: Vec<FileRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 impl PinRecord {
+    pub(super) fn added_high_risk(
+        &self,
+        current: &[super::capabilities::Capability],
+    ) -> Vec<&'static str> {
+        let Some(pinned) = &self.capabilities else {
+            return Vec::new();
+        };
+        let mut added: Vec<_> = current
+            .iter()
+            .copied()
+            .filter(|cap| cap.is_high_risk())
+            .map(super::capabilities::Capability::as_str)
+            .filter(|name| !pinned.iter().any(|old| old == name))
+            .collect();
+        added.sort_unstable();
+        added
+    }
+
     pub fn matches(&self, id: &str, project: Option<&str>) -> bool {
         self.id == id && self.project.as_deref() == project
     }
@@ -354,8 +374,7 @@ fn valid_file_hash(h: &str) -> bool {
     is_hex64(h) || h.strip_prefix("hmac:").is_some_and(is_hex64)
 }
 
-/// Schema check of every pin: hashes, RFC 3339 timestamps, and ids / paths
-/// without control or invisible characters.
+/// Check pin hashes, RFC 3339 timestamps, and plain-text metadata.
 fn validate(store: &PinStore, path: &Path) -> Result<(), String> {
     for (i, p) in store.pins.iter().enumerate() {
         let what = if p.id.is_empty() || !plain_text(&p.id) {
@@ -374,6 +393,12 @@ fn validate(store: &PinStore, path: &Path) -> Result<(), String> {
             .any(|f| !plain_text(&f.rel) || !valid_file_hash(&f.sha256))
         {
             Some("file record")
+        } else if p
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.iter().any(|cap| cap.is_empty() || !plain_text(cap)))
+        {
+            Some("capabilities")
         } else {
             None
         };
@@ -534,11 +559,27 @@ mod tests {
             path: "~/.claude/skills/x".into(),
             hash: format!("sha256:{}", "0".repeat(64)),
             pinned_at: "2026-11-08T00:00:00Z".into(),
+            capabilities: None,
             files: vec![FileRecord {
                 rel: "SKILL.md".into(),
                 sha256: "a".repeat(64),
             }],
         }
+    }
+
+    #[test]
+    fn legacy_and_empty_capability_baselines_differ() {
+        use super::super::capabilities::Capability;
+
+        let pin = rec("claude:skill:user:x");
+        let mut wire = serde_json::to_value(&pin).unwrap();
+        assert!(wire.get("capabilities").is_none());
+        let legacy: PinRecord = serde_json::from_value(wire.clone()).unwrap();
+        let current = [Capability::PrivateDataRead, Capability::CodeExec];
+        assert!(legacy.added_high_risk(&current).is_empty());
+        wire["capabilities"] = serde_json::json!([]);
+        let pinned: PinRecord = serde_json::from_value(wire).unwrap();
+        assert_eq!(pinned.added_high_risk(&current), ["code_exec"]);
     }
 
     /// Replace pins.json with `bytes` and a matching sidecar.
@@ -764,6 +805,20 @@ mod tests {
         };
         write_raw(&dir, &serde_json::to_vec(&store).unwrap());
         assert!(load(&dir).is_ok());
+    }
+
+    #[test]
+    fn malformed_pin_capabilities_are_refused_on_load() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = store_dir(home.path());
+        for bad in ["", "code\u{1b}_exec", "network\u{200b}_egress"] {
+            let mut pin = rec("claude:skill:user:example");
+            pin.capabilities = Some(vec![bad.into()]);
+            let mut store = PinStore::default();
+            store.pins.push(pin);
+            write_raw(&dir, &serde_json::to_vec(&store).unwrap());
+            assert!(load(&dir).unwrap_err().contains("invalid capabilities"));
+        }
     }
 
     // M8: the key is created once, private, and reused.

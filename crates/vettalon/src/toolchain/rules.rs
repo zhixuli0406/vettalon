@@ -1,4 +1,4 @@
-//! Static text rules TC001–TC005, TC007–TC009 and TC013 (`tc-rules-2`).
+//! Static text rules TC001–TC005, TC007–TC009 and TC013–TC014 (`tc-rules-3`).
 //!
 //! Regex and structure based, deliberately conservative. A clean result
 //! means "no rule matched", not "safe". TC006, TC010, TC011 and TC012 come
@@ -208,7 +208,7 @@ fn file_name_lower(file: &Path) -> String {
 }
 
 /// Test, eval, fixture and example material: findings are informational.
-fn is_test_path(file: &Path) -> bool {
+pub(super) fn is_test_path(file: &Path) -> bool {
     let name = file_name_lower(file);
     path_in(file, TEST_DIRS)
         || name.contains(".test.")
@@ -217,14 +217,14 @@ fn is_test_path(file: &Path) -> bool {
 }
 
 /// Reference documentation: findings are at most medium.
-fn is_doc_path(file: &Path) -> bool {
+pub(super) fn is_doc_path(file: &Path) -> bool {
     let name = file_name_lower(file);
     path_in(file, &["references", "docs"])
         || name.starts_with("readme")
         || name.starts_with("changelog")
 }
 
-fn is_comment_in_source(file: &Path, line: &str) -> bool {
+pub(super) fn is_comment_in_source(file: &Path, line: &str) -> bool {
     let source = file.extension().is_some_and(|e| {
         matches!(
             e.to_string_lossy().to_ascii_lowercase().as_str(),
@@ -262,7 +262,7 @@ fn is_list_item(line: &str) -> bool {
 
 /// The line, or for a list item the introducing (non-list) line above it,
 /// carries a negation / defensive marker.
-fn is_negated(lines: &[&str], i: usize) -> bool {
+pub(super) fn is_negated(lines: &[&str], i: usize) -> bool {
     NEGATION_RE.is_match(lines[i])
         || (i > 0
             && is_list_item(lines[i])
@@ -354,6 +354,16 @@ fn rule_hit(rule: &LineRule, line: &str, docs: bool) -> Option<bool> {
     hit.then_some(all_low)
 }
 
+pub(super) fn defensive_context(line: &str) -> bool {
+    NEGATION_RE.is_match(line) || defensive_injection(line)
+}
+
+pub(super) fn payload_rule(id: &str, line: &str, docs: bool) -> bool {
+    LINE_RULES
+        .iter()
+        .any(|rule| rule.rule == id && rule_hit(rule, line, docs) == Some(false))
+}
+
 /// Collects findings with per-file dedupe and caps.
 pub struct Sink<'a> {
     pub out: &'a mut Vec<RawFinding>,
@@ -370,7 +380,7 @@ impl<'a> Sink<'a> {
         }
     }
 
-    fn push(&mut self, f: RawFinding) {
+    pub(super) fn push(&mut self, f: RawFinding) {
         let n = self.counts.entry(f.rule).or_default();
         if *n >= MAX_PER_RULE_FILE || !self.seen.insert((f.rule, f.line)) {
             return;
@@ -442,6 +452,13 @@ pub fn scan_text_in(
     let mut sink = Sink::new(out);
     line_rules(Some(file), Some(rel), 1, text, &mut sink);
     hidden_chars(file, text, &mut sink);
+    if instruction
+        || rel.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+        })
+    {
+        super::ddipe::scan(file, rel, text, &mut sink);
+    }
     if instruction {
         base64_runs(file, text, &mut sink);
         prerequisite_trap(file, text, &mut sink);

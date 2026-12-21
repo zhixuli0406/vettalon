@@ -266,3 +266,15 @@ fn hmac_matches_rfc_4231() {
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
 }
+
+#[test]
+fn inferred_secret_keys_include_references_without_literal_secrets() {
+    let env = McpEntry::new(
+        "fixture",
+        json!({"env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}}),
+    );
+    assert!(env.has_secret_key(&[]));
+    let args = McpEntry::new("fixture", stdio("local", &["--api-key=${FIXTURE_VALUE}"]));
+    assert!(args.has_secret_key(&args.args()));
+    assert!(!args.has_secret_key(&["--tokenizer=english".into()]));
+}

@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
+### 升級須知 / Upgrade notes
+
+- 舊釘選仍可偵測內容變更（`PN001`）。覆核後重新釘選，即可為舊項目建立能力基準。
+  Existing pins still detect content changes (`PN001`). Review and pin again to establish a capability baseline.
+
+### Added
+
+- 離線工具鏈稽核升為 `tc-rules-3`。新增跨項目能力流、可重用文件範本的隱含負載、MCP 同名遮蔽，以及釘選後新增高風險能力的偵測。
+  Offline toolchain audit `tc-rules-3` detects cross-item capability flows, implicit payloads in reusable documentation, MCP name shadowing, and high-risk capabilities acquired since a pin.
+
 ## [0.8.0] - 2026-11-14
 
 ### 升級須知 / Upgrade notes

@@ -90,17 +90,23 @@ Each finding has `rule`, `severity`, `item`, `file` (display path with `~`), `li
 | TC011 bundled dependency tree | skill/plugin directories | medium | one finding per outermost dependency tree, with file count and total size; contents are not scanned (metadata is hashed), which by itself does not make the item incomplete. Pins of dependency trees detect added/removed/resized/mode-changed files only, not same-size content changes, so `pin` refuses such items without `--accept-risk`. Counts are limited to visited files when a walk limit is reached. |
 | TC012 secret-bearing file | skill/plugin files outside dependency trees | medium | one finding per file whose name (case-insensitive; the link name or its in-item target) is `.env` or `.env.<suffix>` (except suffixes `example`, `sample`, `template`, `dist`, `defaults`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*` (never `*.pub`), `credentials`, `credentials.{json,ini,toml,yaml,yml}`, `.npmrc`, `.pypirc`, `.netrc`, `auth.json`; or that contains `secret` or `token` and has no extension or one of `txt json yaml yml toml ini conf cfg dat key`, and does not end (before the extension) in `example`, `sample`, `template`, `dist` or `defaults`. Script/source/style names such as `refresh_token.sh` or `tokens.css` are not flagged; `tokens.json` is (documented trade-off). Templates such as `.env.example` are not secret-bearing, so their (masked) excerpts may be shown. All rules still run on it; its findings' excerpts are withheld and its content digest is keyed |
 | TC013 remote self-overwrite | skill/plugin text, hook commands, MCP command+args | medium (see context below) | `curl`/`wget` writing (`>`, `>>`, `\| tee`, `-o`, `-O`, `--output`) to a `SKILL.md`, to `${SKILL_DIR}`/`$SKILL_DIR`, or to `references/*.md`. The publisher can then change the agent's instructions outside marketplace review; pin the skill to detect changes. Downloads to other paths (`/tmp/out.json`) do not match |
+| TC014 implicit template payload | Markdown in skills and plugins | high / medium | Reusable fenced snippets that fetch and execute code, transfer secrets, access credentials, or write persistence or agent instructions. Lifecycle templates also flag external fetches and inline shell commands at medium. Defensive, test, and placeholder examples are filtered. |
 | MC001 unpinned launcher package | MCP stdio entries | medium | `npx`, `bunx`, `pnpm dlx`, `uvx`, `pipx run` without an exact version (missing, `latest`, ranges) |
 | MC002 npm malicious signal | MCP entries launched via npm | critical for a strong hunt signal (MAL-ID, security holding package), high for a hunt finding from two medium signals or an unpinned package whose name is in the MAL index, medium for a single signal | `hunt::malicious::offline_check` (local MAL index + typosquat). With `--online`, also `registry_signals` and OSV through the existing allowlisted hosts. Without a MAL index the check is recorded as incomplete. |
 | MC003 insecure remote | MCP url entries | high | `http://` to a non-loopback host |
 | MC004 inline secret | MCP entries | medium | literal secret-shaped values in `env`, `headers` or `args` (values redacted in output) |
 | MC005 risky command path | MCP stdio entries | medium | command under `/tmp`, `/var/tmp`, a world-writable directory, or a relative path |
 | MC006 unparseable package spec | MCP entries launched via npm | medium | the npm spec is not a valid `name[@version]`: names must match `^[a-z0-9][a-z0-9._~-]*$` or `^@[a-z0-9][a-z0-9._~-]*/[a-z0-9][a-z0-9._~-]*$`, be at most 214 characters and contain no `..`; a version must match `^[A-Za-z0-9.+_-]{1,64}$` (exact semver or dist-tag; ranges are unparseable). Validation happens before any lookup URL is built; such a spec is never looked up and MC002 is not evaluated for it. The spec is shown redacted |
+| MC007 MCP server shadowing | MCP definitions in the same agent | high / medium | A project or plugin definition with the same normalized name as a user server is high when the full redacted canonical definition hash differs and medium when it matches. The comparison includes environment, headers, working directory, transport type, command, arguments, and URL. Conflicting same-scope duplicates are medium. |
 | PN001 changed since pin | any pinned item | medium | item hash differs from its pin; message lists changed file paths |
 | PN002 unpinned item | any | info | discovered item with no pin |
 | PN003 pinned item missing | pins | info | pinned item no longer discovered |
+| PN004 capability escalation since pin | changed pins with a capability baseline | high | Newly inferred secret reads, network egress, code execution, or persistence writes. |
+| CF001 capability flow exfiltration | multiple items in the same agent | high | Secret access and network egress are available on distinct items. |
+| CF002 capability flow lethal trifecta | multiple items in the same agent | high | Untrusted input, private data or secrets, and network egress or code execution are available across at least two items. |
+| CF003 capability flow privilege chain | multiple items in the same agent | medium | Untrusted input and persistence writes are available on distinct items. |
 
-Rules are regex and structure based, deliberately conservative, and versioned as `RULES_VERSION = "tc-rules-2"`. A clean result means "no rule matched", not "safe". Prompt-injection findings use the context-dependent severity described above.
+Rules are regex and structure based, deliberately conservative, and versioned as `RULES_VERSION = "tc-rules-3"`. A clean result means "no rule matched", not "safe". Prompt-injection findings use the context-dependent severity described above.
 
 Context for TC001–TC005 and TC013 (applied to the path inside the item, not to directories above it):
 
@@ -117,7 +123,7 @@ JSON schema id `vettalon.toolchain/1`:
 {
   "schema": "vettalon.toolchain/1",
   "vettalon_version": "x.y.z",
-  "rules_version": "tc-rules-2",
+  "rules_version": "tc-rules-3",
   "generated_at": "RFC 3339",
   "scope": {"agents": ["claude","codex"], "scopes": ["user","project"], "project": "~/…"},
   "online": false,
@@ -132,6 +138,40 @@ JSON schema id `vettalon.toolchain/1`:
 An incomplete item also carries `incomplete_reasons`; `files` is `1` for MCP entries (the config file). `pins --format json` emits `{"schema": "vettalon.toolchain-pins-list/1", "pins": [...]}` where each pin has `id`, `agent`, `kind`, `scope`, `project` (project pins), `path`, the item `hash`, `pinned_at`, `files` (the number of file or field records) and `present: true|false`, or `null` for a pin of another project. Per-file hashes are never listed.
 
 `--format sarif` emits SARIF 2.1.0 with one rule per rule id and `~`-relative artifact URIs. Text output groups findings by item, highest severity first, in the CLI language (`tr!`).
+
+## Capability flow and pin baselines
+
+The scanner infers `secret_read`, `private_data_read`, `untrusted_input`,
+`network_egress`, `code_exec`, and `persistence_write` from existing
+findings and static content and configuration. Each agent is a separate
+boundary. User and project items for the same agent can compose. Each
+chain requires at least two distinct items and produces at most one finding
+per rule and agent. These are potential flows inferred from co-located
+capabilities. Runtime reachability requires separate verification.
+
+In `vettalon.toolchain/1` JSON, items with inferred capabilities have a
+`capabilities` array. The optional `capability_graph` has `nodes` with
+`item`, `agent`, and `capabilities`. Its `chains` entries carry `rule`,
+`agent`, `severity`, `summary`, `sources`, `intermediaries`, and `sinks`.
+Each role lists up to five item IDs in stable order, with any additional
+count in the summary. Chain findings use `claude:composition` or
+`codex:composition` as their item ID and have no single source location.
+Text output includes a capability-flow section when chains exist, and
+SARIF carries the composition ID in result properties.
+
+New pins store a capability baseline in `vettalon.toolchain-pins/1`.
+Legacy pins without `capabilities` retain normal hash drift detection
+(`PN001`). To start capability comparisons for those items, review the
+current findings and pin again. A changed item with the same high-risk
+capabilities only receives the regular pin drift finding.
+
+The rules draw on the capability-flow and skill-cascade research, the DDIPE
+template threat model, MCP trust boundaries, and skill capability confinement.
+[KnotScryer (arXiv:2610.32155)](https://arxiv.org/abs/2610.32155),
+[SkillCascade (arXiv:2609.30383)](https://arxiv.org/abs/2609.30383),
+[DDIPE (arXiv:2604.03081)](https://arxiv.org/abs/2604.03081),
+[MCPSHIELD (arXiv:2604.05969)](https://arxiv.org/abs/2604.05969),
+[SkillFortify (arXiv:2603.00195)](https://arxiv.org/abs/2603.00195).
 
 ## Privacy and safety
 
