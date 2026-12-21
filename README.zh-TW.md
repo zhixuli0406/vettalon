@@ -284,7 +284,7 @@ vettalon toolchain pin                        # 記下目前的雜湊（有 high
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-指令、掃描位置、規則（TC001–TC013、MC001–MC006、PN001–PN003）與報告格式見 [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md)（英文）。
+`tc-rules-3` 檢查跨項目能力流、文件範本隱含負載、MCP 同名遮蔽及釘選後新增的高風險能力。指令、規則與報告格式見 [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md)（英文）。
 
 離線（隔離網路）部署：[docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md)（英文）。
 

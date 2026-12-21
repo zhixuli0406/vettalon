@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::capabilities::CapabilityGraph;
 use super::{Agent, Kind, Scope};
 use crate::audit::schema::Severity;
 use crate::lang::pick;
@@ -20,6 +21,8 @@ pub struct ToolchainReport {
     pub items: Vec<ReportItem>,
     pub findings: Vec<ReportFinding>,
     pub summary: ReportSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_graph: Option<CapabilityGraph>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +63,8 @@ pub struct ReportItem {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incomplete_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +177,20 @@ pub fn render_text(
         ));
         for f in fs {
             render_finding(&mut out, f);
+        }
+    }
+    if let Some(graph) = &report.capability_graph
+        && !graph.chains.is_empty()
+    {
+        out.push_str(pick("\n能力流：\n", "\nCapability Flow:\n"));
+        for chain in &graph.chains {
+            out.push_str(&format!(
+                "  - {} {} {}: {}\n",
+                chain.rule,
+                chain.severity.as_str(),
+                chain.agent.as_str(),
+                chain.summary
+            ));
         }
     }
     let missing: Vec<&ReportFinding> = report
