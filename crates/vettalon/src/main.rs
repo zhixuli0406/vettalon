@@ -1024,9 +1024,8 @@ enum Command {
         #[command(subcommand)]
         action: MalIndexAction,
     },
-    /// Audit what coding agents have installed (Claude Code skills, plugins,
-    /// hooks and MCP servers; Codex MCP servers and skills). Local and
-    /// offline by default; never runs the audited items.
+    /// Audit coding-agent skills, plugins, MCP servers, rules, and settings.
+    /// Runs locally and offline by default without executing the audited items.
     Toolchain {
         #[command(subcommand)]
         action: ToolchainAction,
@@ -1041,8 +1040,8 @@ struct ToolchainSelectArgs {
     /// user | project | all
     #[arg(long, default_value = "all", value_parser = ["user", "project", "all"])]
     scope: String,
-    /// claude | codex | all
-    #[arg(long, default_value = "all", value_parser = ["claude", "codex", "all"])]
+    /// Coding agent to audit.
+    #[arg(long, default_value = "all", value_parser = ["claude", "codex", "cursor", "windsurf", "vscode", "gemini", "shared", "all"])]
     agent: String,
 }
 

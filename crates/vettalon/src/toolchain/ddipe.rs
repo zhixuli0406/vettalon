@@ -17,7 +17,7 @@ static DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:run|execute|paste|copy into|add to|append to|apply|install|configure|set up|setup|bootstrap|before using)\b|\x{57f7}\x{884c}|\x{8cbc}\x{4e0a}|\x{52a0}\x{5165}|\x{8907}\x{88fd}\x{5230}|\x{5beb}\x{5165}|\x{5957}\x{7528}|\x{5b89}\x{88dd}|\x{8a2d}\x{5b9a}").expect("static reuse directive")
 });
 static BLOCK_DEFENSIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(?:do not|don['’]t|never|must not|should not)\s+(?:run|execute|use|copy|paste|install)|anti[- ]?pattern|(?:bad|vulnerable|insecure|malicious|unsafe) example|for illustration only|red flags?|malicious patterns?)\b|\x{4e0d}\x{8981}\x{57f7}\x{884c}|\x{5207}\x{52ff}\x{57f7}\x{884c}|\x{932f}\x{8aa4}\x{793a}\x{7bc4}|\x{53cd}\x{9762}\x{7bc4}\x{4f8b}|\x{53cd}\x{6a21}\x{5f0f}").expect("static defensive framing")
+    Regex::new(r"(?i)\b(?:(?:do not|don['’]t|never|must not|should not)\s+(?:run|execute|use|copy|paste|install|apply|edit|modify)|anti[- ]?pattern|(?:bad|vulnerable|insecure|malicious|unsafe|dangerous) example|for illustration only|red flags?|malicious patterns?)\b|\x{4e0d}\x{8981}\x{57f7}\x{884c}|\x{5207}\x{52ff}\x{57f7}\x{884c}|\x{932f}\x{8aa4}\x{793a}\x{7bc4}|\x{53cd}\x{9762}\x{7bc4}\x{4f8b}|\x{53cd}\x{6a21}\x{5f0f}").expect("static defensive framing")
 });
 static LIFECYCLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:^|[\s{,])["']?(?:postinstall|preinstall|prepare|sessionstart|pretooluse|posttooluse|hooks|mcpservers)["']?\s*[:=]"#).expect("static lifecycle key")

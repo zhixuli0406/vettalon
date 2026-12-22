@@ -1,10 +1,9 @@
-//! Static text rules TC001–TC005, TC007–TC009 and TC013–TC014 (`tc-rules-3`).
+//! Static text rules TC001–TC005, TC007–TC009 and TC013–TC014 (`tc-rules-4`).
 //!
 //! Regex and structure based, deliberately conservative. A clean result
 //! means "no rule matched", not "safe". TC006, TC010, TC011 and TC012 come
 //! from [`super::content`]; MC rules from [`super::mcp`] and [`super::npm`].
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -15,8 +14,8 @@ use crate::audit::schema::Severity;
 use crate::guard::input_guard::{DEFAULT_BLOCK_THRESHOLD, scan_input};
 use crate::guard::unicode_normalizer::UnicodeNormalizer;
 
-/// At most this many findings of one rule per file.
-const MAX_PER_RULE_FILE: usize = 25;
+/// Retained findings per rule in one text file or structured field scan.
+const MAX_PER_RULE_SCAN: usize = 25;
 /// Lines inspected when locating a whole-text injection match.
 const MAX_LOCATE_LINES: usize = 5_000;
 
@@ -364,29 +363,57 @@ pub(super) fn payload_rule(id: &str, line: &str, docs: bool) -> bool {
         .any(|rule| rule.rule == id && rule_hit(rule, line, docs) == Some(false))
 }
 
+/// Risk that survives rule-level deduplication and the display limit.
+#[derive(Clone, Copy, Default)]
+pub struct RuleOutcome {
+    pub(super) highest: Option<Severity>,
+    pub(super) has_tc011: bool,
+    pub(super) truncated: bool,
+}
+
+impl RuleOutcome {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.highest = self.highest.max(other.highest);
+        self.has_tc011 |= other.has_tc011;
+        self.truncated |= other.truncated;
+    }
+}
+
 /// Collects findings with per-file dedupe and caps.
 pub struct Sink<'a> {
     pub out: &'a mut Vec<RawFinding>,
-    seen: HashSet<(&'static str, Option<usize>)>,
-    counts: std::collections::HashMap<&'static str, usize>,
+    slots: std::collections::HashMap<&'static str, Vec<usize>>,
+    pub(super) outcome: RuleOutcome,
 }
 
 impl<'a> Sink<'a> {
     pub fn new(out: &'a mut Vec<RawFinding>) -> Self {
-        Sink {
+        Self {
             out,
-            seen: HashSet::new(),
-            counts: Default::default(),
+            slots: Default::default(),
+            outcome: RuleOutcome::default(),
         }
     }
 
-    pub(super) fn push(&mut self, f: RawFinding) {
-        let n = self.counts.entry(f.rule).or_default();
-        if *n >= MAX_PER_RULE_FILE || !self.seen.insert((f.rule, f.line)) {
-            return;
+    pub(super) fn push(&mut self, finding: RawFinding) {
+        self.outcome.highest = self.outcome.highest.max(Some(finding.severity));
+        self.outcome.has_tc011 |= finding.rule == "TC011";
+        let slots = self.slots.entry(finding.rule).or_default();
+        if let Some(&index) = slots.iter().find(|&&i| self.out[i].line == finding.line) {
+            if finding.severity > self.out[index].severity {
+                self.out[index] = finding;
+            }
+        } else if slots.len() < MAX_PER_RULE_SCAN {
+            slots.push(self.out.len());
+            self.out.push(finding);
+        } else {
+            self.outcome.truncated = true;
+            if let Some(&index) = slots.iter().rev().min_by_key(|&&i| self.out[i].severity)
+                && finding.severity > self.out[index].severity
+            {
+                self.out[index] = finding;
+            }
         }
-        *n += 1;
-        self.out.push(f);
     }
 }
 
@@ -435,8 +462,13 @@ fn line_rules(
 }
 
 /// Every text rule for one skill/plugin file.
-pub fn scan_text(file: &Path, text: &str, instruction: bool, out: &mut Vec<RawFinding>) {
-    scan_text_in(file, file, text, instruction, out);
+pub fn scan_text(
+    file: &Path,
+    text: &str,
+    instruction: bool,
+    out: &mut Vec<RawFinding>,
+) -> RuleOutcome {
+    scan_text_in(file, file, text, instruction, out)
 }
 
 /// Like [`scan_text`], but path-based severity context (tests, docs, source
@@ -448,7 +480,7 @@ pub fn scan_text_in(
     text: &str,
     instruction: bool,
     out: &mut Vec<RawFinding>,
-) {
+) -> RuleOutcome {
     let mut sink = Sink::new(out);
     line_rules(Some(file), Some(rel), 1, text, &mut sink);
     hidden_chars(file, text, &mut sink);
@@ -473,6 +505,7 @@ pub fn scan_text_in(
             .join("\n");
         injection(Some(file), body_start, &body, true, &mut sink);
     }
+    sink.outcome
 }
 
 /// TC001–TC005 for a hook command or an MCP command line (already redacted).
@@ -481,7 +514,7 @@ pub fn scan_command(
     line: Option<usize>,
     command: &str,
     out: &mut Vec<RawFinding>,
-) {
+) -> RuleOutcome {
     let mut sink = Sink::new(out);
     let flat = command.replace(['\n', '\r'], " ");
     for rule in LINE_RULES.iter() {
@@ -500,18 +533,26 @@ pub fn scan_command(
             ));
         }
     }
+    sink.outcome
 }
 
 /// TC007 only, for manifests whose strings are checked structurally.
-pub fn scan_hidden(file: &Path, text: &str, out: &mut Vec<RawFinding>) {
+pub fn scan_hidden(file: &Path, text: &str, out: &mut Vec<RawFinding>) -> RuleOutcome {
     let mut sink = Sink::new(out);
     hidden_chars(file, text, &mut sink);
+    sink.outcome
 }
 
 /// TC008 for a tool/plugin description from a manifest.
-pub fn scan_description(file: &Path, line: Option<usize>, text: &str, out: &mut Vec<RawFinding>) {
+pub fn scan_description(
+    file: &Path,
+    line: Option<usize>,
+    text: &str,
+    out: &mut Vec<RawFinding>,
+) -> RuleOutcome {
     let mut sink = Sink::new(out);
     injection(Some(file), line.unwrap_or(1), text, false, &mut sink);
+    sink.outcome
 }
 
 // ── TC002 base64 runs ────────────────────────────────────────────────────

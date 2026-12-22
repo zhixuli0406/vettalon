@@ -276,7 +276,7 @@ jobs:
 
 ### 程式代理工具鏈稽核（`vettalon toolchain`）
 
-`vettalon toolchain` 稽核程式代理裝了什麼：Claude Code 的 skill、plugin（含其中的 skill、hook 與附帶的 MCP 設定）與 MCP server，以及 Codex 的 MCP server 與 skill。固定的正規式與結構規則會找：下載後直接執行、編碼過的 payload、外洩端點、常駐機制、讀取憑證、隱藏字元、prompt injection、「使用前先執行」陷阱、夾帶的執行檔、沒鎖版本的 `npx`／`uvx` 套件、明文 http 遠端與寫死的密鑰；透過 npm 啟動的套件另外跑 `hunt` 的本機 `MAL-*` 索引與仿冒名稱檢查。`pin` 會記下你認可的內容雜湊，之後的稽核會列出哪些檔案變了。全程在本機執行，不會執行被稽核的內容，不送任何東西給模型，沒加 `--online` 就不連網。密鑰值一律不印出也不儲存，只顯示本機金鑰下的 `<redacted:HMAC 前綴>`；URL 的帳密、query 與 fragment 值一律遮蔽，`.env` 等含密鑰的檔案不顯示摘錄。稽核不完整時（讀不到的檔案、超過大小上限、manifest 壞掉、沒有 MAL 索引）會明白標示，不會當成乾淨，沒加 `--allow-incomplete` 時結束碼 2；沒有發現代表「沒有規則命中」，不代表安全。
+`vettalon toolchain` 稽核 Claude、Codex、Cursor、Windsurf、VS Code／Copilot／Cline、Gemini 與共用專案指令中的 skill、plugin、MCP server、規則檔及設定檔。稽核在本機執行，不會執行被稽核的內容，也不呼叫模型。只有加上 `--online` 才會連網查詢。報告會遮蔽秘密及省略設定檔摘錄，設定檔釘選使用本機金鑰計算雜湊。稽核不完整時預設結束碼為 2，除非發現已達失敗門檻或明確使用 `--allow-incomplete`。
 
 ```bash
 vettalon toolchain audit                      # 文字報告；有 high 或 critical 發現時結束碼 1，不完整時 2
@@ -284,7 +284,7 @@ vettalon toolchain pin                        # 記下目前的雜湊（有 high
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-`tc-rules-3` 檢查跨項目能力流、文件範本隱含負載、MCP 同名遮蔽及釘選後新增的高風險能力。指令、規則與報告格式見 [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md)（英文）。
+Vettalon v0.10.0 的 `tc-rules-4` 共 33 條規則，涵蓋自動執行的 hook 與任務、端點及憑證 helper、跳過審批、規則檔竄改，以及缺乏工具層硬性拒絕的禁令。報告也會列出 MCP 同名遮蔽及釘選後新增的高風險能力。詳見[指令、規則與報告格式](docs/TOOLCHAIN-AUDIT.md)。
 
 離線（隔離網路）部署：[docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md)（英文）。
 

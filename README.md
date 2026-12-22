@@ -293,7 +293,7 @@ The paid Vettalon Pro can also turn a hunt report into an enterprise supply-chai
 
 ### Agent toolchain audit (`vettalon toolchain`)
 
-`vettalon toolchain` audits what your coding agents have installed: Claude Code skills, plugins (their skills, hooks and bundled MCP configs) and MCP servers, plus Codex MCP servers and skills. Fixed regex and structure rules look for fetch-and-execute, encoded payloads, exfiltration endpoints, persistence, credential access, hidden characters, prompt injection, "run this first" traps, bundled executables, unpinned `npx`/`uvx` packages, plain-http remotes and inline secrets; npm launchers also get the local `MAL-*` index and typosquat checks from `hunt`. `pin` records content hashes you approve, and later audits name the files that changed. It runs locally, never executes what it audits, sends nothing to a model, and makes no network request unless `--online` is given. Secret values are never printed or stored, only `<redacted:hmac-prefix>` under a local key; URL userinfo, query and fragment values are always redacted, and secret-bearing files such as `.env` get no excerpts. An incomplete audit (unreadable file, size limit, broken manifest, no MAL index) says so, is never reported as clean, and exits 2 unless `--allow-incomplete` is given; a clean result means no rule matched, not that the items are safe.
+`vettalon toolchain` audits skills, plugins, MCP servers, rules files and settings across Claude, Codex, Cursor, Windsurf, VS Code / Copilot / Cline, Gemini and shared project instructions. It runs locally, executes no audited content and sends nothing to a model. Network lookups require `--online`. It redacts secrets, withholds settings excerpts and uses local keyed digests for settings pins. An incomplete audit exits 2 unless `--allow-incomplete` is given or a finding meets the failure threshold.
 
 ```bash
 vettalon toolchain audit                      # text report; exit 1 on a high or critical finding, 2 when incomplete
@@ -301,7 +301,7 @@ vettalon toolchain pin                        # record the current hashes (refus
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-The `tc-rules-3` audit checks cross-item capability flows, implicit payloads in reusable templates, MCP name shadowing, and high-risk capability escalation since a pin. See the commands, rule catalog, and report schema in [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md).
+Vettalon v0.10.0 ships 33 toolchain rules in `tc-rules-4`. The rules cover automatic hooks and tasks, endpoint and credential helpers, approval bypass, rule-file tampering, and missing hard denies. Audit reports also identify MCP name shadowing and capabilities acquired since a pin. See the commands, rule catalog and report schema in [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md).
 
 Offline (air-gapped) deployment: [docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md).
 

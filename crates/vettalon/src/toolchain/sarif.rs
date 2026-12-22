@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::report::{ReportFinding, ToolchainReport};
 use crate::audit::schema::Severity;
 
-/// `(id, name, short description)` for every rule in `tc-rules-3`.
+/// `(id, name, short description)` for every rule in `tc-rules-4`.
 pub const RULES: &[(&str, &str, &str)] = &[
     (
         "TC001",
@@ -144,6 +144,31 @@ pub const RULES: &[(&str, &str, &str)] = &[
         "capability-flow-privilege-chain",
         "An untrusted input item can compose with a persistence writer",
     ),
+    (
+        "ST001",
+        "automatic-hook-or-task",
+        "A repo hook or folder-open task runs automatically, or a user hook carries a high-risk command",
+    ),
+    (
+        "ST002",
+        "endpoint-or-credential-helper",
+        "A settings override can redirect API traffic or change credential handling, TLS, or dynamic loading",
+    ),
+    (
+        "ST003",
+        "blanket-approval-or-sandbox-bypass",
+        "Settings skip consent, grant broad tool access, or disable sandboxing",
+    ),
+    (
+        "ST004",
+        "rules-file-control-tampering",
+        "Instructions request control-plane changes, approval bypass, or concealment",
+    ),
+    (
+        "ST005",
+        "prohibition-without-deny",
+        "A prose prohibition lacks a corresponding tool-level deny rule",
+    ),
 ];
 
 fn level(s: Severity) -> &'static str {
@@ -190,7 +215,21 @@ fn result(f: &ReportFinding) -> Value {
 pub fn render(report: &ToolchainReport) -> String {
     let rules: Vec<Value> = RULES
         .iter()
-        .map(|(id, name, desc)| json!({"id": id, "name": name, "shortDescription": {"text": desc}}))
+        .map(|(id, name, desc)| {
+            let doc = "https://github.com/zhixuli0406/vettalon/blob/main/docs/TOOLCHAIN-AUDIT.md#rules";
+            let (help, default) = match *id {
+                "ST001" => ("https://nvd.nist.gov/vuln/detail/CVE-2025-59536", Some("error")),
+                "ST002" => ("https://nvd.nist.gov/vuln/detail/CVE-2026-21852", Some("error")),
+                "ST003" | "ST004" => (doc, Some("error")),
+                "ST005" => ("https://arxiv.org/abs/2608.23550", Some("note")),
+                _ => (doc, None),
+            };
+            let mut descriptor = json!({"id": id, "name": name, "shortDescription": {"text": desc}, "helpUri": help});
+            if let Some(default) = default {
+                descriptor["defaultConfiguration"] = json!({"level": default});
+            }
+            descriptor
+        })
         .collect();
     let doc = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -209,6 +248,9 @@ pub fn render(report: &ToolchainReport) -> String {
                     "rules_version": report.rules_version,
                     "complete": report.summary.complete,
                     "incomplete_reasons": report.summary.incomplete_reasons,
+                    "incomplete_items": report.items.iter().filter(|item| !item.complete)
+                        .map(|item| json!({"id": item.id, "reasons": item.incomplete_reasons}))
+                        .collect::<Vec<_>>(),
                 },
             }],
         }],
@@ -236,7 +278,7 @@ mod tests {
         let mut ids: Vec<&str> = RULES.iter().map(|r| r.0).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 28);
+        assert_eq!(ids.len(), 33);
         assert_eq!(ids.len(), RULES.len());
         for rule in ["TC014", "MC007", "CF001", "CF002", "CF003", "PN004"] {
             assert!(ids.contains(&rule));

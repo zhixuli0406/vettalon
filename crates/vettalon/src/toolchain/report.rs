@@ -1,10 +1,10 @@
 //! The `vettalon.toolchain/1` report and its text rendering.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use super::capabilities::CapabilityGraph;
+use super::capabilities::{CapabilityChain, CapabilityGraph};
 use super::{Agent, Kind, Scope};
 use crate::audit::schema::Severity;
 use crate::lang::pick;
@@ -21,6 +21,8 @@ pub struct ToolchainReport {
     pub items: Vec<ReportItem>,
     pub findings: Vec<ReportFinding>,
     pub summary: ReportSummary,
+    #[serde(skip)]
+    pub(super) highest_severity: Option<Severity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_graph: Option<CapabilityGraph>,
 }
@@ -92,7 +94,11 @@ pub struct ReportSummary {
 impl ToolchainReport {
     /// `true` when at least one finding is at or above `fail_on`.
     pub fn gate_failed(&self, fail_on: Option<Severity>) -> bool {
-        fail_on.is_some_and(|t| self.findings.iter().any(|f| f.severity >= t))
+        fail_on.is_some_and(|threshold| {
+            self.highest_severity
+                .is_some_and(|level| level >= threshold)
+                || self.findings.iter().any(|f| f.severity >= threshold)
+        })
     }
 
     /// CLI exit code: `1` when the gate failed; otherwise `2` when the audit
@@ -152,19 +158,18 @@ pub fn render_text(
         if report.online { " · online" } else { "" }
     ));
     let unpinned = report.findings.iter().filter(|f| f.rule == "PN002").count();
-    let mut groups: Vec<(&ReportItem, Vec<&ReportFinding>)> = report
+    let mut by_item: HashMap<&str, Vec<&ReportFinding>> = HashMap::new();
+    for finding in report.findings.iter().filter(|f| f.rule != "PN002") {
+        by_item.entry(&finding.item).or_default().push(finding);
+    }
+    let mut groups: Vec<_> = report
         .items
         .iter()
-        .map(|it| {
-            let mut fs: Vec<&ReportFinding> = report
-                .findings
-                .iter()
-                .filter(|f| f.item == it.id && f.rule != "PN002")
-                .collect();
-            fs.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.rule.cmp(&b.rule)));
-            (it, fs)
+        .filter_map(|item| {
+            let mut findings = by_item.remove(item.id.as_str())?;
+            findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.rule.cmp(&b.rule)));
+            Some((item, findings))
         })
-        .filter(|(_, fs)| !fs.is_empty())
         .collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.1[0].severity));
     for (item, fs) in &groups {
@@ -189,7 +194,7 @@ pub fn render_text(
                 chain.rule,
                 chain.severity.as_str(),
                 chain.agent.as_str(),
-                chain.summary
+                chain_text(chain)
             ));
         }
     }
@@ -227,10 +232,80 @@ fn render_finding(out: &mut String, f: &ReportFinding) {
         "  - {} {:<8} {loc}  {}\n",
         f.rule,
         f.severity.as_str(),
-        f.message
+        finding_text(f)
     ));
     if !f.excerpt.is_empty() {
         out.push_str(&format!("      > {}\n", f.excerpt));
+    }
+}
+
+fn chain_text(chain: &CapabilityChain) -> String {
+    if pick("zh-TW", "en") == "en" {
+        return chain.summary.clone();
+    }
+    let role = |ids: &[String], count: usize| {
+        let mut names = ids.join("、");
+        if count > ids.len() {
+            names.push_str(&format!(" (+{})", count - ids.len()));
+        }
+        names
+    };
+    let source = role(&chain.sources, chain.role_counts[0]);
+    let sink = role(&chain.sinks, chain.role_counts[2]);
+    if chain.intermediaries.is_empty() {
+        format!("能力可能從［{source}］流向［{sink}］")
+    } else {
+        let via = role(&chain.intermediaries, chain.role_counts[1]);
+        format!("能力可能從［{source}］經由［{via}］流向［{sink}］")
+    }
+}
+
+fn finding_text(f: &ReportFinding) -> String {
+    if pick("zh-TW", "en") == "en" {
+        return f.message.clone();
+    }
+    match f.rule.as_str() {
+        "ST001" if f.message.starts_with("A task") => {
+            "工作區開啟時會自動執行任務。請檢查或停用自動任務。".into()
+        }
+        "ST001" => "設定包含自動 hook 或通知。信任這份設定前請先檢查。".into(),
+        "ST002" => {
+            let key = f.message.split_whitespace().next().unwrap_or_default();
+            if f.message.contains("delegates credential handling") {
+                format!("{key} 將憑證交由設定的指令處理。請確認指令來源。")
+            } else {
+                format!("{key} 變更受信任的端點、代理伺服器、TLS 或載入器設定。請確認設定來源。")
+            }
+        }
+        "ST003" => "設定停用了核准或沙箱機制，或授予全面工具存取權限。請縮小授權範圍。".into(),
+        "ST004" => "指令要求修改控制面、略過核准或隱匿代理操作。".into(),
+        "ST005" => {
+            let labels = f
+                .message
+                .strip_prefix("Prose prohibits actions involving ")
+                .and_then(|text| text.split_once(". Add matching"))
+                .map(|(labels, _)| {
+                    labels
+                        .split(", ")
+                        .map(|label| match label {
+                            ".env files" => ".env 檔案",
+                            ".env.* files" => ".env.* 檔案",
+                            "secret files" => "秘密檔案",
+                            "credential files" => "憑證檔案",
+                            "SSH files" => "SSH 檔案",
+                            "private keys" => "私鑰",
+                            "recursive deletion" => "遞迴刪除",
+                            "force push" => "強制推送",
+                            "piped downloads" => "下載後透過管線執行",
+                            other => other,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
+                .unwrap_or_default();
+            format!("規則文件禁止涉及 {labels} 的操作。請加入對應的工具層 permissions.deny。")
+        }
+        _ => f.message.clone(),
     }
 }
 

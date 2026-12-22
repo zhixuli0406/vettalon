@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::discover::Discovered;
-use super::{Agent, RawFinding, ddipe, mcp, rules};
+use super::{Agent, Kind, RawFinding, ddipe, mcp, rules, rules_files};
 use crate::audit::schema::Severity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -206,10 +206,52 @@ fn add_command_capabilities(command: &str, out: &mut BTreeSet<Capability>) {
     add_text_capabilities(command, remote, remote || !has_url(&normalized), out);
 }
 
-fn add_mcp_capabilities(entry: &mcp::McpEntry, out: &mut BTreeSet<Capability>) {
+fn add_plugin_command_capabilities(command: &str, out: &mut BTreeSet<Capability>) {
+    use Capability::*;
+    let command = command.replace(['\n', '\r'], " ");
+    let remote = has_remote_url(&command);
+    let external = remote || !has_url(&command);
+    add_text_capabilities(&command, remote, external, out);
+    if external {
+        if rules::payload_rule("TC001", &command, false)
+            || rules::payload_rule("TC003", &command, false)
+        {
+            out.insert(NetworkEgress);
+        }
+        if rules::payload_rule("TC013", &command, false) {
+            out.extend([UntrustedInput, PersistenceWrite]);
+        }
+    }
+}
+
+fn add_settings_command_capabilities(command: &str, out: &mut BTreeSet<Capability>) {
+    if has_remote_url(command) {
+        if fetches(command) || rules::payload_rule("TC003", command, false) {
+            out.insert(Capability::NetworkEgress);
+        }
+        if rules::payload_rule("TC013", command, false) {
+            out.insert(Capability::PersistenceWrite);
+        }
+    }
+    if rules_files::sensitive_read(command) {
+        out.insert(Capability::SecretRead);
+    }
+    if rules_files::control_write(command) {
+        out.insert(Capability::PersistenceWrite);
+    }
+}
+
+fn add_mcp_capabilities(entry: &mcp::McpEntry, plugin: bool, out: &mut BTreeSet<Capability>) {
     use Capability::*;
     let args = entry.args();
-    if let Some(command) = entry.display_command_line() {
+    let command = entry.command();
+    if plugin && let Some(command) = command {
+        let command = std::iter::once(command)
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        add_plugin_command_capabilities(&command, out);
+    } else if let Some(command) = entry.display_command_line() {
         add_command_capabilities(&command, out);
     }
     if entry.has_secret_key(&args) {
@@ -222,7 +264,7 @@ fn add_mcp_capabilities(entry: &mcp::McpEntry, out: &mut BTreeSet<Capability>) {
     {
         out.extend([UntrustedInput, NetworkEgress]);
     }
-    let command = entry.command().unwrap_or_default();
+    let command = command.unwrap_or_default();
     if matches!(
         mcp::base_name(command).as_str(),
         "sh" | "bash"
@@ -245,38 +287,47 @@ fn add_mcp_capabilities(entry: &mcp::McpEntry, out: &mut BTreeSet<Capability>) {
     {
         out.insert(CodeExec);
     }
-    for value in std::iter::once(entry.name.as_str())
-        .chain(std::iter::once(command))
-        .chain(args.iter().map(String::as_str))
-    {
-        let traits = value.replace('_', "-");
-        if PRIVATE_MCP.is_match(&traits) {
-            out.insert(PrivateDataRead);
-        }
-        if INPUT_MCP.is_match(&traits) {
-            out.insert(UntrustedInput);
-        }
-        if credential_read(value) {
-            out.insert(SecretRead);
-        }
+    out.extend(entry.name_capabilities.iter().copied());
+    for value in std::iter::once(command).chain(args.iter().map(String::as_str)) {
+        add_mcp_traits(value, out);
     }
 }
 
-fn eligible_lines(rel: &Path, lines: &[&str]) -> Vec<bool> {
+fn add_mcp_traits(value: &str, out: &mut BTreeSet<Capability>) {
+    let traits = value.replace('_', "-");
+    if PRIVATE_MCP.is_match(&traits) {
+        out.insert(Capability::PrivateDataRead);
+    }
+    if INPUT_MCP.is_match(&traits) {
+        out.insert(Capability::UntrustedInput);
+    }
+    if credential_read(value) {
+        out.insert(Capability::SecretRead);
+    }
+}
+
+pub(super) fn mcp_name_capabilities(name: &str) -> Vec<Capability> {
+    let mut out = BTreeSet::new();
+    add_mcp_traits(name, &mut out);
+    out.into_iter().collect()
+}
+
+fn eligible_lines(rel: &Path, lines: &[&str], instruction_file: bool) -> Vec<bool> {
     let mut eligible: Vec<_> = lines
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            !rules::is_negated(lines, i)
-                && !rules::defensive_context(line)
+            (instruction_file || (!rules::is_negated(lines, i) && !rules::defensive_context(line)))
                 && !rules::is_comment_in_source(rel, line)
         })
         .collect();
-    if rel.extension().is_some_and(|ext| {
-        ["md", "markdown", "mdx", "txt"]
-            .iter()
-            .any(|kind| ext.eq_ignore_ascii_case(kind))
-    }) {
+    if instruction_file
+        || rel.extension().is_some_and(|ext| {
+            ["md", "markdown", "mdx", "txt"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        })
+    {
         for block in ddipe::blocks(lines) {
             let defensive = block.closed && block.defensive();
             let start = block.start + 1;
@@ -294,9 +345,10 @@ fn eligible_lines(rel: &Path, lines: &[&str]) -> Vec<bool> {
 pub fn extract_item_capabilities(
     item: &Discovered,
     item_findings: &[RawFinding],
+    structured_start: usize,
 ) -> Vec<Capability> {
     use Capability::*;
-    let mut out = BTreeSet::new();
+    let mut out = item.settings_capabilities.clone();
     let mut suppressed = BTreeSet::new();
     let location_findings: BTreeSet<_> = item_findings
         .iter()
@@ -304,10 +356,17 @@ pub fn extract_item_capabilities(
         .collect();
     for hook in &item.hooks {
         out.insert(CodeExec);
-        add_command_capabilities(&hook.text, &mut out);
+        if item.kind == Kind::Plugin {
+            add_plugin_command_capabilities(&hook.text, &mut out);
+        } else {
+            add_command_capabilities(&hook.text, &mut out);
+            if item.kind == Kind::Settings {
+                add_settings_command_capabilities(&hook.text, &mut out);
+            }
+        }
     }
     for site in &item.mcp {
-        add_mcp_capabilities(&site.entry, &mut out);
+        add_mcp_capabilities(&site.entry, item.kind == Kind::Plugin, &mut out);
     }
     for text in item.texts.iter().filter(|text| !item.is_structured(text)) {
         let rel = Path::new(&text.rel);
@@ -315,20 +374,39 @@ pub fn extract_item_capabilities(
             continue;
         }
         let lines: Vec<_> = text.text.lines().collect();
-        let eligible = eligible_lines(rel, &lines);
+        let is_rules = item.kind == Kind::Rules;
+        let eligible = eligible_lines(rel, &lines, is_rules);
+        let inherited = is_rules.then(|| rules_files::inherited_prohibitions(&lines));
         for (i, line) in lines.iter().enumerate() {
             let loc = (text.path.as_path(), i + 1);
-            let remote = eligible[i] && has_remote_url(line);
-            let external = remote || !has_url(line);
-            if !eligible[i] && location_findings.contains(&loc) {
-                suppressed.insert(loc);
+            if !eligible[i] || inherited.as_ref().is_some_and(|flags| flags[i]) {
+                if location_findings.contains(&loc) {
+                    suppressed.insert(loc);
+                }
+                continue;
             }
-            if eligible[i] {
-                add_text_capabilities(line, remote, external, &mut out);
+            if is_rules {
+                for clause in rules_files::clauses(line) {
+                    let active = clause.active();
+                    if active.len() < clause.text.len() && location_findings.contains(&loc) {
+                        suppressed.insert(loc);
+                    }
+                    let remote = has_remote_url(active);
+                    add_text_capabilities(active, remote, remote || !has_url(active), &mut out);
+                    if rules_files::sensitive_read(active) {
+                        out.insert(SecretRead);
+                    }
+                    if rules_files::control_write(active) {
+                        out.insert(PersistenceWrite);
+                    }
+                }
+            } else {
+                let remote = has_remote_url(line);
+                add_text_capabilities(line, remote, remote || !has_url(line), &mut out);
             }
         }
     }
-    for finding in item_findings {
+    for (index, finding) in item_findings.iter().enumerate() {
         if finding
             .file
             .as_deref()
@@ -342,13 +420,23 @@ pub fn extract_item_capabilities(
         {
             continue;
         }
+        let medium = finding.severity >= Severity::Medium;
         if matches!(finding.rule, "TC001" | "TC003" | "TC013") {
+            if item.kind == Kind::Settings {
+                continue;
+            }
+            if item.kind == Kind::Plugin && index >= structured_start {
+                // Network signals for these findings come from the full command.
+                if finding.rule == "TC001" && medium {
+                    out.insert(CodeExec);
+                }
+                continue;
+            }
             let normalized = finding.excerpt.replace(super::URL_REDACTED, "redacted");
             if has_url(&normalized) && !has_remote_url(&normalized) {
                 continue;
             }
         }
-        let medium = finding.severity >= Severity::Medium;
         match finding.rule {
             "TC012" | "MC004" => {
                 out.insert(SecretRead);
@@ -405,6 +493,8 @@ pub struct CapabilityChain {
     pub sources: Vec<String>,
     pub intermediaries: Vec<String>,
     pub sinks: Vec<String>,
+    #[serde(skip)]
+    pub(super) role_counts: [usize; 3],
 }
 
 const ROLE_LIMIT: usize = 5;
@@ -452,6 +542,7 @@ fn chain(agent: Agent, rule: &str, severity: Severity, roles: [&[&str]; 3]) -> C
         sources: ids(sources),
         intermediaries: ids(intermediaries),
         sinks: ids(sinks),
+        role_counts: [sources.len(), intermediaries.len(), sinks.len()],
     }
 }
 

@@ -92,7 +92,7 @@ impl Budget {
 
     /// Admit one more file expected to need `expected` bytes; the bytes are
     /// charged separately with what was actually read.
-    fn admit_file(&mut self, expected: u64) -> bool {
+    pub(super) fn admit_file(&mut self, expected: u64) -> bool {
         if self.exhausted
             || self.files >= self.max_files
             || self.bytes.saturating_add(expected) > self.max_bytes
@@ -104,7 +104,7 @@ impl Budget {
         true
     }
 
-    fn charge(&mut self, bytes: u64) {
+    pub(super) fn charge(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
@@ -225,10 +225,55 @@ pub fn tree_hash(files: &[FileRecord]) -> String {
     format!("sha256:{}", sha256_hex(&buf))
 }
 
+#[derive(Default)]
+pub(super) struct ConfigIdentities {
+    pub standard: FileIdentities,
+    pub plugin: FileIdentities,
+    pub plugin_root: Option<PathBuf>,
+    pub plugin_inventory_incomplete: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FileIdentities {
+    paths: HashSet<PathBuf>,
+    #[cfg(unix)]
+    inodes: HashSet<(u64, u64)>,
+}
+
+impl FileIdentities {
+    pub fn register(&mut self, path: &Path) {
+        let Ok(path) = path.canonicalize() else {
+            return;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            self.paths.insert(path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.inodes.insert((meta.dev(), meta.ino()));
+            }
+        }
+    }
+
+    fn contains(&self, path: &Path, _meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.inodes.contains(&(_meta.dev(), _meta.ino())) {
+                return true;
+            }
+        }
+        self.paths.contains(path)
+    }
+}
+
 pub struct ReadCtx<'a> {
     pub max_file_bytes: u64,
     pub budget: &'a mut Budget,
     pub display: &'a PathDisplay,
+    pub(super) identities: Option<&'a ConfigIdentities>,
 }
 
 struct Walk<'c, 'a> {
@@ -242,6 +287,7 @@ struct Walk<'c, 'a> {
     entries: usize,
     dirs: usize,
     dependency: bool,
+    plugin_manifests: bool,
     dependency_files: usize,
     dependency_bytes: u64,
 }
@@ -266,26 +312,61 @@ pub fn read_tree(root: &Path, top_level: Option<&[&str]>, ctx: &mut ReadCtx<'_>)
             };
         }
     };
-    let mut walk = Walk {
-        ctx,
-        root_canon: root_canon.clone(),
-        visited: HashSet::from([root_canon.clone()]),
-        out: DirContent::default(),
-        stopped: false,
-        files: 0,
-        bytes: 0,
-        entries: 0,
-        dirs: 0,
-        dependency: false,
-        dependency_files: 0,
-        dependency_bytes: 0,
-    };
+    let mut walk = Walk::new(ctx, root_canon.clone());
+    walk.plugin_manifests = top_level.is_some();
     walk.dir(&root_canon, "", 0, top_level);
     walk.out.files.sort();
     walk.out
 }
 
-impl Walk<'_, '_> {
+/// Read a single contained rule file using the ordinary content budgets.
+pub(super) fn read_rule_file(
+    path: &Path,
+    target: &Path,
+    meta: &std::fs::Metadata,
+    rel: &str,
+    ctx: &mut ReadCtx<'_>,
+) -> DirContent {
+    let mut walk = Walk::new(ctx, PathBuf::new());
+    if meta.is_file() && target.canonicalize().is_ok_and(|p| p == target) {
+        let secret = [path, target].iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| is_secret_bearing(&n.to_string_lossy()))
+        });
+        walk.file(path, target, rel, meta, secret);
+        for text in &mut walk.out.texts {
+            text.path = path.to_path_buf();
+        }
+        for finding in &mut walk.out.findings {
+            finding.file = Some(path.to_path_buf());
+        }
+        if walk.out.texts.is_empty() && !walk.out.files.is_empty() {
+            walk.note("parse_error", path);
+        }
+    } else {
+        walk.note("unreadable", path);
+    }
+    walk.out
+}
+
+impl<'c, 'a> Walk<'c, 'a> {
+    fn new(ctx: &'c mut ReadCtx<'a>, root_canon: PathBuf) -> Self {
+        Self {
+            ctx,
+            visited: HashSet::from([root_canon.clone()]),
+            root_canon,
+            out: DirContent::default(),
+            stopped: false,
+            files: 0,
+            bytes: 0,
+            entries: 0,
+            dirs: 0,
+            dependency: false,
+            plugin_manifests: false,
+            dependency_files: 0,
+            dependency_bytes: 0,
+        }
+    }
     fn note(&mut self, reason: &str, path: &Path) {
         let shown = self.ctx.display.show(path);
         self.out.incomplete.push(format!("{reason}:{shown}"));
@@ -379,14 +460,41 @@ impl Walk<'_, '_> {
                 || target
                     .file_name()
                     .is_some_and(|n| is_secret_bearing(&n.to_string_lossy()));
-            self.file(&target, rel, &meta, secret);
+            self.file(path, &target, rel, &meta, secret);
         } else {
             // FIFOs, sockets, devices: never opened.
             self.note("unreadable", path);
         }
     }
 
-    fn file(&mut self, path: &Path, rel: &str, meta: &std::fs::Metadata, secret: bool) {
+    fn file(
+        &mut self,
+        logical: &Path,
+        path: &Path,
+        rel: &str,
+        meta: &std::fs::Metadata,
+        secret: bool,
+    ) {
+        let own_manifest = self.plugin_manifests
+            && path == logical
+            && super::discover::STRUCTURED.contains(&rel)
+            && self.root_canon.join(rel) == path;
+        if let Some(identities) = self.ctx.identities {
+            if identities.plugin_inventory_incomplete && !own_manifest {
+                return self.note("plugin_inventory_incomplete", logical);
+            }
+            let plugin_config = identities.plugin.contains(path, meta)
+                || identities.plugin_root.as_ref().is_some_and(|root| {
+                    path.starts_with(root)
+                        && super::discover::STRUCTURED
+                            .iter()
+                            .any(|name| path.ends_with(name))
+                });
+            if identities.standard.contains(path, meta) || (plugin_config && !own_manifest) {
+                return self.note("settings_alias_not_scanned", logical);
+            }
+        }
+        let protect = secret || own_manifest;
         let len = meta.len();
         let expected = if self.dependency {
             0
@@ -441,7 +549,7 @@ impl Walk<'_, '_> {
         }
         self.out.files.push(FileRecord {
             rel: rel.to_string(),
-            sha256: if secret {
+            sha256: if protect {
                 format!("hmac:{}", keyed_hex(&bytes))
             } else {
                 sha256_hex(&bytes)
@@ -457,6 +565,8 @@ impl Walk<'_, '_> {
                 "secret-bearing file bundled in the item (rules still run; excerpts are withheld)",
                 "",
             ));
+        }
+        if protect {
             for f in &mut findings {
                 f.excerpt = SECRET_EXCERPT.to_string();
             }
@@ -467,7 +577,7 @@ impl Walk<'_, '_> {
                 rel: rel.to_string(),
                 path: path.to_path_buf(),
                 text: String::from_utf8_lossy(&bytes).into_owned(),
-                secret,
+                secret: protect,
             });
         }
     }
@@ -537,25 +647,6 @@ pub(crate) fn read_verified(
     }
 }
 
-/// Open without blocking on a FIFO swapped in after the stat, and read at
-/// most `cap` bytes (configs; a final symlink is followed).
-pub(crate) fn read_capped_to(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    let mut buf = Vec::new();
-    file.take(cap).read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
 fn looks_binary(bytes: &[u8]) -> bool {
     let prefix = &bytes[..bytes.len().min(8192)];
     prefix.contains(&0)
@@ -621,7 +712,7 @@ fn unexplained_exec(rel: &str, bytes: &[u8], meta: &std::fs::Metadata) -> bool {
             });
         meta.permissions().mode() & 0o111 != 0
             && !script_ext
-            && !(bytes.starts_with(b"#!") && !looks_binary(bytes))
+            && (!bytes.starts_with(b"#!") || looks_binary(bytes))
     }
     #[cfg(not(unix))]
     {
@@ -702,6 +793,7 @@ mod tests {
             max_file_bytes: max,
             budget: &mut budget,
             display: &display,
+            identities: None,
         };
         read_tree(root, None, &mut ctx)
     }
@@ -712,6 +804,7 @@ mod tests {
             max_file_bytes: 1024,
             budget,
             display: &display,
+            identities: None,
         };
         read_tree(root, None, &mut ctx)
     }
@@ -750,6 +843,7 @@ mod tests {
                 max_file_bytes: 1024,
                 budget: &mut budget,
                 display: &display,
+                identities: None,
             };
             let first = read_tree(dir.path(), None, &mut ctx);
             assert_eq!(first.files.len(), 1);
@@ -774,6 +868,7 @@ mod tests {
             max_file_bytes: 1,
             budget: &mut budget,
             display: &display,
+            identities: None,
         };
         let content = read_tree(dir.path(), None, &mut ctx);
         assert_eq!(content.files.len(), 2);

@@ -1,6 +1,5 @@
 //! `vettalon toolchain`: a local, offline audit of what coding agents have
-//! installed (Claude Code skills, plugins, hooks and MCP servers; Codex MCP
-//! servers and skills). Behaviour contract: `docs/TOOLCHAIN-AUDIT.md`.
+//! installed (skills, plugins, MCP servers, rules and settings). Behaviour contract: `docs/TOOLCHAIN-AUDIT.md`.
 //!
 //! Audited content is untrusted data. Nothing here executes it, passes it to
 //! a shell, or sends it to a model. Unknown, unreadable or over-limit input
@@ -24,12 +23,17 @@ mod cli;
 pub mod content;
 mod ddipe;
 pub mod discover;
+mod finding_window;
+mod jsonc;
 pub mod mcp;
 mod npm;
 pub mod pins;
 pub mod report;
 pub mod rules;
+mod rules_files;
 pub mod sarif;
+mod settings;
+mod settings_exec;
 
 pub use cli::{AuditOptions, Format, cmd_audit, cmd_pin, cmd_pins, parse_fail_on};
 
@@ -38,7 +42,7 @@ pub use cli::{AuditOptions, Format, cmd_audit, cmd_pin, cmd_pins, parse_fail_on}
 pub const EXIT_INCOMPLETE: i32 = 2;
 
 /// Version of the static rule set; recorded in every report.
-pub const RULES_VERSION: &str = "tc-rules-3";
+pub const RULES_VERSION: &str = "tc-rules-4";
 /// JSON schema id of the audit report.
 pub const SCHEMA: &str = "vettalon.toolchain/1";
 /// Hidden override of the user's home directory (tests only).
@@ -71,13 +75,33 @@ pub const EXCERPT_CHARS: usize = 200;
 pub enum Agent {
     Claude,
     Codex,
+    Cursor,
+    Windsurf,
+    Vscode,
+    Gemini,
+    Shared,
 }
 
 impl Agent {
+    pub const ALL: [Self; 7] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Cursor,
+        Self::Windsurf,
+        Self::Vscode,
+        Self::Gemini,
+        Self::Shared,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Cursor => "cursor",
+            Agent::Windsurf => "windsurf",
+            Agent::Vscode => "vscode",
+            Agent::Gemini => "gemini",
+            Agent::Shared => "shared",
         }
     }
 }
@@ -88,6 +112,8 @@ pub enum Kind {
     Skill,
     Plugin,
     Mcp,
+    Rules,
+    Settings,
 }
 
 impl Kind {
@@ -96,6 +122,8 @@ impl Kind {
             Kind::Skill => "skill",
             Kind::Plugin => "plugin",
             Kind::Mcp => "mcp",
+            Kind::Rules => "rules",
+            Kind::Settings => "settings",
         }
     }
 }
@@ -116,16 +144,15 @@ impl Scope {
     }
 }
 
-/// `--agent claude|codex|all`.
+/// Parse an individual agent or the default `all` selection.
 pub fn parse_agents(value: &str) -> Result<Vec<Agent>, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "claude" => Ok(vec![Agent::Claude]),
-        "codex" => Ok(vec![Agent::Codex]),
-        "all" => Ok(vec![Agent::Claude, Agent::Codex]),
-        other => Err(format!(
-            "--agent must be claude, codex or all (got {other:?})"
-        )),
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("all") {
+        return Ok(Agent::ALL.to_vec());
     }
+    Agent::ALL.into_iter().find(|agent| value.eq_ignore_ascii_case(agent.as_str()))
+        .map(|agent| vec![agent])
+        .ok_or_else(|| format!("--agent must be claude, codex, cursor, windsurf, vscode, gemini, shared or all (got {value:?})"))
 }
 
 /// `--scope user|project|all`.

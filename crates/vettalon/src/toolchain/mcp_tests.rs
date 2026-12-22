@@ -8,12 +8,10 @@ const SECRET: &str = "sk-test-AAAAAAAAAAAAAAAAAAAAAAAA"; // gitleaks:allow (fake
 
 fn rules_for(raw: Value) -> Vec<RawFinding> {
     let mut out = Vec::new();
-    entry_rules(
-        &McpEntry::new("srv", raw),
-        Path::new("/Users/x/.claude.json"),
-        Some(3),
-        &mut out,
-    );
+    let entry = McpEntry::new("test", raw);
+    let path = Path::new("/config.json");
+    entry_rules(&entry, path, Some(1), &mut out);
+    inline_secrets(&entry, path, Some(1), |finding| out.push(finding()));
     out
 }
 

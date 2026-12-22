@@ -238,7 +238,7 @@ fn plugins_from_manifest_with_hooks_and_mcp() {
     let manifest = serde_json::json!({
         "version": 2,
         "plugins": {"tool@mkt": [{"scope": "user", "installPath": install, "version": "1.4.1"}],
-                    "other@mkt": [{"scope": "project", "projectPath": "/Users/x/elsewhere", "installPath": install}]}
+                    "other@mkt": [{"scope": "project", "projectPath": "/home/x/elsewhere", "installPath": install}]}
     });
     write(
         &f.home.join(".claude/plugins/installed_plugins.json"),
@@ -285,7 +285,7 @@ fn claude_json_user_and_project_servers_and_project_mcp_json() {
         "mcpServers": {"remote": {"type": "http", "url": "https://mcp.example.invalid"}},
         "projects": {
             f.project.to_string_lossy(): {"mcpServers": {"local": {"type": "stdio", "command": "node", "args": ["s.js"]}}},
-            "/Users/x/other": {"mcpServers": {"ignored": {"command": "node"}}}
+            "/home/x/other": {"mcpServers": {"ignored": {"command": "node"}}}
         }
     });
     write(
@@ -323,12 +323,13 @@ fn codex_config_and_skills() {
     assert_eq!(
         ids(&d),
         [
-            "codex:mcp:user:docs",
             "codex:skill:user:c1",
-            "codex:skill:user:c1#2"
+            "codex:skill:user:c1#2",
+            "codex:mcp:user:docs",
+            "codex:settings:user:.codex/config.toml"
         ]
     );
-    assert_eq!(d.items[0].mcp[0].line, Some(3));
+    assert_eq!(d.items[2].mcp[0].line, Some(3));
     let claude_only = run(&f, &[Agent::Claude], ALL_SCOPES);
     assert!(claude_only.items.is_empty());
 }
@@ -390,5 +391,183 @@ fn item_limits_do_not_starve_later_discovered_skills() {
             super::super::rules::scan_text(&t.path, &t.text, t.is_instruction(), &mut findings);
         }
         assert!(findings.iter().any(|f| f.rule == "TC001"));
+    }
+}
+
+#[test]
+fn expansion_limits_are_independent_per_source_and_globally() {
+    let mut files = HashMap::new();
+    let mut total = 0;
+    for _ in 0..MAX_CONFIG_ENTRIES {
+        assert!(admit_entry(&mut files, &mut total, Path::new("one")));
+    }
+    assert!(!admit_entry(&mut files, &mut total, Path::new("one")));
+    for i in MAX_CONFIG_ENTRIES..MAX_AUDIT_ENTRIES {
+        assert!(admit_entry(
+            &mut files,
+            &mut total,
+            Path::new(&i.to_string())
+        ));
+    }
+    assert!(!admit_entry(&mut files, &mut total, Path::new("another")));
+    assert_eq!(total, MAX_AUDIT_ENTRIES);
+}
+
+#[test]
+fn plugin_expansions_report_source_at_local_and_global_limits() {
+    for (rel, reason, key) in [
+        ("hooks/hooks.json", "hook_limit_reached", "command"),
+        (
+            ".claude-plugin/plugin.json",
+            "description_limit_reached",
+            "description",
+        ),
+        (".mcp.json", "mcp_server_limit_reached", "server"),
+    ] {
+        let f = fake();
+        let display = PathDisplay::new(&f.home);
+        let sel = Selection {
+            home: f.home.clone(),
+            project: f.project.clone(),
+            agents: ALL_AGENTS.to_vec(),
+            scopes: ALL_SCOPES.to_vec(),
+        };
+        let source = f.home.join(rel);
+        let text = |n| {
+            if key == "server" {
+                Value::Object(
+                    (0..n)
+                        .map(|i| {
+                            (
+                                format!("id{i}"),
+                                serde_json::json!({"url":"https://example.org"}),
+                            )
+                        })
+                        .collect(),
+                )
+                .to_string()
+            } else {
+                Value::Array(vec![serde_json::json!({(key):"fixture"}); n]).to_string()
+            }
+        };
+        for (count, exhausted, truncated) in
+            [(512, false, false), (513, false, true), (1, true, true)]
+        {
+            let mut d = Discoverer::new(&sel, 1024, &display, Budget::default());
+            if exhausted {
+                d.expanded.server_count = MAX_AUDIT_ENTRIES;
+                d.expanded.hook_count = MAX_AUDIT_ENTRIES;
+                d.expanded.description_count = MAX_AUDIT_ENTRIES;
+            }
+            let mut item =
+                Discovered::new(Agent::Claude, Kind::Plugin, Scope::User, "fixture", &f.home);
+            d.plugin_manifest(
+                &mut item,
+                &TextFile {
+                    rel: rel.into(),
+                    path: source.clone(),
+                    text: text(count),
+                    secret: false,
+                },
+            );
+            assert_eq!(
+                item.incomplete
+                    .iter()
+                    .any(|note| note.contains(reason) && note.contains(rel)),
+                truncated,
+                "{rel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn plugin_install_limits_bound_expansion_before_identity_lookups() {
+    let f = fake();
+    let display = PathDisplay::new(&f.home);
+    let sel = Selection {
+        home: f.home.clone(),
+        project: f.project.clone(),
+        agents: vec![Agent::Shared],
+        scopes: vec![Scope::Project],
+    };
+    let name = "long-name".repeat(500);
+    let manifest = f.home.join("installed_plugins.json");
+    let ordinary = f.project.join("ordinary");
+    write(&ordinary.join("SKILL.md"), "Write tests.");
+    let record = |path: &str| serde_json::json!({"installPath":path,"version":"1","scope":"project","projectPath":"unselected"});
+    let exact_bytes = 2 * (name.len() * 8 + "first".len() + "unselected".len() + 8);
+    for (records, count, bytes, limited) in [
+        (2, 2, exact_bytes, false),
+        (3, 2, usize::MAX, true),
+        (3, 8, exact_bytes, true),
+    ] {
+        let mut d = Discoverer::new(&sel, 1024, &display, Budget::default());
+        let entries = ["first", "other", "third"]
+            .into_iter()
+            .take(records)
+            .map(record)
+            .collect::<Vec<_>>();
+        let value = serde_json::json!({"plugins":{(name.as_str()):entries}});
+        let mut quota = InstallQuota::new(count, bytes);
+        let installs = d.parse_installs(&value, &manifest, &mut quota).unwrap();
+        assert_eq!(installs.len(), 2);
+        assert!(Arc::ptr_eq(&installs[0].key, &installs[1].key));
+        assert_eq!(d.inventory_lookups, 0);
+        d.inventory_plugin_configs(&installs);
+        assert_eq!(d.inventory_lookups, 2);
+        assert_eq!(d.identities.plugin_inventory_incomplete, limited);
+        let budget_before = (d.budget.files, d.budget.bytes);
+        let content = d.read(&ordinary, None);
+        if limited {
+            assert!(content.files.is_empty() && content.texts.is_empty());
+            assert_eq!((d.budget.files, d.budget.bytes), budget_before);
+        } else {
+            assert_eq!(content.files.len(), 1);
+            assert_eq!(content.texts.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn malformed_plugin_records_share_one_diagnostic_and_consume_inventory_quota() {
+    let f = fake();
+    let display = PathDisplay::new(&f.home);
+    let sel = Selection {
+        home: f.home.clone(),
+        project: f.project.clone(),
+        agents: vec![Agent::Claude],
+        scopes: vec![Scope::User],
+    };
+    let manifest = f.home.join(".claude/plugins/installed_plugins.json");
+    let record = |name: &str| serde_json::json!({"installPath": f.home.join(".claude/plugins/cache/demo").join(name), "version":"1"});
+    let parse_error = format!("parse_error:{}", display.show(&manifest));
+    let inventory_limit = format!("plugin_inventory_limit_reached:{}", display.show(&manifest));
+
+    for (bad_keys, retained, limited) in [(1, 2, false), (5_000, 1, true)] {
+        let mut plugins = serde_json::Map::new();
+        plugins.insert("a-first".into(), record("first"));
+        plugins.insert("b-missing-path".into(), serde_json::json!({}));
+        for i in 0..bad_keys {
+            plugins.insert(format!("c-invalid-{i:04}"), Value::Null);
+        }
+        plugins.insert("z-last".into(), record("last"));
+        let value = serde_json::json!({"plugins":plugins});
+        let mut d = Discoverer::new(&sel, 1024, &display, Budget::default());
+        let mut quota = InstallQuota::new(4, usize::MAX);
+        let installs = d.parse_installs(&value, &manifest, &mut quota).unwrap();
+        assert_eq!(installs.len(), retained);
+        assert_eq!(installs[0].key.as_ref(), "a-first");
+        assert_eq!(quota.remaining, 0);
+        assert_eq!(d.inventory_lookups, 0);
+        d.inventory_plugin_configs(&installs);
+        assert_eq!(d.inventory_lookups, retained);
+        assert_eq!(d.identities.plugin_inventory_incomplete, limited);
+        let expected = if limited {
+            vec![parse_error.clone(), inventory_limit.clone()]
+        } else {
+            vec![parse_error.clone()]
+        };
+        assert_eq!(d.out.incomplete, expected);
     }
 }

@@ -15,17 +15,42 @@ use super::content::FileRecord;
 use super::discover::{Discovered, McpSite};
 use super::{
     Agent, Kind, RawFinding, Scope, URL_REDACTED, clean_text, is_secret_name, is_secret_shaped,
-    keyed_hex, redact_url_with, redacted, rules, sha256_hex,
+    keyed_hex, redact_url_with, redact_urls_in_text, redacted, rules, sha256_hex,
 };
 use crate::audit::schema::Severity;
 
 /// Keys whose every value is a secret.
 const SECRET_CONTAINERS: &[&str] = &["env", "headers", "http_headers"];
 
+fn sensitive_identifier(name: &str) -> bool {
+    is_secret_shaped(name) || redact_urls_in_text(name) != name
+}
+
+pub(super) fn safe_identifier(name: &str) -> String {
+    if sensitive_identifier(name) {
+        let digest = keyed_hex(name.as_bytes());
+        format!("redacted-key-{}", &digest[..16])
+    } else {
+        clean_text(name)
+    }
+}
+
+fn has_sensitive_keys(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, child)| sensitive_identifier(key) || has_sensitive_keys(child)),
+        Value::Array(values) => values.iter().any(has_sensitive_keys),
+        _ => false,
+    }
+}
+
 /// One configured MCP server.
 #[derive(Clone)]
 pub struct McpEntry {
     pub name: String,
+    comparison_key: String,
+    pub(super) name_capabilities: Vec<super::capabilities::Capability>,
     raw: Value,
 }
 
@@ -59,7 +84,9 @@ impl Redact {
 impl McpEntry {
     pub fn new(name: &str, raw: Value) -> Self {
         McpEntry {
-            name: name.to_string(),
+            name: safe_identifier(name),
+            comparison_key: keyed_hex(name.trim().to_ascii_lowercase().as_bytes()),
+            name_capabilities: super::capabilities::mcp_name_capabilities(name),
             raw,
         }
     }
@@ -126,12 +153,14 @@ impl McpEntry {
         redact_value(&self.raw, false, mode)
     }
 
-    /// `sha256:` over the canonical JSON with secrets replaced by their hash.
+    /// Canonical redacted JSON, keyed as a whole when it contains sensitive keys.
     pub fn hash(&self) -> String {
-        format!(
-            "sha256:{}",
-            sha256_hex(canonical(&self.redacted_value(Redact::Hash)).as_bytes())
-        )
+        let content = canonical(&self.redacted_value(Redact::Hash));
+        if has_sensitive_keys(&self.raw) {
+            format!("hmac:{}", keyed_hex(content.as_bytes()))
+        } else {
+            format!("sha256:{}", sha256_hex(content.as_bytes()))
+        }
     }
 
     /// Per-field hashes (field name, hash of the redacted field) so a
@@ -142,9 +171,15 @@ impl McpEntry {
             .as_object()
             .map(|m| {
                 m.iter()
-                    .map(|(k, v)| FileRecord {
-                        rel: clean_text(k),
-                        sha256: sha256_hex(canonical(v).as_bytes()),
+                    .map(|(k, v)| {
+                        let rel = safe_identifier(k);
+                        let bytes = canonical(v);
+                        let sha256 = if sensitive_identifier(k) || has_sensitive_keys(v) {
+                            format!("hmac:{}", keyed_hex(bytes.as_bytes()))
+                        } else {
+                            sha256_hex(bytes.as_bytes())
+                        };
+                        FileRecord { rel, sha256 }
                     })
                     .collect()
             })
@@ -523,25 +558,24 @@ fn literal_secret(key: &str, value: &str) -> bool {
     is_secret_shaped(v) || (is_secret_name(key) && v.chars().count() >= 8)
 }
 
-fn object_pairs<'a>(raw: &'a Value, key: &str) -> Vec<(&'a str, String)> {
-    raw.get(key)
-        .and_then(Value::as_object)
-        .map(|m| m.iter().map(|(k, v)| (k.as_str(), value_text(v))).collect())
-        .unwrap_or_default()
-}
-
-/// Every MCP rule except MC002 for one entry.
-pub fn entry_rules(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFinding>) {
+/// Fixed-size MCP findings for one entry. MC004 is streamed separately.
+pub fn entry_rules(
+    entry: &McpEntry,
+    file: &Path,
+    line: Option<usize>,
+    out: &mut Vec<RawFinding>,
+) -> rules::RuleOutcome {
+    let mut outcome = rules::RuleOutcome::default();
     if let Some(cl) = entry.display_command_line() {
-        rules::scan_command(Some(file), line, &cl, out);
+        outcome.merge(rules::scan_command(Some(file), line, &cl, out));
     }
     if let Some(u) = entry.display_url() {
-        rules::scan_command(Some(file), line, &u, out);
+        outcome.merge(rules::scan_command(Some(file), line, &u, out));
     }
     mc001(entry, file, line, out);
     mc003(entry, file, line, out);
-    mc004(entry, file, line, out);
     mc005(entry, file, line, out);
+    outcome
 }
 
 fn mc001(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFinding>) {
@@ -590,31 +624,63 @@ fn mc003(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFi
     }
 }
 
-fn mc004(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFinding>) {
-    let mut hits: Vec<String> = Vec::new();
-    for container in SECRET_CONTAINERS {
-        for (k, v) in object_pairs(&entry.raw, container) {
-            if literal_secret(k, &v) {
-                hits.push(format!("{container} {k} {}", redacted(&v)));
-            }
-        }
-    }
-    let args = entry.args();
-    for (i, a) in args.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|j| args[j].as_str());
-        if secret_arg(prev, a) && !ENV_REF_RE.is_match(a) {
-            hits.push(format!("args[{i}] {}", redacted(a)));
-        }
-    }
-    for h in hits {
-        out.push(RawFinding::new(
+pub(super) fn inline_secrets(
+    entry: &McpEntry,
+    file: &Path,
+    line: Option<usize>,
+    mut emit: impl FnMut(&dyn Fn() -> RawFinding),
+) -> bool {
+    let mut found = false;
+    let finding = |excerpt: &str| {
+        RawFinding::new(
             "MC004",
             Severity::Medium,
             Some(file),
             line,
             "literal secret in the MCP entry (value redacted); prefer an environment reference",
-            &h,
-        ));
+            excerpt,
+        )
+    };
+    for container in SECRET_CONTAINERS {
+        if let Some(map) = entry.raw.get(container).and_then(Value::as_object) {
+            for (key, value) in map {
+                let value = scalar_text(value);
+                if literal_secret(key, &value) {
+                    found = true;
+                    emit(&|| {
+                        finding(&format!(
+                            "{container} {} {}",
+                            safe_identifier(key),
+                            redacted(&value)
+                        ))
+                    });
+                }
+            }
+        }
+    }
+    let mut prev: Option<std::borrow::Cow<str>> = None;
+    for (i, value) in entry
+        .raw
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let arg = scalar_text(value);
+        if secret_arg(prev.as_deref(), &arg) && !ENV_REF_RE.is_match(&arg) {
+            found = true;
+            emit(&|| finding(&format!("args[{i}] {}", redacted(&arg))));
+        }
+        prev = Some(arg);
+    }
+    found
+}
+
+fn scalar_text(value: &Value) -> std::borrow::Cow<'_, str> {
+    match value {
+        Value::String(value) => std::borrow::Cow::Borrowed(value),
+        other => std::borrow::Cow::Owned(value_text(other)),
     }
 }
 
@@ -685,7 +751,7 @@ pub(super) fn shadowing(items: &[Discovered]) -> Vec<(usize, RawFinding)> {
     let mut groups: BTreeMap<(Agent, String), Vec<Definition<'_>>> = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
         for site in &item.mcp {
-            let name = site.entry.name.trim().to_ascii_lowercase();
+            let name = site.entry.comparison_key.clone();
             groups
                 .entry((item.agent, name))
                 .or_default()
