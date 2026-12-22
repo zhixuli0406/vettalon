@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-22
+
+### Changed
+
+- Updated first-party copyright notices and npm author information to use Dudu Technology Ltd.
+- Synced the public CLI and its documentation with this release.
+
+### Fixed
+
+- Normalized the repository URL in all five npm manifests to the `git+https://` form.
+
 ## [0.10.0] - 2026-12-22
 
 ### Upgrade notes

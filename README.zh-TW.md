@@ -284,7 +284,7 @@ vettalon toolchain pin                        # 記下目前的雜湊（有 high
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-Vettalon v0.10.0 的 `tc-rules-4` 共 33 條規則，涵蓋自動執行的 hook 與任務、端點及憑證 helper、跳過審批、規則檔竄改，以及缺乏工具層硬性拒絕的禁令。報告也會列出 MCP 同名遮蔽及釘選後新增的高風險能力。詳見[指令、規則與報告格式](docs/TOOLCHAIN-AUDIT.md)。
+Vettalon 的 `tc-rules-4` 共 33 條規則，涵蓋自動執行的 hook 與任務、端點及憑證 helper、跳過審批、規則檔竄改，以及缺乏工具層硬性拒絕的禁令。報告也會列出 MCP 同名遮蔽及釘選後新增的高風險能力。詳見[指令、規則與報告格式](docs/TOOLCHAIN-AUDIT.md)。
 
 離線（隔離網路）部署：[docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md)（英文）。
 
