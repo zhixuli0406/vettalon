@@ -47,7 +47,7 @@ pub struct PinRecord {
     pub path: String,
     pub hash: String,
     pub pinned_at: String,
-    /// Per-file (skills, plugins) or per-field (MCP) hashes.
+    /// Per-file (skills, plugins, rules, settings) or per-field (MCP) hashes.
     pub files: Vec<FileRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
@@ -347,7 +347,7 @@ pub fn load(dir: &Path) -> Result<PinStore, String> {
             side.display()
         ));
     }
-    let store: PinStore = serde_json::from_slice(&bytes)
+    let mut store: PinStore = serde_json::from_slice(&bytes)
         .map_err(|e| format!("{} is malformed: {e}", path.display()))?;
     if store.schema != PINS_SCHEMA {
         return Err(format!(
@@ -357,7 +357,23 @@ pub fn load(dir: &Path) -> Result<PinStore, String> {
         ));
     }
     validate(&store, &path)?;
+    for pin in store.pins.iter_mut().filter(|pin| pin.kind == Kind::Mcp) {
+        pin.id = safe_mcp_pin_id(&pin.id);
+        for file in &mut pin.files {
+            file.rel = super::mcp::safe_identifier(&file.rel);
+        }
+    }
     Ok(store)
+}
+
+pub(super) fn safe_mcp_pin_id(id: &str) -> String {
+    let mut parts = id.splitn(4, ':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(agent), Some("mcp"), Some(scope), Some(name)) => {
+            format!("{agent}:mcp:{scope}:{}", super::mcp::safe_identifier(name))
+        }
+        _ => super::message(id),
+    }
 }
 
 fn plain_text(s: &str) -> bool {
@@ -460,10 +476,17 @@ fn replace_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 /// Save the store and its sidecar.
 pub fn save(dir: &Path, store: &PinStore) -> Result<(), String> {
-    ensure_dir(dir)?;
+    save_with_limit(dir, store, MAX_STORE_BYTES)
+}
+
+fn save_with_limit(dir: &Path, store: &PinStore, limit: u64) -> Result<(), String> {
     let mut json =
         serde_json::to_vec_pretty(store).map_err(|e| format!("cannot encode pins: {e}"))?;
     json.push(b'\n');
+    if json.len() as u64 > limit {
+        return Err(format!("pin store exceeds {limit} bytes"));
+    }
+    ensure_dir(dir)?;
     replace_atomic(dir, PINS_FILE, &json)?;
     replace_atomic(
         dir,
@@ -565,6 +588,45 @@ mod tests {
                 sha256: "a".repeat(64),
             }],
         }
+    }
+
+    #[test]
+    fn save_size_check_includes_newline_and_preserves_existing_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pins");
+        let before = PinStore::default();
+        save(&dir, &before).unwrap();
+        let old_json = std::fs::read(dir.join(PINS_FILE)).unwrap();
+        let old_sidecar = std::fs::read(dir.join(SIDECAR_FILE)).unwrap();
+        let mut next = PinStore::default();
+        next.pins.push(rec("claude:skill:user:a"));
+        let bytes = serde_json::to_vec_pretty(&next).unwrap().len() as u64;
+        assert!(save_with_limit(&dir, &next, bytes).is_err());
+        assert_eq!(std::fs::read(dir.join(PINS_FILE)).unwrap(), old_json);
+        assert_eq!(std::fs::read(dir.join(SIDECAR_FILE)).unwrap(), old_sidecar);
+        assert!(load(&dir).unwrap().pins.is_empty());
+        assert!(save_with_limit(&dir, &next, bytes + 1).is_ok());
+        assert_eq!(load(&dir).unwrap().pins.len(), 1);
+    }
+
+    #[test]
+    fn loading_legacy_mcp_pin_names_masks_sensitive_keys_but_keeps_old_digests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pins");
+        let mut store = PinStore::default();
+        let mut ordinary = rec("claude:mcp:user:ordinary");
+        ordinary.kind = Kind::Mcp;
+        let mut sensitive = rec("claude:mcp:user:https://opaque-fixture@example.org");
+        sensitive.kind = Kind::Mcp;
+        sensitive.files[0].rel = "https://opaque-field@example.org".into();
+        store.pins.extend([ordinary.clone(), sensitive.clone()]);
+        save(&dir, &store).unwrap();
+        let loaded = load(&dir).unwrap();
+        assert_eq!(loaded.pins[0], ordinary);
+        assert!(loaded.pins[1].id.contains("redacted-key-"));
+        assert!(loaded.pins[1].files[0].rel.starts_with("redacted-key-"));
+        assert_eq!(loaded.pins[1].hash, sensitive.hash);
+        assert_eq!(loaded.pins[1].files[0].sha256, sensitive.files[0].sha256);
     }
 
     #[test]

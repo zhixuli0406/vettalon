@@ -2,12 +2,12 @@ use super::*;
 
 #[test]
 fn home_paths_display_as_tilde() {
-    let d = PathDisplay::new(Path::new("/Users/x"));
+    let d = PathDisplay::new(Path::new("/home/x"));
     assert_eq!(
-        d.show(Path::new("/Users/x/.claude/skills/a")),
+        d.show(Path::new("/home/x/.claude/skills/a")),
         "~/.claude/skills/a"
     );
-    assert_eq!(d.show(Path::new("/Users/x")), "~");
+    assert_eq!(d.show(Path::new("/home/x")), "~");
     assert_eq!(d.show(Path::new("/opt/elsewhere")), "/opt/elsewhere");
 }
 
@@ -86,8 +86,11 @@ fn display_url_redacts_userinfo_query_and_fragment() {
 
 #[test]
 fn agent_and_scope_flags_parse() {
-    assert_eq!(parse_agents("all").unwrap(), [Agent::Claude, Agent::Codex]);
+    assert_eq!(parse_agents("all").unwrap(), Agent::ALL);
     assert_eq!(parse_scopes("project").unwrap(), [Scope::Project]);
-    assert!(parse_agents("cursor").is_err());
+    for agent in Agent::ALL {
+        assert_eq!(parse_agents(agent.as_str()).unwrap(), [agent]);
+    }
+    assert!(parse_agents("unknown-agent").is_err());
     assert!(parse_scopes("system").is_err());
 }

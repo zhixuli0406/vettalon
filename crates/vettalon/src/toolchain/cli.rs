@@ -4,7 +4,7 @@
 //! `--allow-incomplete`), or an argument, I/O or pin-store error. `pin`:
 //! `1` when refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -13,6 +13,7 @@ use super::capabilities::{
     Capability, analyze_capability_flows, capability_strings, extract_item_capabilities,
 };
 use super::discover::{Discovered, Discovery, discover};
+use super::finding_window::{FindingWindow, Retention};
 use super::npm::{self, NpmSpec, NpmUse};
 use super::pins::{self, PinRecord, PinStore};
 use super::report::{
@@ -21,12 +22,78 @@ use super::report::{
 };
 use super::{
     DEFAULT_MAX_FILE_BYTES, Kind, PathDisplay, RULES_VERSION, RawFinding, SCHEMA, SECRET_EXCERPT,
-    Scope, Selection, clean_text, mcp, rules, sarif,
+    Scope, Selection, clean_text, mcp, rules, rules_files, sarif,
 };
 use crate::audit::schema::Severity;
 use crate::tr;
 
 /// Paths listed per category in a PN001 message.
+const MAX_FINDINGS_PER_FILE: usize = 2_048;
+const MAX_FINDINGS: usize = 50_000;
+
+#[derive(Clone, Copy, Default)]
+struct ItemRisk {
+    high: bool,
+    dependency_tree: bool,
+}
+
+impl ItemRisk {
+    fn requires_acceptance(self, incomplete: bool) -> bool {
+        incomplete || self.high || self.dependency_tree
+    }
+}
+
+struct FindingCollector {
+    retained: FindingWindow<(usize, RawFinding)>,
+    risks: Vec<ItemRisk>,
+    highest: Option<Severity>,
+    clipped: HashSet<usize>,
+}
+
+impl FindingCollector {
+    fn new(items: usize, per_file: usize, total: usize) -> Self {
+        Self {
+            retained: FindingWindow::new(per_file, total),
+            risks: vec![ItemRisk::default(); items],
+            highest: None,
+            clipped: HashSet::new(),
+        }
+    }
+
+    fn record(&mut self, item: usize, finding: RawFinding) {
+        let file = finding.file.clone();
+        self.record_expected(
+            item,
+            file.as_deref(),
+            finding.severity,
+            finding.rule,
+            || finding,
+        );
+    }
+
+    fn record_expected(
+        &mut self,
+        item: usize,
+        file: Option<&std::path::Path>,
+        severity: Severity,
+        rule: &str,
+        create: impl FnOnce() -> RawFinding,
+    ) {
+        self.highest = self.highest.max(Some(severity));
+        self.risks[item].high |= severity >= Severity::High;
+        self.risks[item].dependency_tree |= rule == "TC011";
+        match self.retained.push(file, severity, || (item, create())) {
+            Retention::Kept => {}
+            Retention::Rejected => {
+                self.clipped.insert(item);
+            }
+            Retention::Evicted((discarded, _)) => {
+                self.clipped.insert(discarded);
+            }
+        }
+    }
+}
+
 const MAX_LISTED_PATHS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +141,8 @@ struct Analysis {
     capabilities: Vec<Vec<Capability>>,
     /// `(item index, finding)`.
     findings: Vec<(usize, RawFinding)>,
+    risks: Vec<ItemRisk>,
+    highest: Option<Severity>,
     incomplete: Vec<String>,
 }
 
@@ -89,36 +158,73 @@ fn withhold(findings: &mut [RawFinding]) {
     }
 }
 
-fn item_findings(item: &Discovered) -> Vec<RawFinding> {
+fn scan_item(
+    item: &Discovered,
+    disc: &Discovery,
+) -> (Vec<RawFinding>, rules::RuleOutcome, Vec<Capability>) {
     let mut out = item.read_findings.clone();
+    let mut outcome = item.read_outcome;
     for t in &item.texts {
         let mut found = Vec::new();
         if item.is_structured(t) {
-            rules::scan_hidden(&t.path, &t.text, &mut found);
+            outcome.merge(rules::scan_hidden(&t.path, &t.text, &mut found));
         } else {
-            rules::scan_text_in(
+            outcome.merge(rules::scan_text_in(
                 &t.path,
                 std::path::Path::new(&t.rel),
                 &t.text,
-                t.is_instruction(),
+                item.kind == Kind::Rules || t.is_instruction(),
                 &mut found,
-            );
+            ));
+            if item.kind == Kind::Rules {
+                outcome.merge(rules_files::tamper_scan(&t.path, &t.text, &mut found));
+                let denials: Vec<_> = disc
+                    .user_denials
+                    .get(&item.agent)
+                    .into_iter()
+                    .chain(
+                        (item.scope == Scope::Project)
+                            .then(|| disc.project_denials.get(&item.agent))
+                            .flatten(),
+                    )
+                    .collect();
+                if let Some(gap) = rules_files::soft_gap(&t.path, &t.text, &denials) {
+                    found.push(gap);
+                }
+            }
         }
         if t.secret {
             withhold(&mut found);
         }
         out.append(&mut found);
     }
+    let structured_start = out.len();
     for h in &item.hooks {
-        rules::scan_command(Some(h.file.as_path()), h.line, &h.text, &mut out);
+        outcome.merge(rules::scan_command(
+            Some(h.file.as_path()),
+            h.line,
+            &h.text,
+            &mut out,
+        ));
     }
     for d in &item.descriptions {
-        rules::scan_description(&d.file, d.line, &d.text, &mut out);
+        outcome.merge(rules::scan_description(&d.file, d.line, &d.text, &mut out));
     }
     for s in &item.mcp {
-        mcp::entry_rules(&s.entry, &s.file, s.line, &mut out);
+        outcome.merge(mcp::entry_rules(&s.entry, &s.file, s.line, &mut out));
     }
-    out
+    let capabilities = extract_item_capabilities(item, &out, structured_start);
+    match item.kind {
+        Kind::Plugin => withhold(&mut out[structured_start..]),
+        Kind::Settings => {
+            for finding in out.iter_mut().filter(|f| f.rule.starts_with("TC")) {
+                withhold(std::slice::from_mut(finding));
+            }
+        }
+        _ => {}
+    }
+
+    (out, outcome, capabilities)
 }
 
 async fn analyze(
@@ -127,15 +233,30 @@ async fn analyze(
     online: bool,
     display: &PathDisplay,
 ) -> Analysis {
-    let disc = discover(sel, max_file_bytes, display);
-    let mut findings = Vec::new();
+    let mut disc = discover(sel, max_file_bytes, display);
+    let mut collector =
+        FindingCollector::new(disc.items.len(), MAX_FINDINGS_PER_FILE, MAX_FINDINGS);
     let mut uses = Vec::new();
     let mut capabilities = Vec::with_capacity(disc.items.len());
-    for (i, item) in disc.items.iter().enumerate() {
-        let local = item_findings(item);
-        capabilities.push(extract_item_capabilities(item, &local));
-        findings.extend(local.into_iter().map(|f| (i, f)));
+    for i in 0..disc.items.len() {
+        let item = &disc.items[i];
+        let (local, outcome, mut caps) = scan_item(item, &disc);
+        collector.highest = collector.highest.max(outcome.highest);
+        collector.risks[i].high |= outcome
+            .highest
+            .is_some_and(|severity| severity >= Severity::High);
+        collector.risks[i].dependency_tree |= outcome.has_tc011;
+        for finding in local {
+            collector.record(i, finding);
+        }
         for s in &item.mcp {
+            let inline = mcp::inline_secrets(&s.entry, &s.file, s.line, |finding| {
+                collector.record_expected(i, Some(&s.file), Severity::Medium, "MC004", finding);
+            });
+            if inline && !caps.contains(&Capability::SecretRead) {
+                caps.push(Capability::SecretRead);
+                caps.sort_unstable();
+            }
             match npm::npm_package(&s.entry) {
                 Some(NpmSpec::Package { name, version }) => uses.push(NpmUse {
                     item: i,
@@ -145,17 +266,36 @@ async fn analyze(
                     version,
                 }),
                 Some(NpmSpec::Invalid(spec)) => {
-                    findings.push((i, npm::unparseable(&s.file, s.line, &spec)));
+                    collector.record(i, npm::unparseable(&s.file, s.line, &spec));
                 }
                 None => {}
             }
         }
+        capabilities.push(caps);
+        if outcome.truncated {
+            disc.items[i]
+                .incomplete
+                .push("rule_finding_limit_reached".into());
+        }
     }
     let mal_dir = crate::util::vettalon_home().join("mal-index");
     let mc002 = npm::check(&uses, online, &mal_dir).await;
-    findings.extend(mc002.findings);
-    findings.extend(mcp::shadowing(&disc.items));
+    for (i, finding) in mc002
+        .findings
+        .into_iter()
+        .chain(mcp::shadowing(&disc.items))
+    {
+        collector.record(i, finding);
+    }
+    for &i in &collector.clipped {
+        disc.items[i]
+            .incomplete
+            .push("finding_limit_reached".into());
+    }
     let mut incomplete = disc.incomplete.clone();
+    if collector.retained.limited {
+        incomplete.push("finding_limit_reached".into());
+    }
     incomplete.extend(mc002.incomplete);
     for item in &disc.items {
         incomplete.extend(item.incomplete.iter().map(|r| format!("{}: {r}", item.id)));
@@ -164,7 +304,9 @@ async fn analyze(
     Analysis {
         disc,
         capabilities,
-        findings,
+        findings: collector.retained.into_ordered(),
+        risks: collector.risks,
+        highest: collector.highest,
         incomplete,
     }
 }
@@ -283,13 +425,13 @@ fn pin_in_selection(pin: &PinRecord, sel: &Selection, project: &str) -> bool {
 
 fn build_report(
     sel: &Selection,
-    a: Analysis,
+    a: &mut Analysis,
     store: &PinStore,
     online: bool,
     display: &PathDisplay,
 ) -> ToolchainReport {
     let project = project_display(sel, display);
-    let mut raw: Vec<(usize, RawFinding)> = a.findings;
+    let mut raw = std::mem::take(&mut a.findings);
     let mut items = Vec::new();
     for (i, item) in a.disc.items.iter().enumerate() {
         let (pin, findings) = pin_state(item, store, &project, &a.capabilities[i]);
@@ -382,11 +524,20 @@ fn build_report(
             excerpt: String::new(),
         });
     }
+    let highest = a.highest.max(findings.iter().map(|f| f.severity).max());
+    let mut incomplete = std::mem::take(&mut a.incomplete);
+    clip_report_findings(
+        &mut items,
+        &mut findings,
+        &mut incomplete,
+        MAX_FINDINGS_PER_FILE,
+        MAX_FINDINGS,
+    );
     let summary = ReportSummary {
         items: items.len(),
         findings_by_severity: severity_counts(&findings),
-        complete: a.incomplete.is_empty(),
-        incomplete_reasons: a.incomplete,
+        complete: incomplete.is_empty(),
+        incomplete_reasons: incomplete,
     };
     ToolchainReport {
         schema: SCHEMA.into(),
@@ -403,6 +554,69 @@ fn build_report(
         findings,
         capability_graph: (!graph.nodes.is_empty()).then_some(graph),
         summary,
+        highest_severity: highest,
+    }
+}
+
+fn clip_report_findings(
+    items: &mut [ReportItem],
+    findings: &mut Vec<ReportFinding>,
+    incomplete: &mut Vec<String>,
+    per_file: usize,
+    limit: usize,
+) {
+    let too_many_in_file = {
+        let mut counts = HashMap::new();
+        findings
+            .iter()
+            .filter_map(|f| f.file.as_deref())
+            .any(|file| {
+                let count = counts.entry(file).or_insert(0);
+                *count += 1;
+                *count > per_file
+            })
+    };
+    if findings.len() <= limit && !too_many_in_file {
+        return;
+    }
+    findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    let mut counts = HashMap::new();
+    let mut affected = HashSet::new();
+    let mut total = 0;
+    findings.retain(|finding| {
+        let keep = total < limit
+            && finding.file.as_ref().is_none_or(|file| {
+                let count = counts.entry(file.clone()).or_insert(0);
+                if *count >= per_file {
+                    return false;
+                }
+                *count += 1;
+                true
+            });
+        if keep {
+            total += 1;
+        } else {
+            affected.insert(finding.item.clone());
+        }
+        keep
+    });
+    for item in items.iter_mut().filter(|item| affected.contains(&item.id)) {
+        item.complete = false;
+        let reason = "finding_limit_reached";
+        if !item
+            .incomplete_reasons
+            .iter()
+            .any(|existing| existing == reason)
+        {
+            item.incomplete_reasons.push(reason.into());
+            incomplete.push(format!("{}: {reason}", item.id));
+        }
+    }
+    if !incomplete
+        .iter()
+        .any(|reason| reason == "finding_limit_reached")
+    {
+        incomplete.push("finding_limit_reached".into());
     }
 }
 
@@ -461,8 +675,8 @@ pub async fn cmd_audit(opts: AuditOptions) -> i32 {
         Err(e) => return fail(&e),
     };
     let display = PathDisplay::new(&opts.selection.home);
-    let a = analyze(&opts.selection, opts.max_file_bytes, opts.online, &display).await;
-    let report = build_report(&opts.selection, a, &store, opts.online, &display);
+    let mut a = analyze(&opts.selection, opts.max_file_bytes, opts.online, &display).await;
+    let report = build_report(&opts.selection, &mut a, &store, opts.online, &display);
     let text = match opts.format {
         Format::Text => render_text(&report, opts.fail_on, opts.allow_incomplete),
         Format::Json => match serde_json::to_string_pretty(&report) {
@@ -490,7 +704,8 @@ pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32
         Err(e) => return fail(&e),
     };
     let display = PathDisplay::new(&sel.home);
-    let a = analyze(&sel, DEFAULT_MAX_FILE_BYTES, false, &display).await;
+    let mut a = analyze(&sel, DEFAULT_MAX_FILE_BYTES, false, &display).await;
+    let report = (!accept_risk).then(|| build_report(&sel, &mut a, &store, false, &display));
     let items = &a.disc.items;
     let selected: Vec<usize> = if ids.is_empty() {
         (0..items.len()).collect()
@@ -499,32 +714,33 @@ pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32
         for id in &ids {
             match items.iter().position(|it| &it.id == id) {
                 Some(i) => out.push(i),
-                None => return fail(&format!("no discovered item has id {id:?}")),
+                None => {
+                    return fail(&format!(
+                        "no discovered item has id {:?}",
+                        pins::safe_mcp_pin_id(id)
+                    ));
+                }
             }
         }
         out
     };
-    let risky: Vec<&str> = selected
-        .iter()
-        .filter(|&&i| {
-            !items[i].incomplete.is_empty()
-                || a.findings
-                    .iter()
-                    .any(|(j, f)| *j == i && f.severity >= Severity::High)
-        })
-        .map(|&i| items[i].id.as_str())
-        .collect();
     // TC011: dependency trees are hashed by size/mode only, so a same-size
     // replacement inside one would never be detected.
-    let dep_trees: Vec<&str> = selected
-        .iter()
-        .filter(|&&i| {
-            !risky.contains(&items[i].id.as_str())
-                && a.findings.iter().any(|(j, f)| *j == i && f.rule == "TC011")
-        })
-        .map(|&i| items[i].id.as_str())
-        .collect();
-    if (!risky.is_empty() || !dep_trees.is_empty()) && !accept_risk {
+    if let Some(report) = &report
+        && selected
+            .iter()
+            .any(|&i| a.risks[i].requires_acceptance(!report.items[i].complete))
+    {
+        let risky = selected
+            .iter()
+            .copied()
+            .filter(|&i| a.risks[i].high || !report.items[i].complete)
+            .collect::<Vec<_>>();
+        let dep_trees = selected
+            .iter()
+            .copied()
+            .filter(|&i| a.risks[i].dependency_tree && !a.risks[i].high && report.items[i].complete)
+            .collect::<Vec<_>>();
         if !risky.is_empty() {
             eprintln!(
                 "[vettalon] {}",
@@ -533,8 +749,8 @@ pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32
                     "refusing to pin (high/critical finding or incomplete content; add --accept-risk after review):"
                 )
             );
-            for id in risky {
-                eprintln!("  - {}", super::clean_text(id));
+            for i in risky {
+                eprintln!("  - {}", super::clean_text(&items[i].id));
             }
         }
         if !dep_trees.is_empty() {
@@ -545,8 +761,8 @@ pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32
                     "refusing to pin (dependency trees are tracked by size/mode only, so same-size replacements are not detected; add --accept-risk after review):"
                 )
             );
-            for id in dep_trees {
-                eprintln!("  - {}", super::clean_text(id));
+            for i in dep_trees {
+                eprintln!("  - {}", super::clean_text(&items[i].id));
             }
         }
         return 1;
@@ -712,6 +928,103 @@ mod tests {
     }
 
     #[test]
+    fn delayed_mcp_findings_keep_priority_and_all_item_risks() {
+        let mut collector = FindingCollector::new(4, 1, 1);
+        let file = std::path::Path::new("settings.json");
+        for (item, rule, severity) in [
+            (0, "TC011", Severity::Medium),
+            (1, "MC007", Severity::High),
+            (2, "MC002", Severity::Critical),
+            (3, "MC003", Severity::High),
+        ] {
+            collector.record(
+                item,
+                RawFinding::new(rule, severity, Some(file), None, "", ""),
+            );
+        }
+        assert!(collector.retained.limited);
+        assert_eq!(collector.clipped, HashSet::from([0, 1, 3]));
+        assert!(collector.risks[0].requires_acceptance(false));
+        assert!(collector.risks[1].requires_acceptance(false));
+        assert!(collector.risks[2].requires_acceptance(false));
+        assert!(collector.risks[3].requires_acceptance(false));
+        assert_eq!(collector.highest, Some(Severity::Critical));
+        let shown = collector.retained.into_ordered();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].1.rule, "MC002");
+    }
+
+    #[test]
+    fn final_window_marks_only_items_that_lose_findings() {
+        let item = |id: &str| ReportItem {
+            id: id.into(),
+            agent: super::super::Agent::Cursor,
+            kind: Kind::Mcp,
+            scope: Scope::Project,
+            path: ".cursor/mcp.json".into(),
+            hash: String::new(),
+            pin: PinState::Unpinned,
+            files: 1,
+            complete: true,
+            incomplete_reasons: vec![],
+            capabilities: vec![],
+        };
+        let finding = |item: &str, file: &str, severity| ReportFinding {
+            id: format!("MC004:{item}:1"),
+            rule: "MC004".into(),
+            severity,
+            item: item.into(),
+            file: Some(file.into()),
+            line: None,
+            message: String::new(),
+            excerpt: String::new(),
+        };
+        let mut items = [item("older"), item("higher"), item("other-file")];
+        let mut findings = vec![
+            finding("older", "shared.json", Severity::Medium),
+            finding("other-file", "another.json", Severity::Low),
+            finding("higher", "shared.json", Severity::High),
+        ];
+        let mut incomplete = Vec::new();
+        clip_report_findings(&mut items, &mut findings, &mut incomplete, 1, 2);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].item, "higher");
+        assert_eq!(findings[1].item, "other-file");
+        assert!(!items[0].complete);
+        assert_eq!(items[0].incomplete_reasons, ["finding_limit_reached"]);
+        assert!(items[1].complete && items[2].complete);
+        assert_eq!(
+            incomplete,
+            ["older: finding_limit_reached", "finding_limit_reached"]
+        );
+    }
+
+    #[test]
+    fn inline_mcp_occurrences_are_only_materialized_inside_the_budget() {
+        let entry = mcp::McpEntry::new(
+            "fixture",
+            serde_json::json!({
+                "env": {
+                    "PRIVATE_TOKEN_A":"fixture-token-a",
+                    "PRIVATE_TOKEN_B":"fixture-token-b",
+                    "PRIVATE_TOKEN_C":"fixture-token-c"
+                }
+            }),
+        );
+        let file = std::path::Path::new("mcp.json");
+        let mut collector = FindingCollector::new(1, 1, 1);
+        let mut materialized = 0;
+        assert!(mcp::inline_secrets(&entry, file, None, |make| {
+            collector.record_expected(0, Some(file), Severity::Medium, "MC004", || {
+                materialized += 1;
+                make()
+            });
+        }));
+        assert_eq!(materialized, 1);
+        assert!(collector.retained.limited);
+    }
+
+    #[test]
     fn incomplete_audits_exit_2_unless_allowed() {
         let report = ToolchainReport {
             schema: SCHEMA.into(),
@@ -727,6 +1040,7 @@ mod tests {
             items: vec![],
             findings: vec![],
             capability_graph: None,
+            highest_severity: None,
             summary: ReportSummary {
                 items: 0,
                 findings_by_severity: Default::default(),

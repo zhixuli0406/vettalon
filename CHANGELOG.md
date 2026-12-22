@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+### Upgrade notes
+
+- The default audit can discover additional agents and `rules` and `settings` items that appear unpinned on first run. Existing ordinary MCP IDs and pins are compatible. Review older pins with sensitive MCP names or fields before re-pinning. Definitions containing sensitive keys now use HMAC digests and may report PN001 once after upgrading. Structured plugin manifests, including `.mcp.json`, use keyed file digests and withheld excerpts. Older plugin pins can report PN001 once for these manifests.
+
+### Added
+
+- Toolchain audit covers Claude, Codex, Cursor, Windsurf, VS Code / Copilot / Cline, Gemini and shared project instructions. Rules and settings are pinning and capability-flow inputs.
+- `tc-rules-4` adds five rules for auto-run hooks and tasks, endpoint and credential helpers, blanket approvals, control-plane tampering, and prose prohibitions without matching tool denials. JSON and SARIF reports cover 33 rules. Existing pins and the `vettalon.toolchain/1` schema remain compatible.
+
 ## [0.9.0] - 2026-12-21
 
 ### 升級須知 / Upgrade notes

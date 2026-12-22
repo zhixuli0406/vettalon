@@ -1,19 +1,26 @@
 //! Discovery of agent toolchain items (see the table in
 //! `docs/TOOLCHAIN-AUDIT.md`). Reads only; nothing found is executed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
 use super::content::{
-    Budget, DirContent, FileRecord, ReadCtx, Stop, TextFile, list_dir, read_capped_to, read_tree,
-    tree_hash,
+    Budget, ConfigIdentities, DirContent, FileRecord, ReadCtx, ReadFail, Stop, TextFile, list_dir,
+    read_tree, read_verified, tree_hash,
 };
 use super::mcp::McpEntry;
+use super::{capabilities::Capability, jsonc, rules_files::Denials};
+
+#[path = "control_discovery.rs"]
+mod control_discovery;
+pub(super) mod locations;
 use super::{
     Agent, Kind, PathDisplay, RawFinding, SKILL_DEPTH, Scope, Selection, clean_text, os_display,
 };
+use locations::LineIndex;
 
 /// Config files (`~/.claude.json`, `config.toml`, manifests) are read up to this.
 const CONFIG_CAP: u64 = 32 * 1024 * 1024;
@@ -25,7 +32,6 @@ pub const STRUCTURED: &[&str] = &[
     ".mcp.json",
     ".claude-plugin/plugin.json",
 ];
-const MAX_JSON_DEPTH: usize = 32;
 
 /// An MCP entry with where it was configured.
 #[derive(Clone)]
@@ -57,10 +63,12 @@ pub struct Discovered {
     pub incomplete: Vec<String>,
     /// Findings produced while reading (TC006, TC010, TC011, TC012).
     pub read_findings: Vec<RawFinding>,
+    pub(super) read_outcome: super::rules::RuleOutcome,
     pub texts: Vec<TextFile>,
     pub mcp: Vec<McpSite>,
     pub hooks: Vec<Located>,
     pub descriptions: Vec<Located>,
+    pub(super) settings_capabilities: BTreeSet<Capability>,
 }
 
 impl Discovered {
@@ -76,10 +84,12 @@ impl Discovered {
             hash: tree_hash(&[]),
             incomplete: Vec::new(),
             read_findings: Vec::new(),
+            read_outcome: super::rules::RuleOutcome::default(),
             texts: Vec::new(),
             mcp: Vec::new(),
             hooks: Vec::new(),
             descriptions: Vec::new(),
+            settings_capabilities: BTreeSet::new(),
         }
     }
 
@@ -103,6 +113,8 @@ pub struct Discovery {
     pub items: Vec<Discovered>,
     /// Audit-level reasons (`symlink_not_followed:…`, `parse_error:…`, …).
     pub incomplete: Vec<String>,
+    pub(super) project_denials: BTreeMap<Agent, Denials>,
+    pub(super) user_denials: BTreeMap<Agent, Denials>,
 }
 
 pub fn discover(sel: &Selection, max_file_bytes: u64, display: &PathDisplay) -> Discovery {
@@ -122,8 +134,13 @@ struct Discoverer<'a> {
     /// Canonical `~/.claude`, `~/.codex`, `~/.agents` (those that exist).
     home_roots: Vec<PathBuf>,
     project_canon: Option<PathBuf>,
+    home_canon: Option<PathBuf>,
     /// Canonical `~/.claude/plugins`.
     plugins_canon: Option<PathBuf>,
+    identities: ConfigIdentities,
+    expanded: ExpansionBudget,
+    #[cfg(test)]
+    inventory_lookups: usize,
 }
 
 enum ReadErr {
@@ -150,6 +167,7 @@ impl<'a> Discoverer<'a> {
             .iter()
             .filter_map(|d| sel.home.join(d).canonicalize().ok())
             .collect();
+        let plugins_canon = sel.home.join(".claude/plugins").canonicalize().ok();
         Discoverer {
             sel,
             display,
@@ -158,7 +176,15 @@ impl<'a> Discoverer<'a> {
             out: Discovery::default(),
             home_roots,
             project_canon: sel.project.canonicalize().ok(),
-            plugins_canon: sel.home.join(".claude/plugins").canonicalize().ok(),
+            home_canon: sel.home.canonicalize().ok(),
+            identities: ConfigIdentities {
+                plugin_root: plugins_canon.clone(),
+                ..ConfigIdentities::default()
+            },
+            plugins_canon,
+            expanded: ExpansionBudget::default(),
+            #[cfg(test)]
+            inventory_lookups: 0,
         }
     }
 }
@@ -168,10 +194,15 @@ impl Discoverer<'_> {
         let home = self.sel.home.clone();
         let project = self.sel.project.clone();
         let same_root = same_dir(&home, &project);
+        self.inventory_configs(&home, &project);
+        let installs = self.plugin_installs(&home.join(".claude/plugins"));
+        self.inventory_plugin_configs(&installs);
         if self.sel.wants(Agent::Claude, Scope::User) {
             self.skills(Agent::Claude, Scope::User, &home.join(".claude/skills"));
         }
-        if self.sel.wants(Agent::Claude, Scope::Project) && !same_root {
+        if self.sel.wants(Agent::Claude, Scope::Project)
+            && !(same_root && self.sel.wants(Agent::Claude, Scope::User))
+        {
             self.skills(
                 Agent::Claude,
                 Scope::Project,
@@ -179,22 +210,38 @@ impl Discoverer<'_> {
             );
         }
         if self.sel.wants_agent(Agent::Claude) {
-            self.plugins(&home.join(".claude/plugins"));
+            for install in &installs {
+                if self.sel.wants(Agent::Claude, install.scope)
+                    && (install.scope == Scope::User
+                        || install
+                            .project
+                            .as_deref()
+                            .is_some_and(|path| same_dir(path, &self.sel.project)))
+                {
+                    self.plugin_item(install);
+                }
+            }
             self.claude_json(&home.join(".claude.json"));
         }
         if self.sel.wants(Agent::Claude, Scope::Project) {
             let path = project.join(".mcp.json");
-            if self.inside_project(&path)
-                && let Some((v, text)) = self.config_json(&path)
+            if let Some(target) = self.contained(&path, Scope::Project)
+                && let Some((v, text)) = self.config_json(&path, Some(&target))
             {
-                self.mcp_servers_in(Agent::Claude, Scope::Project, &path, &v, &text);
+                self.mcp_servers_in(
+                    Agent::Claude,
+                    Scope::Project,
+                    &path,
+                    &v,
+                    &LineIndex::json(&text),
+                );
             }
         }
         if self.sel.wants(Agent::Codex, Scope::User) {
-            self.codex_config(&home.join(".codex/config.toml"));
             self.skills(Agent::Codex, Scope::User, &home.join(".codex/skills"));
             self.skills(Agent::Codex, Scope::User, &home.join(".agents/skills"));
         }
+        self.control_plane(&home, &project, same_root);
     }
 
     fn note(&mut self, reason: &str, path: &Path) {
@@ -207,27 +254,9 @@ impl Discoverer<'_> {
             max_file_bytes: self.max_file_bytes,
             budget: &mut self.budget,
             display: self.display,
+            identities: Some(&self.identities),
         };
         read_tree(root, top_level, &mut ctx)
-    }
-
-    /// `path` exists and resolves inside the canonical project (project
-    /// configs); a resolution outside it is noted and refused.
-    fn inside_project(&mut self, path: &Path) -> bool {
-        if std::fs::symlink_metadata(path).is_err() {
-            return false;
-        }
-        match (path.canonicalize(), &self.project_canon) {
-            (Ok(c), Some(p)) if c.starts_with(p) => true,
-            (Ok(_), _) => {
-                self.note("symlink_outside_trusted_roots", path);
-                false
-            }
-            (Err(_), _) => {
-                self.note("unreadable", path);
-                false
-            }
-        }
     }
 
     // ── skills ──────────────────────────────────────────────────────────
@@ -366,86 +395,151 @@ impl Discoverer<'_> {
 
     // ── plugins ─────────────────────────────────────────────────────────
 
-    fn plugins(&mut self, dir: &Path) {
-        if !dir.is_dir() {
-            return;
-        }
-        let manifest = dir.join("installed_plugins.json");
-        let installs = match self.read_config(&manifest) {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(v) => self.parse_installs(&v, &manifest),
-                Err(_) => {
-                    self.note("parse_error", &manifest);
-                    None
+    fn inventory_plugin_configs(&mut self, installs: &[Install]) {
+        let mut visited = HashSet::new();
+        for install in installs {
+            if !visited.insert(install.path.as_path()) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.inventory_lookups += 1;
+            }
+            if let Ok(path) = install.path.canonicalize()
+                && self
+                    .plugins_canon
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root) && path != *root)
+            {
+                for name in STRUCTURED {
+                    self.identities.plugin.register(&path.join(name));
                 }
-            },
-            Err(ReadErr::Missing) => {
-                self.note("plugin_manifest_missing", &manifest);
-                None
-            }
-            Err(ReadErr::Bad(reason)) => {
-                self.out.incomplete.push(reason);
-                None
-            }
-        };
-        let installs = match installs {
-            Some(list) => list,
-            None => {
-                self.note("plugin_manifest_fallback", &dir.join("cache"));
-                self.fallback_installs(&dir.join("cache"))
-            }
-        };
-        for inst in installs {
-            if self.sel.wants(Agent::Claude, inst.scope) {
-                self.plugin_item(&inst);
             }
         }
     }
 
-    fn parse_installs(&mut self, v: &Value, manifest: &Path) -> Option<Vec<Install>> {
+    fn plugin_installs(&mut self, dir: &Path) -> Vec<Install> {
+        if !dir.is_dir() {
+            return Vec::new();
+        }
+        let selected = self.sel.wants_agent(Agent::Claude);
+        let manifest = dir.join("installed_plugins.json");
+        let mut quota = InstallQuota::new(MAX_PLUGIN_INSTALLS, MAX_PLUGIN_INSTALL_BYTES);
+        let installs = match self.read_config(&manifest, None) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) if jsonc::within_depth(&v, 0) => {
+                    self.parse_installs(&v, &manifest, &mut quota)
+                }
+                Ok(_) => {
+                    self.mark_inventory_limit(&manifest);
+                    return Vec::new();
+                }
+                Err(err) => {
+                    if err.to_string().starts_with("recursion limit exceeded") {
+                        self.mark_inventory_limit(&manifest);
+                        return Vec::new();
+                    }
+                    if selected {
+                        self.note("parse_error", &manifest);
+                    }
+                    None
+                }
+            },
+            Err(ReadErr::Missing) => {
+                if selected {
+                    self.note("plugin_manifest_missing", &manifest);
+                }
+                None
+            }
+            Err(ReadErr::Bad(reason)) => {
+                if reason.starts_with("limit_reached:") || reason == "global_limit_reached" {
+                    self.mark_inventory_limit(&manifest);
+                    return Vec::new();
+                }
+                if selected {
+                    self.out.incomplete.push(reason);
+                }
+                None
+            }
+        };
+        match installs {
+            Some(list) => list,
+            None => {
+                if selected {
+                    self.note("plugin_manifest_fallback", &dir.join("cache"));
+                }
+                self.fallback_installs(&dir.join("cache"), &mut quota, selected)
+            }
+        }
+    }
+
+    fn mark_inventory_limit(&mut self, path: &Path) {
+        self.identities.plugin_inventory_incomplete = true;
+        self.note("plugin_inventory_limit_reached", path);
+    }
+
+    fn parse_installs(
+        &mut self,
+        v: &Value,
+        manifest: &Path,
+        quota: &mut InstallQuota,
+    ) -> Option<Vec<Install>> {
+        let selected = self.sel.wants_agent(Agent::Claude);
         let Some(plugins) = v.get("plugins").and_then(Value::as_object) else {
-            self.note("parse_error", manifest);
+            if selected {
+                self.note("parse_error", manifest);
+            }
             return None;
         };
         let mut out = Vec::new();
-        for (key, val) in plugins {
-            let entries: Vec<&Value> = match val {
-                Value::Array(a) => a.iter().collect(),
-                Value::Object(_) => vec![val],
-                _ => {
-                    self.note("parse_error", manifest);
-                    continue;
-                }
+        let mut reported_parse_error = false;
+        for (key, value) in plugins {
+            let entries = match value {
+                Value::Array(entries) => entries.as_slice(),
+                _ => std::slice::from_ref(value),
             };
+            let key_bytes = key.len().saturating_mul(8);
+            let mut shared_key = None;
             for e in entries {
-                let Some(path) = e.get("installPath").and_then(Value::as_str) else {
-                    self.note("parse_error", manifest);
+                let path = e.get("installPath").and_then(Value::as_str);
+                let project = e.get("projectPath").and_then(Value::as_str);
+                let version = e.get("version").and_then(Value::as_str);
+                // Charge the expanded display name per record, even though the index shares it.
+                let bytes = key_bytes
+                    .saturating_add(path.map_or(0, str::len))
+                    .saturating_add(project.map_or(0, str::len))
+                    .saturating_add(version.map_or_else(
+                        || path.map_or(7, |p| p.len().max(7).saturating_mul(3)),
+                        |version| version.len().saturating_mul(8),
+                    ));
+                if !quota.admit(bytes) {
+                    self.mark_inventory_limit(manifest);
+                    return Some(out);
+                }
+                let Some(path) = path else {
+                    if selected && !reported_parse_error {
+                        self.note("parse_error", manifest);
+                        reported_parse_error = true;
+                    }
                     continue;
                 };
                 let path = PathBuf::from(path);
-                let scope = match e.get("scope").and_then(Value::as_str).unwrap_or("user") {
-                    "user" => Scope::User,
-                    _ => Scope::Project,
-                };
-                if scope == Scope::Project
-                    && !e
-                        .get("projectPath")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| same_dir(Path::new(p), &self.sel.project))
-                {
-                    continue;
-                }
-                let version = e
-                    .get("version")
-                    .and_then(Value::as_str)
+                let version = version
                     .map(str::to_string)
                     .or_else(|| path.file_name().map(os_display))
                     .unwrap_or_else(|| "unknown".into());
+                let scope = if e.get("scope").and_then(Value::as_str).unwrap_or("user") == "user" {
+                    Scope::User
+                } else {
+                    Scope::Project
+                };
+                let key = shared_key.get_or_insert_with(|| Arc::<str>::from(key.as_str()));
                 out.push(Install {
-                    key: key.clone(),
+                    key: Arc::clone(key),
                     version,
                     path,
                     scope,
+                    project: project.map(PathBuf::from),
                 });
             }
         }
@@ -492,86 +586,130 @@ impl Discoverer<'_> {
     }
 
     fn plugin_manifest(&mut self, item: &mut Discovered, t: &TextFile) {
-        let Ok(v) = serde_json::from_str::<Value>(&t.text) else {
+        let parsed = serde_json::from_str::<Value>(&t.text)
+            .ok()
+            .filter(|v| jsonc::within_depth(v, 0));
+        let Some(v) = parsed else {
             let shown = self.display.show(&t.path);
             item.incomplete.push(format!("parse_error:{shown}"));
             return;
         };
-        match t.rel.as_str() {
-            "hooks/hooks.json" => {
-                let mut cmds = Vec::new();
-                collect_key_strings(&v, "command", &mut cmds, 0);
-                for c in cmds {
-                    let line = line_of_string(&t.text, &c);
-                    item.hooks.push(Located {
-                        text: c,
+        let index = LineIndex::json(&t.text);
+        let reason = match t.rel.as_str() {
+            "hooks/hooks.json" | ".claude-plugin/plugin.json" => {
+                let hook = t.rel == "hooks/hooks.json";
+                let (key, paths, total, reason) = if hook {
+                    (
+                        "command",
+                        &mut self.expanded.hooks,
+                        &mut self.expanded.hook_count,
+                        "hook_limit_reached",
+                    )
+                } else {
+                    (
+                        "description",
+                        &mut self.expanded.descriptions,
+                        &mut self.expanded.description_count,
+                        "description_limit_reached",
+                    )
+                };
+                let mut strings = Vec::new();
+                let truncated = collect_key_strings(
+                    &v,
+                    key,
+                    &mut strings,
+                    remaining_entries(paths, *total, &t.path),
+                );
+                let sites = if hook {
+                    &mut item.hooks
+                } else {
+                    &mut item.descriptions
+                };
+                for text in strings {
+                    admit_entry(paths, total, &t.path);
+                    sites.push(Located {
+                        line: index.string(text),
+                        text: text.into(),
                         file: t.path.clone(),
-                        line,
                     });
                 }
+                truncated.then_some(reason)
             }
             ".mcp.json" => {
+                let mut truncated = false;
                 let servers = v.get("mcpServers").unwrap_or(&v);
                 if let Some(map) = servers.as_object() {
                     for (name, entry) in map.iter().filter(|(_, e)| e.is_object()) {
+                        if !admit_entry(
+                            &mut self.expanded.servers,
+                            &mut self.expanded.server_count,
+                            &t.path,
+                        ) {
+                            truncated = true;
+                            break;
+                        }
                         item.mcp.push(McpSite {
                             entry: McpEntry::new(name, entry.clone()),
                             file: t.path.clone(),
-                            line: line_of_key(&t.text, name),
+                            line: index.key(name),
                         });
                     }
                 }
+                truncated.then_some("mcp_server_limit_reached")
             }
-            _ => {
-                let mut descs = Vec::new();
-                collect_key_strings(&v, "description", &mut descs, 0);
-                for d in descs {
-                    let line = line_of_string(&t.text, &d);
-                    item.descriptions.push(Located {
-                        text: d,
-                        file: t.path.clone(),
-                        line,
-                    });
-                }
-            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            item.incomplete
+                .push(format!("{reason}:{}", self.display.show(&t.path)));
         }
     }
 
     // ── MCP configs ─────────────────────────────────────────────────────
 
-    fn read_config(&mut self, path: &Path) -> Result<String, ReadErr> {
-        match std::fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ReadErr::Missing),
-            Err(_) => {
-                return Err(ReadErr::Bad(format!(
-                    "unreadable:{}",
-                    self.display.show(path)
-                )));
+    fn read_config(&mut self, path: &Path, target: Option<&Path>) -> Result<String, ReadErr> {
+        let bad = |reason| ReadErr::Bad(format!("{reason}:{}", self.display.show(path)));
+        let target = match target.unwrap_or(path).canonicalize() {
+            Ok(canonical) if target.is_some_and(|target| canonical != target) => {
+                return Err(bad("changed_during_read"));
             }
-            Ok(_) => {}
+            Ok(canonical) => canonical,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && target.is_none()
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Err(ReadErr::Missing);
+            }
+            Err(_) => return Err(bad("unreadable")),
+        };
+        let meta = std::fs::symlink_metadata(&target).map_err(|_| bad("unreadable"))?;
+        if !meta.is_file() {
+            return Err(bad("unreadable"));
         }
-        let bytes = read_capped_to(path, CONFIG_CAP + 1)
-            .map_err(|_| ReadErr::Bad(format!("unreadable:{}", self.display.show(path))))?;
-        if bytes.len() as u64 > CONFIG_CAP {
-            return Err(ReadErr::Bad(format!(
-                "limit_reached:{}",
-                self.display.show(path)
-            )));
+        if meta.len() > CONFIG_CAP {
+            return Err(bad("limit_reached"));
         }
-        String::from_utf8(bytes)
-            .map_err(|_| ReadErr::Bad(format!("parse_error:{}", self.display.show(path))))
+        if !self.budget.admit_file(meta.len()) {
+            return Err(ReadErr::Bad("global_limit_reached".into()));
+        }
+        match read_verified(&target, &meta, meta.len()) {
+            Ok(bytes) => {
+                self.budget.charge(bytes.len() as u64);
+                String::from_utf8(bytes).map_err(|_| bad("parse_error"))
+            }
+            Err(ReadFail::Changed(bytes)) => {
+                self.budget.charge(bytes);
+                Err(bad("changed_during_read"))
+            }
+            Err(ReadFail::Unreadable) => Err(bad("unreadable")),
+        }
     }
 
-    /// A JSON config; `None` when missing (silently) or broken (noted).
-    fn config_json(&mut self, path: &Path) -> Option<(Value, String)> {
-        match self.read_config(path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(v) => Some((v, text)),
-                Err(_) => {
-                    self.note("parse_error", path);
-                    None
-                }
-            },
+    fn config_text(&mut self, path: &Path, target: Option<&Path>) -> Option<String> {
+        match self.read_config(path, target) {
+            Ok(text) => Some(text),
             Err(ReadErr::Missing) => None,
             Err(ReadErr::Bad(reason)) => {
                 self.out.incomplete.push(reason);
@@ -580,14 +718,26 @@ impl Discoverer<'_> {
         }
     }
 
+    fn config_json(&mut self, path: &Path, target: Option<&Path>) -> Option<(Value, String)> {
+        let text = self.config_text(path, target)?;
+        match serde_json::from_str(&text) {
+            Ok(v) if jsonc::within_depth(&v, 0) => Some((v, text)),
+            _ => {
+                self.note("parse_error", path);
+                None
+            }
+        }
+    }
+
     fn claude_json(&mut self, path: &Path) {
-        let Some((v, text)) = self.config_json(path) else {
+        let Some((v, text)) = self.config_json(path, None) else {
             return;
         };
+        let index = LineIndex::json(&text);
         if self.sel.wants(Agent::Claude, Scope::User)
             && let Some(servers) = v.get("mcpServers")
         {
-            self.mcp_servers(Agent::Claude, Scope::User, path, servers, &text);
+            self.mcp_servers(Agent::Claude, Scope::User, path, servers, &index);
         }
         if !self.sel.wants(Agent::Claude, Scope::Project) {
             return;
@@ -599,15 +749,22 @@ impl Discoverer<'_> {
             if same_dir(Path::new(p), &self.sel.project)
                 && let Some(servers) = pv.get("mcpServers")
             {
-                self.mcp_servers(Agent::Claude, Scope::Project, path, servers, &text);
+                self.mcp_servers(Agent::Claude, Scope::Project, path, servers, &index);
             }
         }
     }
 
     /// `{"mcpServers": {...}}` in a project `.mcp.json`.
-    fn mcp_servers_in(&mut self, agent: Agent, scope: Scope, path: &Path, v: &Value, text: &str) {
+    fn mcp_servers_in(
+        &mut self,
+        agent: Agent,
+        scope: Scope,
+        path: &Path,
+        v: &Value,
+        index: &LineIndex,
+    ) {
         match v.get("mcpServers") {
-            Some(servers) => self.mcp_servers(agent, scope, path, servers, text),
+            Some(servers) => self.mcp_servers(agent, scope, path, servers, index),
             None => self.note("parse_error", path),
         }
     }
@@ -618,18 +775,26 @@ impl Discoverer<'_> {
         scope: Scope,
         path: &Path,
         servers: &Value,
-        text: &str,
+        index: &LineIndex,
     ) {
         let Some(map) = servers.as_object() else {
             return self.note("parse_error", path);
         };
         for (name, entry) in map {
+            if !self.admit_server(path) {
+                break;
+            }
             if !entry.is_object() {
                 self.note("parse_error", path);
                 continue;
             }
-            let line = line_of_key(text, name);
-            self.push_mcp(agent, scope, path, McpEntry::new(name, entry.clone()), line);
+            self.push_mcp(
+                agent,
+                scope,
+                path,
+                McpEntry::new(name, entry.clone()),
+                index.key(name),
+            );
         }
     }
 
@@ -651,72 +816,80 @@ impl Discoverer<'_> {
         });
         self.out.items.push(item);
     }
+}
 
-    fn codex_config(&mut self, path: &Path) {
-        let text = match self.read_config(path) {
-            Ok(t) => t,
-            Err(ReadErr::Missing) => return,
-            Err(ReadErr::Bad(reason)) => return self.out.incomplete.push(reason),
-        };
-        let table: toml::Table = match toml::from_str(&text) {
-            Ok(t) => t,
-            Err(_) => return self.note("parse_error", path),
-        };
-        let Some(servers) = table.get("mcp_servers") else {
-            return;
-        };
-        let Some(servers) = servers.as_table() else {
-            return self.note("parse_error", path);
-        };
-        for (name, v) in servers {
-            match serde_json::to_value(v) {
-                Ok(json) if json.is_object() => {
-                    let line = line_of_toml_table(&text, name);
-                    self.push_mcp(
-                        Agent::Codex,
-                        Scope::User,
-                        path,
-                        McpEntry::new(name, json),
-                        line,
-                    );
-                }
-                _ => self.note("parse_error", path),
-            }
+const MAX_PLUGIN_INSTALLS: usize = 4_096;
+const MAX_PLUGIN_INSTALL_BYTES: usize = 8 * 1024 * 1024;
+
+struct InstallQuota {
+    remaining: usize,
+    bytes: usize,
+}
+
+impl InstallQuota {
+    fn new(remaining: usize, bytes: usize) -> Self {
+        Self { remaining, bytes }
+    }
+
+    fn admit(&mut self, bytes: usize) -> bool {
+        if self.remaining == 0 || bytes > self.bytes {
+            return false;
         }
+        self.remaining -= 1;
+        self.bytes -= bytes;
+        true
     }
 }
 
 struct Install {
-    key: String,
+    key: Arc<str>,
     version: String,
     path: PathBuf,
     scope: Scope,
+    project: Option<PathBuf>,
 }
 
 impl Discoverer<'_> {
     /// `cache/<marketplace>/<plugin>/<version>/` when the manifest is unusable.
-    fn fallback_installs(&mut self, cache: &Path) -> Vec<Install> {
+    fn fallback_installs(
+        &mut self,
+        cache: &Path,
+        quota: &mut InstallQuota,
+        selected: bool,
+    ) -> Vec<Install> {
         let mut walk = RootWalk::default();
         let mut out = Vec::new();
         let name = |p: &Path| p.file_name().map(os_display).unwrap_or_default();
-        for mkt in self.sorted_dirs(cache, &mut walk) {
-            for plugin in self.sorted_dirs(&mkt, &mut walk) {
-                for ver in self.sorted_dirs(&plugin, &mut walk) {
+        for mkt in self.sorted_dirs(cache, &mut walk, selected) {
+            for plugin in self.sorted_dirs(&mkt, &mut walk, selected) {
+                let key: Arc<str> = format!("{}@{}", name(&plugin), name(&mkt)).into();
+                for ver in self.sorted_dirs(&plugin, &mut walk, selected) {
+                    let bytes = key
+                        .len()
+                        .saturating_add(ver.as_os_str().len().saturating_mul(4));
+                    if !quota.admit(bytes) {
+                        self.mark_inventory_limit(cache);
+                        return out;
+                    }
                     out.push(Install {
-                        key: format!("{}@{}", name(&plugin), name(&mkt)),
+                        key: Arc::clone(&key),
                         version: name(&ver),
                         path: ver,
                         scope: Scope::User,
+                        project: None,
                     });
                 }
             }
+        }
+        if walk.stopped {
+            self.mark_inventory_limit(cache);
         }
         out
     }
 
     /// Real (non-symlink) subdirectories of `dir`, sorted; the listing is
     /// streamed and counted like any other directory walk.
-    fn sorted_dirs(&mut self, dir: &Path, walk: &mut RootWalk) -> Vec<PathBuf> {
+    fn sorted_dirs(&mut self, dir: &Path, walk: &mut RootWalk, selected: bool) -> Vec<PathBuf> {
         if walk.stopped {
             return Vec::new();
         }
@@ -725,21 +898,18 @@ impl Discoverer<'_> {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(_) => {
-                self.note("unreadable", dir);
+                if selected {
+                    self.note("unreadable", dir);
+                }
                 return Vec::new();
             }
         };
-        if listing.entry_errors {
+        if listing.entry_errors && selected {
             self.note("unreadable", dir);
         }
         match listing.stop {
-            Some(Stop::Item) => {
+            Some(Stop::Item | Stop::Global) => {
                 walk.stopped = true;
-                self.note("limit_reached", dir);
-            }
-            Some(Stop::Global) => {
-                walk.stopped = true;
-                self.out.incomplete.push("global_limit_reached".into());
             }
             None => {}
         }
@@ -762,73 +932,120 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn collect_key_strings(v: &Value, key: &str, out: &mut Vec<String>, depth: usize) {
-    if depth > MAX_JSON_DEPTH {
-        return;
-    }
-    match v {
-        Value::Object(m) => {
-            for (k, x) in m {
-                match x.as_str() {
-                    Some(s) if k == key => out.push(s.to_string()),
-                    _ => collect_key_strings(x, key, out, depth + 1),
+// The parsed manifest has already passed the depth limit.
+fn collect_key_strings<'a>(
+    value: &'a Value,
+    key: &str,
+    out: &mut Vec<&'a str>,
+    limit: usize,
+) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(name, value)| {
+            if name == key
+                && let Some(text) = value.as_str()
+            {
+                if out.len() >= limit {
+                    return true;
                 }
+                out.push(text);
+                return false;
             }
-        }
-        Value::Array(a) => {
-            for x in a {
-                collect_key_strings(x, key, out, depth + 1);
-            }
-        }
-        _ => {}
+            collect_key_strings(value, key, out, limit)
+        }),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| collect_key_strings(value, key, out, limit)),
+        _ => false,
     }
 }
 
-/// 1-based line of the first occurrence of `s` as a JSON string literal.
-fn line_of_string(text: &str, s: &str) -> Option<usize> {
-    let encoded = serde_json::to_string(s).ok()?;
-    let inner = &encoded[1..encoded.len() - 1];
-    let probe: String = inner.chars().take(60).collect();
-    if probe.is_empty() {
-        return None;
+pub(super) const MAX_CONFIG_ENTRIES: usize = 512;
+const MAX_AUDIT_ENTRIES: usize = 8_192;
+
+#[derive(Default)]
+struct ExpansionBudget {
+    servers: HashMap<PathBuf, usize>,
+    hooks: HashMap<PathBuf, usize>,
+    descriptions: HashMap<PathBuf, usize>,
+    server_count: usize,
+    hook_count: usize,
+    description_count: usize,
+}
+
+fn remaining_entries(files: &HashMap<PathBuf, usize>, total: usize, path: &Path) -> usize {
+    let local = files.get(path).copied().unwrap_or(0);
+    (MAX_CONFIG_ENTRIES - local).min(MAX_AUDIT_ENTRIES - total)
+}
+
+fn admit_entry(files: &mut HashMap<PathBuf, usize>, total: &mut usize, path: &Path) -> bool {
+    if *total >= MAX_AUDIT_ENTRIES {
+        return false;
     }
-    text.lines().position(|l| l.contains(&probe)).map(|i| i + 1)
+    let local = files.entry(path.to_path_buf()).or_default();
+    if *local >= MAX_CONFIG_ENTRIES {
+        return false;
+    }
+    *local += 1;
+    *total += 1;
+    true
 }
 
-fn line_of_key(text: &str, key: &str) -> Option<usize> {
-    let encoded = serde_json::to_string(key).ok()?;
-    text.lines()
-        .position(|l| {
-            l.find(&encoded)
-                .is_some_and(|i| l[i + encoded.len()..].trim_start().starts_with(':'))
-        })
-        .map(|i| i + 1)
-}
+impl Discoverer<'_> {
+    fn admit_server(&mut self, path: &Path) -> bool {
+        let ok = admit_entry(
+            &mut self.expanded.servers,
+            &mut self.expanded.server_count,
+            path,
+        );
+        if !ok {
+            self.note("mcp_server_limit_reached", path);
+        }
+        ok
+    }
 
-fn line_of_toml_table(text: &str, name: &str) -> Option<usize> {
-    let bare = format!("[mcp_servers.{name}]");
-    let quoted = format!("[mcp_servers.\"{name}\"]");
-    text.lines()
-        .position(|l| {
-            let t = l.trim();
-            t == bare || t == quoted
-        })
-        .map(|i| i + 1)
+    fn remaining_hooks(&self, path: &Path) -> usize {
+        remaining_entries(&self.expanded.hooks, self.expanded.hook_count, path)
+    }
+
+    fn admit_hook(&mut self, path: &Path) -> bool {
+        let ok = admit_entry(
+            &mut self.expanded.hooks,
+            &mut self.expanded.hook_count,
+            path,
+        );
+        if !ok {
+            self.note("hook_limit_reached", path);
+        }
+        ok
+    }
 }
 
 fn assign_ids(items: &mut [Discovered]) {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for it in items {
-        let base = format!(
+    for item in items.iter_mut() {
+        item.id = format!(
             "{}:{}:{}:{}",
-            it.agent.as_str(),
-            it.kind.as_str(),
-            it.scope.as_str(),
-            it.name
+            item.agent.as_str(),
+            item.kind.as_str(),
+            item.scope.as_str(),
+            item.name
         );
-        let n = seen.entry(base.clone()).or_insert(0);
-        *n += 1;
-        it.id = if *n == 1 { base } else { format!("{base}#{n}") };
+    }
+    let reserved: HashSet<_> = items.iter().map(|item| item.id.clone()).collect();
+    let mut used = HashSet::new();
+    let mut next = HashMap::new();
+    for item in items {
+        if used.insert(item.id.clone()) {
+            continue;
+        }
+        let suffix = next.entry(item.id.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{}#{}", item.id, suffix);
+            *suffix += 1;
+            if !reserved.contains(&candidate) && used.insert(candidate.clone()) {
+                item.id = candidate;
+                break;
+            }
+        }
     }
 }
 
