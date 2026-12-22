@@ -301,7 +301,7 @@ vettalon toolchain pin                        # record the current hashes (refus
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-Vettalon v0.10.0 ships 33 toolchain rules in `tc-rules-4`. The rules cover automatic hooks and tasks, endpoint and credential helpers, approval bypass, rule-file tampering, and missing hard denies. Audit reports also identify MCP name shadowing and capabilities acquired since a pin. See the commands, rule catalog and report schema in [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md).
+Vettalon includes 33 toolchain rules in `tc-rules-4`. The rules cover automatic hooks and tasks, endpoint and credential helpers, approval bypass, rule-file tampering, and missing hard denies. Audit reports also identify MCP name shadowing and capabilities acquired since a pin. See the commands, rule catalog and report schema in [docs/TOOLCHAIN-AUDIT.md](docs/TOOLCHAIN-AUDIT.md).
 
 Offline (air-gapped) deployment: [docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md).
 
