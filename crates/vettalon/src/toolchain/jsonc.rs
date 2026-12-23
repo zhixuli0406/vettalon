@@ -2,7 +2,7 @@
 
 pub(super) const MAX_DEPTH: usize = 32;
 
-pub(super) fn strip(text: &str) -> Option<String> {
+pub(crate) fn strip(text: &str) -> Option<String> {
     let mut bytes = text
         .strip_prefix('\u{FEFF}')
         .unwrap_or(text)

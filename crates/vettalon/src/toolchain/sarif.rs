@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::report::{ReportFinding, ToolchainReport};
 use crate::audit::schema::Severity;
 
-/// `(id, name, short description)` for every rule in `tc-rules-4`.
+/// `(id, name, short description)` for every rule in `tc-rules-5`.
 pub const RULES: &[(&str, &str, &str)] = &[
     (
         "TC001",
@@ -79,6 +79,11 @@ pub const RULES: &[(&str, &str, &str)] = &[
         "Implicit execution payload in a reusable documentation template",
     ),
     (
+        "TC015",
+        "package-command-supply-chain",
+        "A package named by an instruction or hook has a supply-chain risk signal",
+    ),
+    (
         "MC001",
         "unpinned-launcher-package",
         "npx/bunx/pnpm dlx/uvx/pipx run without an exact version",
@@ -86,7 +91,7 @@ pub const RULES: &[(&str, &str, &str)] = &[
     (
         "MC002",
         "npm-malicious-signal",
-        "npm malicious-package signal (MAL index, typosquat, registry)",
+        "npm/PyPI malicious-package signal (MAL index, typosquat, registry)",
     ),
     (
         "MC003",
@@ -112,6 +117,11 @@ pub const RULES: &[(&str, &str, &str)] = &[
         "MC007",
         "mcp-server-shadowing",
         "MCP server name collides across definitions within the same agent",
+    ),
+    (
+        "MC008",
+        "mcp-public-registry-name-risk",
+        "An MCP launcher names an absent or newly registered public package",
     ),
     (
         "PN001",
@@ -180,7 +190,7 @@ fn level(s: Severity) -> &'static str {
 }
 
 /// Percent-encode what is not allowed in a URI reference; `~` and `/` stay.
-fn uri(path: &str) -> String {
+pub(crate) fn uri(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for b in path.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~/:@!$&'()*+,;=".contains(&b) {
@@ -248,6 +258,7 @@ pub fn render(report: &ToolchainReport) -> String {
                     "rules_version": report.rules_version,
                     "complete": report.summary.complete,
                     "incomplete_reasons": report.summary.incomplete_reasons,
+                    "private_packages": report.private_packages,
                     "incomplete_items": report.items.iter().filter(|item| !item.complete)
                         .map(|item| json!({"id": item.id, "reasons": item.incomplete_reasons}))
                         .collect::<Vec<_>>(),
@@ -278,7 +289,7 @@ mod tests {
         let mut ids: Vec<&str> = RULES.iter().map(|r| r.0).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 33);
+        assert_eq!(ids.len(), 35);
         assert_eq!(ids.len(), RULES.len());
         for rule in ["TC014", "MC007", "CF001", "CF002", "CF003", "PN004"] {
             assert!(ids.contains(&rule));

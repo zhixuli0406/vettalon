@@ -1030,6 +1030,8 @@ enum Command {
         #[command(subcommand)]
         action: ToolchainAction,
     },
+    /// Check project dependencies and imports locally without running package code.
+    DepsCheck(vettalon::deps_check::Args),
 }
 
 #[derive(clap::Args)]
@@ -1064,12 +1066,15 @@ enum ToolchainAction {
         /// Do not exit 2 for an incomplete audit; exit by --fail-on alone.
         #[arg(long)]
         allow_incomplete: bool,
-        /// Also query OSV and the npm registry (allowlisted hosts only) for MC002.
+        /// Query public registries and OSV for package risk signals.
         #[arg(long)]
         online: bool,
         /// Files larger than this are reported (TC006); scanning stops at 8 MiB.
         #[arg(long, default_value_t = vettalon::toolchain::DEFAULT_MAX_FILE_BYTES)]
         max_file_bytes: u64,
+        /// Treat an npm scope as private (repeatable).
+        #[arg(long = "exclude-scope")]
+        exclude_scopes: Vec<String>,
     },
     /// Record the current content hash of the selected items.
     Pin {
@@ -1129,6 +1134,7 @@ async fn cmd_toolchain(action: ToolchainAction) -> i32 {
             allow_incomplete,
             online,
             max_file_bytes,
+            exclude_scopes,
         } => {
             let selection = match toolchain_selection(Some(&select)) {
                 Ok(s) => s,
@@ -1147,6 +1153,7 @@ async fn cmd_toolchain(action: ToolchainAction) -> i32 {
                 allow_incomplete,
                 online,
                 max_file_bytes,
+                exclude_scopes,
             })
             .await
         }
@@ -4784,6 +4791,7 @@ async fn main() -> ExitCode {
         } => cmd_rule_draft(&report, &finding, out),
         Command::MalIndex { action } => cmd_mal_index(action).await,
         Command::Toolchain { action } => cmd_toolchain(action).await,
+        Command::DepsCheck(args) => vettalon::deps_check::run(args).await,
         Command::Models { config, probe } => cmd_models(config, probe).await,
         Command::Joern { action } => cmd_joern(action).await,
         Command::PocNode { action } => match action {

@@ -16,6 +16,7 @@ pub mod graph;
 pub mod mal_index;
 pub mod malicious;
 pub mod osv;
+pub mod package_intel;
 pub mod popular;
 pub mod priority;
 pub mod registry;

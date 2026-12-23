@@ -1,6 +1,8 @@
 //! `vettalon toolchain`: a local, offline audit of what coding agents have
 //! installed (skills, plugins, MCP servers, rules and settings). Behaviour contract: `docs/TOOLCHAIN-AUDIT.md`.
 //!
+//! Package rules MC002, MC008 and TC015 use [`self::package_rules`].
+//!
 //! Audited content is untrusted data. Nothing here executes it, passes it to
 //! a shell, or sends it to a model. Unknown, unreadable or over-limit input
 //! makes the audit incomplete; it is never reported as clean. Secret values
@@ -24,9 +26,11 @@ pub mod content;
 mod ddipe;
 pub mod discover;
 mod finding_window;
-mod jsonc;
+pub(crate) mod jsonc;
+mod launchers;
 pub mod mcp;
-mod npm;
+mod package_commands;
+mod package_rules;
 pub mod pins;
 pub mod report;
 pub mod rules;
@@ -35,14 +39,14 @@ pub mod sarif;
 mod settings;
 mod settings_exec;
 
-pub use cli::{AuditOptions, Format, cmd_audit, cmd_pin, cmd_pins, parse_fail_on};
+pub use cli::{AuditOptions, Format, audit_report, cmd_audit, cmd_pin, cmd_pins, parse_fail_on};
 
 /// Exit code of `audit` when the audit is incomplete (without
 /// `--allow-incomplete`) and no finding reached `--fail-on`.
 pub const EXIT_INCOMPLETE: i32 = 2;
 
 /// Version of the static rule set; recorded in every report.
-pub const RULES_VERSION: &str = "tc-rules-4";
+pub const RULES_VERSION: &str = "tc-rules-5";
 /// JSON schema id of the audit report.
 pub const SCHEMA: &str = "vettalon.toolchain/1";
 /// Hidden override of the user's home directory (tests only).

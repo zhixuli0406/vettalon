@@ -1,5 +1,6 @@
 //! MCP server entries: redaction, canonical hash and rules MC001, MC003,
-//! MC004, MC005, MC007 (MC002 lives in [`super::npm`]).
+//! MC004, MC005 and MC007. MC002 and MC008 live in [`super::package_rules`].
+//! Shared static argument parsing lives in [`super::launchers`].
 //!
 //! An entry holds raw config values, secrets included, so it has no
 //! `Debug`/`Serialize`: everything that leaves this module is redacted.
@@ -101,6 +102,21 @@ impl McpEntry {
             .and_then(Value::as_array)
             .map(|a| a.iter().map(value_text).collect())
             .unwrap_or_default()
+    }
+
+    pub(super) fn has_private_registry(&self, ecosystem: crate::hunt::Ecosystem) -> bool {
+        self.raw
+            .get("env")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .any(|(key, value)| {
+                super::package_commands::private_registry_env(
+                    key,
+                    value.as_str().unwrap_or_default(),
+                )
+                .is_some_and(|(eco, private)| eco == ecosystem && private)
+            })
     }
 
     pub fn url(&self) -> Option<&str> {
@@ -344,7 +360,7 @@ fn write_canonical(v: &Value, out: &mut String) {
     }
 }
 
-// ── launchers (MC001 / MC002) ─────────────────────────────────────────────
+// The launchers module parses arguments for MC001, MC002 and MC008.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registry {
@@ -360,130 +376,8 @@ pub struct Launch {
     pub spec: String,
 }
 
-const NPX_VALUE_FLAGS: &[&str] = &[
-    "--registry",
-    "--cache",
-    "--userconfig",
-    "--prefix",
-    "-c",
-    "--call",
-    "--node-options",
-    "-w",
-    "--workspace",
-];
-const UVX_VALUE_FLAGS: &[&str] = &[
-    "--with",
-    "--with-editable",
-    "--with-requirements",
-    "--python",
-    "-p",
-    "--index",
-    "--index-url",
-    "--extra-index-url",
-    "--default-index",
-    "--constraint",
-    "-c",
-    "--override",
-    "--cache-dir",
-    "--directory",
-    "--project",
-    "--config-file",
-    "--env-file",
-    "--exclude-newer",
-    "--index-strategy",
-    "--resolution",
-    "--prerelease",
-    "--python-preference",
-];
-const PIPX_VALUE_FLAGS: &[&str] = &["--python", "--pip-args", "--index-url"];
-
-/// Package spec: the value of a package flag, else the first positional.
-fn pick_spec(args: &[String], value_flags: &[&str], package_flags: &[&str]) -> Option<String> {
-    let mut first_positional = None;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            first_positional = first_positional.or_else(|| args.get(i + 1).cloned());
-            break;
-        }
-        if let Some((flag, value)) = a.split_once('=')
-            && flag.starts_with('-')
-        {
-            if package_flags.contains(&flag) {
-                return Some(value.to_string());
-            }
-        } else if package_flags.contains(&a) {
-            return args.get(i + 1).cloned();
-        } else if value_flags.contains(&a) {
-            i += 1;
-        } else if !a.starts_with('-') && first_positional.is_none() {
-            first_positional = Some(a.to_string());
-            break;
-        }
-        i += 1;
-    }
-    first_positional
-}
-
-/// Skip leading flags and require `word` as the first positional.
-fn after_subcommand<'a>(args: &'a [String], words: &[&str]) -> Option<&'a [String]> {
-    let pos = args.iter().position(|a| !a.starts_with('-'))?;
-    words
-        .contains(&args[pos].as_str())
-        .then(|| &args[pos + 1..])
-}
-
-pub(super) fn base_name(command: &str) -> String {
-    let base = command
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(command)
-        .to_ascii_lowercase();
-    for ext in [".cmd", ".exe", ".ps1", ".bat"] {
-        if let Some(s) = base.strip_suffix(ext) {
-            return s.to_string();
-        }
-    }
-    base
-}
-
-/// The package a launcher command would fetch, if it is one.
-pub fn launcher_package(command: &str, args: &[String]) -> Option<Launch> {
-    let npm = |launcher: &'static str, spec: String| Launch {
-        launcher,
-        registry: Registry::Npm,
-        spec,
-    };
-    let pypi = |launcher: &'static str, spec: String| Launch {
-        launcher,
-        registry: Registry::PyPi,
-        spec,
-    };
-    match base_name(command).as_str() {
-        "npx" => pick_spec(args, NPX_VALUE_FLAGS, &["-p", "--package"]).map(|s| npm("npx", s)),
-        "bunx" => pick_spec(args, &[], &["-p", "--package"]).map(|s| npm("bunx", s)),
-        "pnpx" => pick_spec(args, &[], &["--package"]).map(|s| npm("pnpm dlx", s)),
-        "pnpm" => after_subcommand(args, &["dlx"])
-            .and_then(|rest| pick_spec(rest, &["--registry"], &["--package"]))
-            .map(|s| npm("pnpm dlx", s)),
-        "yarn" => after_subcommand(args, &["dlx"])
-            .and_then(|rest| pick_spec(rest, &[], &["-p", "--package"]))
-            .map(|s| npm("yarn dlx", s)),
-        "npm" => after_subcommand(args, &["exec", "x"])
-            .and_then(|rest| pick_spec(rest, NPX_VALUE_FLAGS, &["-p", "--package"]))
-            .map(|s| npm("npm exec", s)),
-        "uvx" => pick_spec(args, UVX_VALUE_FLAGS, &["--from"]).map(|s| pypi("uvx", s)),
-        "uv" => after_subcommand(args, &["tool"])
-            .and_then(|rest| after_subcommand(rest, &["run"]))
-            .and_then(|rest| pick_spec(rest, UVX_VALUE_FLAGS, &["--from"]))
-            .map(|s| pypi("uv tool run", s)),
-        "pipx" => after_subcommand(args, &["run"])
-            .and_then(|rest| pick_spec(rest, PIPX_VALUE_FLAGS, &["--spec"]))
-            .map(|s| pypi("pipx run", s)),
-        _ => None,
-    }
-}
+pub(super) use super::launchers::base_name;
+pub use super::launchers::launcher_package;
 
 static SEMVER_EXACT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$").expect("static semver")
@@ -580,10 +474,11 @@ pub fn entry_rules(
 
 fn mc001(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFinding>) {
     let Some(cmd) = entry.command() else { return };
-    let Some(launch) = launcher_package(cmd, &entry.args()) else {
-        return;
-    };
-    if spec_is_exact(&launch) == Some(false) {
+    if let Some((launch, _)) = super::launchers::packages(cmd, &entry.args())
+        .0
+        .into_iter()
+        .find(|(launch, _)| spec_is_exact(launch) == Some(false))
+    {
         out.push(RawFinding::new(
             "MC001",
             Severity::Medium,

@@ -1,6 +1,6 @@
 //! The `vettalon.toolchain/1` report and its text rendering.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,8 @@ pub struct ToolchainReport {
     pub generated_at: String,
     pub scope: ReportScope,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub private_packages: BTreeSet<String>,
     pub items: Vec<ReportItem>,
     pub findings: Vec<ReportFinding>,
     pub summary: ReportSummary,

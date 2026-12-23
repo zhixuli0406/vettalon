@@ -1,6 +1,7 @@
 {
   "name": "@vettalon/darwin-x64",
-  "version": "0.10.1",
+  "version": "0.11.0",
+  "author": "Dudu Technology Ltd.",
   "description": "vettalon binary for macOS x64 (Intel)",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/zhixuli0406/vettalon.git", "directory": "npm/darwin-x64" },

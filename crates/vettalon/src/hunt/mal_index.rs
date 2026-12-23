@@ -110,16 +110,22 @@ impl MalIndex {
         }
     }
 
-    /// Reports matching `name@version` in this index's ecosystem.
-    pub fn matches(&self, ecosystem: Ecosystem, name: &str, version: &str) -> Vec<&MalEntry> {
-        if ecosystem_of(&self.ecosystem) != Some(ecosystem) {
-            return Vec::new();
-        }
+    pub(super) fn named(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+    ) -> impl Iterator<Item = &MalEntry> {
         self.by_name
             .get(&popular::normalize(ecosystem, name))
             .into_iter()
             .flatten()
             .map(|&i| &self.entries[i])
+            .filter(move |_| ecosystem_of(&self.ecosystem) == Some(ecosystem))
+    }
+
+    /// Reports matching `name@version` in this index's ecosystem.
+    pub fn matches(&self, ecosystem: Ecosystem, name: &str, version: &str) -> Vec<&MalEntry> {
+        self.named(ecosystem, name)
             .filter(|e| {
                 let same = |v: &String| {
                     v == version
@@ -254,8 +260,13 @@ pub fn load_dir(dir: &Path) -> (Vec<MalIndex>, Vec<String>) {
     let mut errors = Vec::new();
     for eco in ["npm", "PyPI", "crates.io", "Go"] {
         let path = index_path(dir, eco);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
         };
         let side = std::fs::read_to_string(path.with_extension("json.sha256")).unwrap_or_default();
         if side.trim() != sha256_hex(&bytes) {

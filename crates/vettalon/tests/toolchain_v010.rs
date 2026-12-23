@@ -463,7 +463,7 @@ fn sarif_lists_all_rules_and_uses_finding_severities() {
     let r: Value = serde_json::from_slice(&output.stdout).unwrap();
     let run = &r["runs"][0];
     let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 33);
+    assert_eq!(rules.len(), 35);
     for id in ["ST001", "ST002", "ST003", "ST004", "ST005"] {
         let rule = rules.iter().find(|r| r["id"] == id).unwrap();
         assert!(rule["helpUri"].as_str().unwrap().starts_with("https://"));
