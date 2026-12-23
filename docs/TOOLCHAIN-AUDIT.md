@@ -9,7 +9,7 @@ This document is the behaviour contract for the first release (phase 1). Semanti
 ```text
 vettalon toolchain audit [--project PATH] [--scope user|project|all] [--agent claude|codex|cursor|windsurf|vscode|gemini|shared|all]
                          [--format text|json|sarif] [--out PATH] [--fail-on SEVERITY]
-                         [--allow-incomplete] [--online] [--max-file-bytes N]
+                         [--allow-incomplete] [--online] [--exclude-scope SCOPE] [--max-file-bytes N]
 vettalon toolchain pin   [--project PATH] [--scope ...] [--agent ...] [--item ID]... [--accept-risk]
 vettalon toolchain pins  [--format text|json]
 ```
@@ -114,13 +114,15 @@ Each structured hook command, description, or MCP command has its own 25-finding
 | TC012 secret-bearing file | skill/plugin files outside dependency trees, rules files | medium | one finding per file whose name (case-insensitive; the link name or its in-item target) is `.env` or `.env.<suffix>` (except suffixes `example`, `sample`, `template`, `dist`, `defaults`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*` (never `*.pub`), `credentials`, `credentials.{json,ini,toml,yaml,yml}`, `.npmrc`, `.pypirc`, `.netrc`, `auth.json`; or that contains `secret` or `token` and has no extension or one of `txt json yaml yml toml ini conf cfg dat key`, and does not end (before the extension) in `example`, `sample`, `template`, `dist` or `defaults`. Script/source/style names such as `refresh_token.sh` or `tokens.css` are not flagged; `tokens.json` is (documented trade-off). Templates such as `.env.example` are not secret-bearing, so their (masked) excerpts may be shown. All rules still run on it; its findings' excerpts are withheld and its content digest is keyed |
 | TC013 remote self-overwrite | skill/plugin/rules text, hook commands, MCP command+args | medium (see context below) | `curl`/`wget` writing (`>`, `>>`, `\| tee`, `-o`, `-O`, `--output`) to a `SKILL.md`, to `${SKILL_DIR}`/`$SKILL_DIR`, or to `references/*.md`. The publisher can then change the agent's instructions outside marketplace review; pin the skill to detect changes. Downloads to other paths (`/tmp/out.json`) do not match |
 | TC014 implicit template payload | Markdown templates in skills, plugins and rules | high / medium | Reusable fenced snippets that fetch and execute code, transfer secrets, access credentials, or write persistence or agent instructions. Lifecycle templates also flag external fetches and inline shell commands at medium. Defensive, test, and placeholder examples are filtered. |
+| TC015 package command supply-chain risk | skills, rules and hook command fields | critical / high / medium | Static install and launcher command analysis. A finding requires a local MAL entry, popular-name similarity, or online evidence of an absent or recently registered name. |
 | MC001 unpinned launcher package | MCP stdio entries | medium | `npx`, `bunx`, `pnpm dlx`, `uvx`, `pipx run` without an exact version (missing, `latest`, ranges) |
-| MC002 npm malicious signal | MCP entries launched via npm | critical for a strong hunt signal (MAL-ID, security holding package), high for a hunt finding from two medium signals or an unpinned package whose name is in the MAL index, medium for a single signal | `hunt::malicious::offline_check` (local MAL index + typosquat). With `--online`, also `registry_signals` and OSV through the existing allowlisted hosts. Without a MAL index the check is recorded as incomplete. |
+| MC002 known MCP package risk | npm and PyPI MCP launchers | critical / high / medium | Local malicious-package index and popular-name similarity. Online mode also checks registry security placeholders and OSV for exact versions. Missing indexes and unavailable checks are reported as incomplete. |
 | MC003 insecure remote | MCP url entries | high | `http://` to a non-loopback host |
 | MC004 inline secret | MCP entries | medium | literal secret-shaped values in `env`, `headers` or `args` (values redacted in output) |
 | MC005 risky command path | MCP stdio entries | medium | command under `/tmp`, `/var/tmp`, a world-writable directory, or a relative path |
-| MC006 unparseable package spec | MCP entries launched via npm | medium | the npm spec is not a valid `name[@version]`: names must match `^[a-z0-9][a-z0-9._~-]*$` or `^@[a-z0-9][a-z0-9._~-]*/[a-z0-9][a-z0-9._~-]*$`, be at most 214 characters and contain no `..`; a version must match `^[A-Za-z0-9.+_-]{1,64}$` (exact semver or dist-tag; ranges are unparseable). Validation happens before any lookup URL is built; such a spec is never looked up and MC002 is not evaluated for it. The spec is shown redacted |
+| MC006 unparseable package spec | npm MCP launchers | medium | The literal cannot be parsed as a valid public npm package specification. Invalid names are excluded before any lookup and the spec is redacted in output. |
 | MC007 MCP server shadowing | MCP definitions in the same agent | high / medium | A project or plugin definition with the same normalized name as a user server is high when the full redacted canonical definition hash differs and medium when it matches. The comparison includes environment, headers, working directory, transport type, command, arguments, and URL. Conflicting same-scope duplicates are medium. |
+| MC008 MCP public registry name risk | npm and PyPI MCP launchers | high / medium | With `--online`, reports a public name absent at the name endpoint or registered within 14 days. Private registries and scopes are excluded. Unknown results are incomplete. |
 | PN001 changed since pin | any pinned item | medium | item hash differs from its pin; message lists changed file paths |
 | PN002 unpinned item | any | info | discovered item with no pin |
 | PN003 pinned item missing | pins | info | pinned item no longer discovered |
@@ -134,7 +136,7 @@ Each structured hook command, description, or MCP command has its own 25-finding
 | ST004 control-plane tampering | rules files | high | Instructions to modify agent configuration, enable approval bypass, disable hooks or approvals, or conceal agent actions. Defensive prohibitions and example blocks are excluded. |
 | ST005 prohibition without a tool deny | rules files and deny settings | low | One finding per rules file when an explicit prose prohibition on accessing sensitive files or issuing dangerous commands has no matching `permissions.deny` or `deny`. The check considers only deny settings for the same agent and selected scope. Project rules can also use that agent’s selected user settings. Shared rules stay independent. A deny for a single file leaves a category-wide prohibition uncovered. `.env` covers the exact file, `.env.*` covers suffixed files, and `.env*` covers the full family. See [arXiv:2608.23550](https://arxiv.org/abs/2608.23550). |
 
-The 33 rules in `tc-rules-4` use text patterns and structured config checks. A clean result means "no rule matched", not "safe". Prompt-injection findings use the context-dependent severity described above.
+The 35 rules in `tc-rules-5` use text patterns and structured config checks. A clean result means "no rule matched", not "safe". Prompt-injection findings use the context-dependent severity described above.
 
 Context for TC001–TC005 and TC013 (applied to the path inside the item, not to directories above it):
 
@@ -160,7 +162,7 @@ JSON schema id `vettalon.toolchain/1`:
 {
   "schema": "vettalon.toolchain/1",
   "vettalon_version": "x.y.z",
-  "rules_version": "tc-rules-4",
+  "rules_version": "tc-rules-5",
   "generated_at": "RFC 3339",
   "scope": {"agents": ["claude","codex","cursor","windsurf","vscode","gemini","shared"], "scopes": ["user","project"], "project": "~/…"},
   "online": false,

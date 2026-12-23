@@ -4,8 +4,8 @@
 //! `--allow-incomplete`), or an argument, I/O or pin-store error. `pin`:
 //! `1` when refused.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -14,7 +14,6 @@ use super::capabilities::{
 };
 use super::discover::{Discovered, Discovery, discover};
 use super::finding_window::{FindingWindow, Retention};
-use super::npm::{self, NpmSpec, NpmUse};
 use super::pins::{self, PinRecord, PinStore};
 use super::report::{
     PinState, ReportFinding, ReportItem, ReportScope, ReportSummary, ToolchainReport, render_text,
@@ -24,7 +23,12 @@ use super::{
     DEFAULT_MAX_FILE_BYTES, Kind, PathDisplay, RULES_VERSION, RawFinding, SCHEMA, SECRET_EXCERPT,
     Scope, Selection, clean_text, mcp, rules, rules_files, sarif,
 };
+use super::{package_commands, package_rules};
 use crate::audit::schema::Severity;
+use crate::hunt::{
+    osv::{HttpOsvClient, OsvClient},
+    registry::{HttpGet, HttpRegistryGet},
+};
 use crate::tr;
 
 /// Paths listed per category in a PN001 message.
@@ -133,6 +137,7 @@ pub struct AuditOptions {
     pub allow_incomplete: bool,
     pub online: bool,
     pub max_file_bytes: u64,
+    pub exclude_scopes: Vec<String>,
 }
 
 /// Discovery plus every rule except the pin rules.
@@ -144,6 +149,7 @@ struct Analysis {
     risks: Vec<ItemRisk>,
     highest: Option<Severity>,
     incomplete: Vec<String>,
+    private_packages: BTreeSet<String>,
 }
 
 /// Findings in a secret-bearing file keep their rule, severity and location;
@@ -230,12 +236,19 @@ fn scan_item(
 async fn analyze(
     sel: &Selection,
     max_file_bytes: u64,
-    online: bool,
+    online: Option<(&dyn HttpGet, &impl OsvClient)>,
+    now: chrono::DateTime<chrono::Utc>,
     display: &PathDisplay,
+    exclude_scopes: &[String],
+    mal_dir: &Path,
 ) -> Analysis {
     let mut disc = discover(sel, max_file_bytes, display);
     let mut collector =
         FindingCollector::new(disc.items.len(), MAX_FINDINGS_PER_FILE, MAX_FINDINGS);
+    let mut user_registries = crate::hunt::package_intel::PrivateRegistries::default();
+    if online.is_some() && disc.items.iter().any(|item| item.scope == Scope::User) {
+        user_registries.read_npmrc(&sel.home, "user_registry_config_unreadable");
+    }
     let mut uses = Vec::new();
     let mut capabilities = Vec::with_capacity(disc.items.len());
     for i in 0..disc.items.len() {
@@ -249,6 +262,33 @@ async fn analyze(
         for finding in local {
             collector.record(i, finding);
         }
+        let mut package_limited = false;
+        let mut command_limited = false;
+        let mut add_use = |line,
+                           file: &std::path::Path,
+                           package: crate::hunt::package_intel::Package,
+                           mcp,
+                           private,
+                           secret,
+                           negated| {
+            let private = private
+                || (item.scope == Scope::User
+                    && user_registries.contains(package.ecosystem, &package.name));
+            if uses.len() < 20_000 {
+                uses.push(package_rules::Use {
+                    item: i,
+                    file: file.to_path_buf(),
+                    line,
+                    package,
+                    mcp,
+                    private,
+                    secret,
+                    negated,
+                });
+            } else {
+                package_limited = true;
+            }
+        };
         for s in &item.mcp {
             let inline = mcp::inline_secrets(&s.entry, &s.file, s.line, |finding| {
                 collector.record_expected(i, Some(&s.file), Severity::Medium, "MC004", finding);
@@ -257,19 +297,58 @@ async fn analyze(
                 caps.push(Capability::SecretRead);
                 caps.sort_unstable();
             }
-            match npm::npm_package(&s.entry) {
-                Some(NpmSpec::Package { name, version }) => uses.push(NpmUse {
-                    item: i,
-                    file: s.file.clone(),
-                    line: s.line,
-                    name,
-                    version,
-                }),
-                Some(NpmSpec::Invalid(spec)) => {
-                    collector.record(i, npm::unparseable(&s.file, s.line, &spec));
+            if let Some(command) = s.entry.command() {
+                let (launches, limited) = super::launchers::packages(command, &s.entry.args());
+                command_limited |= limited;
+                for (launch, private) in launches {
+                    if let Some(package) = package_commands::launch_package(&launch) {
+                        let private = private || s.entry.has_private_registry(package.ecosystem);
+                        add_use(s.line, &s.file, package, true, private, false, false);
+                    } else if launch.registry == mcp::Registry::Npm
+                        && !crate::hunt::package_intel::spec::direct_reference(&launch.spec)
+                    {
+                        collector.record(i, package_rules::invalid(&s.file, s.line, &launch.spec));
+                    }
                 }
-                None => {}
             }
+        }
+        for text in &item.texts {
+            if item.kind == Kind::Rules || (item.kind == Kind::Skill && text.is_instruction()) {
+                command_limited |= package_commands::scan_instructions(
+                    &text.text,
+                    |line, package, private, negated| {
+                        add_use(
+                            Some(line),
+                            &text.path,
+                            package,
+                            false,
+                            private,
+                            text.secret,
+                            negated,
+                        );
+                    },
+                );
+            }
+        }
+        for hook in &item.hooks {
+            for (offset, text) in hook.text.lines().enumerate() {
+                command_limited |= package_commands::scan_line(text, |package, private| {
+                    add_use(
+                        hook.line.map(|line| line + offset),
+                        &hook.file,
+                        package,
+                        false,
+                        private,
+                        matches!(item.kind, Kind::Settings | Kind::Plugin),
+                        false,
+                    );
+                });
+            }
+        }
+        if command_limited || package_limited {
+            disc.items[i]
+                .incomplete
+                .push("package_command_limit_reached".into());
         }
         capabilities.push(caps);
         if outcome.truncated {
@@ -278,13 +357,23 @@ async fn analyze(
                 .push("rule_finding_limit_reached".into());
         }
     }
-    let mal_dir = crate::util::vettalon_home().join("mal-index");
-    let mc002 = npm::check(&uses, online, &mal_dir).await;
-    for (i, finding) in mc002
-        .findings
-        .into_iter()
-        .chain(mcp::shadowing(&disc.items))
-    {
+    let private =
+        crate::hunt::package_intel::PrivateRegistries::project(&sel.project, exclude_scopes);
+    let packages = package_rules::check(
+        &uses,
+        &private,
+        mal_dir,
+        online,
+        now,
+        |site, mut finding| {
+            if site.secret {
+                withhold(std::slice::from_mut(&mut finding));
+            }
+            collector.record(site.item, finding);
+        },
+    )
+    .await;
+    for (i, finding) in mcp::shadowing(&disc.items) {
         collector.record(i, finding);
     }
     for &i in &collector.clipped {
@@ -296,10 +385,15 @@ async fn analyze(
     if collector.retained.limited {
         incomplete.push("finding_limit_reached".into());
     }
-    incomplete.extend(mc002.incomplete);
+    incomplete.extend(packages.incomplete);
+    if online.is_some() && !uses.is_empty() {
+        incomplete.extend(private.uncertain);
+        incomplete.extend(user_registries.uncertain);
+    }
     for item in &disc.items {
         incomplete.extend(item.incomplete.iter().map(|r| format!("{}: {r}", item.id)));
     }
+    incomplete.sort_unstable();
     incomplete.dedup();
     Analysis {
         disc,
@@ -308,6 +402,7 @@ async fn analyze(
         risks: collector.risks,
         highest: collector.highest,
         incomplete,
+        private_packages: packages.private_packages,
     }
 }
 
@@ -550,6 +645,7 @@ fn build_report(
             project,
         },
         online,
+        private_packages: std::mem::take(&mut a.private_packages),
         items,
         findings,
         capability_graph: (!graph.nodes.is_empty()).then_some(graph),
@@ -670,13 +766,23 @@ pub async fn cmd_audit(opts: AuditOptions) -> i32 {
         Ok(output) => output,
         Err(e) => return fail(&e),
     };
-    let store = match open_store(&opts.selection).and_then(|dir| pins::load(&dir)) {
-        Ok(s) => s,
-        Err(e) => return fail(&e),
+    let http = opts.online.then(HttpRegistryGet::for_package_names);
+    let osv = opts.online.then(HttpOsvClient::new);
+    let online = http
+        .as_ref()
+        .zip(osv.as_ref())
+        .map(|(http, osv)| (http as &dyn HttpGet, osv));
+    let report = match audit_report(
+        &opts,
+        &crate::util::vettalon_home(),
+        online,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => return fail(&error),
     };
-    let display = PathDisplay::new(&opts.selection.home);
-    let mut a = analyze(&opts.selection, opts.max_file_bytes, opts.online, &display).await;
-    let report = build_report(&opts.selection, &mut a, &store, opts.online, &display);
     let text = match opts.format {
         Format::Text => render_text(&report, opts.fail_on, opts.allow_incomplete),
         Format::Json => match serde_json::to_string_pretty(&report) {
@@ -693,6 +799,40 @@ pub async fn cmd_audit(opts: AuditOptions) -> i32 {
     }
 }
 
+/// Build an audit report with an explicit clock and package metadata clients.
+pub async fn audit_report(
+    opts: &AuditOptions,
+    vettalon_home: &Path,
+    online: Option<(&dyn HttpGet, &impl OsvClient)>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ToolchainReport, String> {
+    if opts.max_file_bytes == 0 {
+        return Err("--max-file-bytes must be at least 1".into());
+    }
+    let dir =
+        pins::checked_store_dir(vettalon_home, &opts.selection.project, &opts.selection.home)?;
+    super::set_hash_key(pins::load_or_create_key(&dir)?)?;
+    let store = pins::load(&dir)?;
+    let display = PathDisplay::new(&opts.selection.home);
+    let mut analysis = analyze(
+        &opts.selection,
+        opts.max_file_bytes,
+        online,
+        now,
+        &display,
+        &opts.exclude_scopes,
+        &vettalon_home.join("mal-index"),
+    )
+    .await;
+    Ok(build_report(
+        &opts.selection,
+        &mut analysis,
+        &store,
+        online.is_some(),
+        &display,
+    ))
+}
+
 /// `vettalon toolchain pin`.
 pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32 {
     let dir = match open_store(&sel) {
@@ -704,7 +844,16 @@ pub async fn cmd_pin(sel: Selection, ids: Vec<String>, accept_risk: bool) -> i32
         Err(e) => return fail(&e),
     };
     let display = PathDisplay::new(&sel.home);
-    let mut a = analyze(&sel, DEFAULT_MAX_FILE_BYTES, false, &display).await;
+    let mut a = analyze(
+        &sel,
+        DEFAULT_MAX_FILE_BYTES,
+        None::<(&dyn HttpGet, &HttpOsvClient)>,
+        chrono::Utc::now(),
+        &display,
+        &[],
+        &crate::util::vettalon_home().join("mal-index"),
+    )
+    .await;
     let report = (!accept_risk).then(|| build_report(&sel, &mut a, &store, false, &display));
     let items = &a.disc.items;
     let selected: Vec<usize> = if ids.is_empty() {
@@ -1037,6 +1186,7 @@ mod tests {
                 project: "~".into(),
             },
             online: false,
+            private_packages: Default::default(),
             items: vec![],
             findings: vec![],
             capability_graph: None,

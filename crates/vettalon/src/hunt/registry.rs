@@ -8,6 +8,8 @@
 //! new paths on already-allowlisted hosts, documented in DATA-FLOW.md.
 //! Nothing here executes package code; archives are only extracted and read.
 
+pub mod names;
+
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -134,15 +136,22 @@ fn npm_provenance(version_doc: &serde_json::Value) -> Provenance {
     }
 }
 
+fn npm_security_placeholder(packument: &serde_json::Value) -> bool {
+    packument
+        .get("versions")
+        .and_then(|v| v.as_object())
+        .is_some_and(|v| v.keys().any(|k| k.ends_with("-security")))
+        && packument
+            .pointer("/dist-tags/latest")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.ends_with("-security"))
+}
+
 /// Facts from a full npm packument (`GET registry.npmjs.org/<name>`).
 pub fn npm_facts(packument: &serde_json::Value, version: &str) -> ReleaseFacts {
     let mut facts = ReleaseFacts::default();
     let versions = packument.get("versions").and_then(|v| v.as_object());
-    facts.placeholder = versions.is_some_and(|v| v.keys().any(|k| k.ends_with("-security")))
-        && packument
-            .pointer("/dist-tags/latest")
-            .and_then(|l| l.as_str())
-            .is_some_and(|l| l.ends_with("-security"));
+    facts.placeholder = npm_security_placeholder(packument);
     let Some(doc) = versions.and_then(|v| v.get(version)) else {
         facts.exists = Some(false);
         facts
@@ -509,6 +518,7 @@ pub const MAX_META_BYTES: usize = 32 * 1024 * 1024;
 /// Live GET restricted to the hunt registry allowlist.
 pub struct HttpRegistryGet {
     http: reqwest::Client,
+    max_bytes: usize,
 }
 
 impl Default for HttpRegistryGet {
@@ -519,8 +529,23 @@ impl Default for HttpRegistryGet {
 
 impl HttpRegistryGet {
     pub fn new() -> Self {
+        Self::with_limits(MAX_META_BYTES, false)
+    }
+
+    pub fn for_package_names() -> Self {
+        Self::with_limits(names::MAX_NAME_BYTES, true)
+    }
+
+    fn with_limits(max_bytes: usize, no_redirects: bool) -> Self {
+        let builder = super::fetch::fetch_client_builder();
+        let builder = if no_redirects {
+            builder.redirect(reqwest::redirect::Policy::none())
+        } else {
+            builder
+        };
         HttpRegistryGet {
-            http: super::fetch::fetch_client_builder()
+            max_bytes,
+            http: builder
                 .user_agent(concat!(
                     "vettalon/",
                     env!("CARGO_PKG_VERSION"),
@@ -553,7 +578,7 @@ impl HttpGet for HttpRegistryGet {
             .map_err(|e| format!("registry read failed: {e}"))?
         {
             buf.extend_from_slice(&chunk);
-            if buf.len() > MAX_META_BYTES {
+            if buf.len() > self.max_bytes {
                 return Err("registry metadata exceeds the size cap".into());
             }
         }

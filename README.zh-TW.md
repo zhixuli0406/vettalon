@@ -284,7 +284,9 @@ vettalon toolchain pin                        # 記下目前的雜湊（有 high
 vettalon toolchain audit --format sarif --out toolchain.sarif --fail-on medium
 ```
 
-Vettalon 的 `tc-rules-4` 共 33 條規則，涵蓋自動執行的 hook 與任務、端點及憑證 helper、跳過審批、規則檔竄改，以及缺乏工具層硬性拒絕的禁令。報告也會列出 MCP 同名遮蔽及釘選後新增的高風險能力。詳見[指令、規則與報告格式](docs/TOOLCHAIN-AUDIT.md)。
+Vettalon 的 `tc-rules-5` 共 35 條規則，涵蓋自動執行的 hook 與任務、端點及憑證 helper、跳過審批、規則檔竄改，以及缺乏工具層硬性拒絕的禁令。報告也會列出 MCP 同名遮蔽及釘選後新增的高風險能力。詳見[指令、規則與報告格式](docs/TOOLCHAIN-AUDIT.md)。
+
+執行 `vettalon deps-check .` 可掃描專案的 npm、Python 與 Cargo 套件宣告，並比對 JS、TS 與 Python 的匯入。預設離線，可輸出 JSON 或 SARIF。加入 `--online` 可查詢公開登錄處的套件名稱與註冊時間。詳見[相依套件檢查](docs/DEPS-CHECK.md)。
 
 離線（隔離網路）部署：[docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLOYMENT.md)（英文）。
 

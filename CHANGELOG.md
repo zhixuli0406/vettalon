@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+### Added
+
+- `vettalon deps-check` checks npm, PyPI and Cargo manifests, reports undeclared JavaScript, TypeScript and Python imports, and writes text, JSON or SARIF.
+- Toolchain audit `tc-rules-5` adds MC008 for absent or newly registered public MCP package names and TC015 for package risks in instructions and hooks. Registry lookups require `--online`.
+
+### Fixed
+
+- MC002 now checks PyPI launchers and multiple package arguments and retains the highest severity when a local malicious-package match also resembles a popular name.
+- CBOM benchmark validation requires stable, unique decoy IDs across each case.
+
 ## [0.10.1] - 2026-12-22
 
 ### Changed
@@ -553,7 +565,7 @@
 - **漏洞提交助手**：`vettalon disclose <report.json> [--finding <id>] [--channel ghsa|email|twcert|hitcon]`。只從 repo 本身判斷管道（git remote、SECURITY.md、套件設定，無網路），產生 GitHub 私密漏洞回報、專案安全信箱、TWCERT/CC（90 天）、HITCON ZeroDay（60 天）格式草稿與建議公開日期；草稿強制要求填寫「已人工重現／尚未重現」。**只產生草稿、永不送出**；只有「需人工研判」或人工確認的項目可產生，誤判與未覆核項目拒絕；輸出附送出前檢查清單。
 - **人工判定（triage）函式庫 API**（`audit::triage::apply`）：確認為漏洞／判定誤判／排除，理由必填，依 `OperatorReview` 合約寫入並以 validator 同一規則重算摘要；判定後報告仍須通過 validator 否則不套用。理由進入報告的誤判清單、排除清單（「人工判定：…」）。
 - Finding 新增選填欄位 `cwe`／`cve`／`cvss`（向後相容）：AI 審查模型自報 CWE（正規化，壞值丟棄不作廢整份回覆）、semgrep 讀規則 metadata、gitleaks 固定 CWE-798、cargo-audit 帶 CVE alias 並以公告提供的 CVSS 向量計分（CVSS 3.x 計分器依 FIRST 規格，不接受模型自估向量）。SARIF 規則加 GitHub `external/cwe/cwe-NNN` tag，有真實 CVSS 時以其作為 security-severity。
-- `vettalon scan`：開源掃描器（semgrep / gitleaks / cargo-audit），加上 `--profile deep` 的 AI 審查。審查流程從 DuDuClaw secaudit 抽出：intake 熱點、零 LLM 前置檢查、對抗式覆核、承接先前報告、報告 validator。
+- `vettalon scan`：開源掃描器（semgrep / gitleaks / cargo-audit），加上 `--profile deep` 的 AI 審查。審查流程從既有 secaudit 流程抽出：intake 熱點、零 LLM 前置檢查、對抗式覆核、承接先前報告、報告 validator。
 - 多模型分工：模組依序輪流分配給各個 finder；高風險模組（git 安全熱點或進入點，`ModuleTarget.high_risk`）自動再交一家不同家族覆審，`--cross-check-top N` 可擴到前 N 個高分模組，雙審數記在 `ensemble.cross_checked`；每個候選交給不同家族的 verifier 覆核，結果記成 `verification` 投票；報告層級另記 `cross_family` / `mixed_family` / `same_family`。
 - 模型後端：`claude` / `codex` / `grok` CLI preset，自訂 CLI，OpenAI 相容 API，Ollama。CLI 一律在空的暫存目錄執行，只傳白名單內的環境變數；逾時會殺掉整個 process group；grok 的 prompt 改由 0600 的檔案傳入。
 - `Config` 可序列化並寫回（`to_toml`、`save`，0600、沿用載入時的驗證）；`Config::roster_for` 依指定 id 建構 finder／verifier／poc 名冊。
@@ -563,7 +575,7 @@
 - `IncompleteReason` 新增 `model_refused`、`units_failed`。部分模組失敗、或有候選沒覆核時，執行會標成 incomplete。
 - 投票新增 `same_model`，記錄 finder 自己覆核的情況；覆核獨立性只計算有給出判定的覆核。
 - 模型路徑一律 canonicalize 後確認仍在 repo 內，不會讀到 symlink 指向的 repo 外檔案。
-- 新增 prompt-injection 偵測（零 LLM）：從 DuDuClaw 抽出 `input_guard` 與 `unicode_normalizer`，另加針對審查場景的「叫模型回報乾淨」規則。命中的模組改交兩家族覆審，記在 `ensemble.suspected_injection`；單一家族無法交叉覆審時標為 incomplete。
+- 新增 prompt-injection 偵測（零 LLM）：從既有掃描流程抽出 `input_guard` 與 `unicode_normalizer`，另加針對審查場景的「叫模型回報乾淨」規則。命中的模組改交兩家族覆審，記在 `ensemble.suspected_injection`；單一家族無法交叉覆審時標為 incomplete。
 - 秘密遮蔽補上：環境變數式名稱（`OPENAI_API_KEY=`）、`sk-`、`xai-`、`AIza`、`ASIA`、`ghs_`、JWT、PEM 私鑰；報告寫出前所有自由文字欄位統一遮蔽；報告與 SARIF 建檔時就是 0600。
 - SARIF 2.1.0 輸出（`--sarif`），被證偽的發現標成 suppressed。
 - 容器隔離：codex、grok 預設在 `vettalon-agents` 容器裡執行（獨立 `ContainerCliCaller`，不動 host 的 `CliCaller`）。每次呼叫開新容器，只掛入一份複製的 auth 檔與空工作目錄，接在 `--internal` 網路上，唯一出口是只放行廠商網域的 egress proxy。`vettalon agents build` / `stop` 管理映像檔與 proxy。`allow_agent_tools = true` 改為「改在 host 執行、接受讀檔風險」的 opt-out；自訂 `program` 仍只能走 host。
@@ -576,7 +588,7 @@
 
 ### Changed
 - **單一模型家族遇疑似提示注入時的未完成原因更精確**：原本回報「部分模組未取得有效結果（呼叫失敗…）」會誤導，改用新的 `injection_uncrosschecked`：「偵測到疑似提示注入的模組，因只有單一模型家族而無法交叉覆審」。涵蓋 CLI 與報告。新增 `IncompleteReason::InjectionUncrosschecked`。
-- **深度審查不再把名額花在別人的程式碼上**：`intake::walk_repo_files` 跳過巢狀的獨立 clone（`.git` 是目錄的子目錄；`.git` 是檔案的 submodule 照常保留），並在根目錄是 git 工作樹時遵守根 `.gitignore` 的純目錄規則；翻譯檔（`i18n`／`locales`／`lang`／`translations` 等目錄下的 json/yaml/properties，以及 `.po`/`.mo`/`.xliff`）視為非程式碼。實測 DuDuClaw：原本 40 個審查名額有 21 個落在 `.gitignore` 排除的 Yocto 第三方 layer、`commercial/` 與 i18n JSON，修正後 40 個全在專案自己的程式碼，並多找到 2 個需人工研判的候選。
+- **深度審查不再把名額花在別人的程式碼上**：`intake::walk_repo_files` 跳過巢狀的獨立 clone（`.git` 是目錄的子目錄；`.git` 是檔案的 submodule 照常保留），並在根目錄是 git 工作樹時遵守根 `.gitignore` 的純目錄規則；翻譯檔（`i18n`／`locales`／`lang`／`translations` 等目錄下的 json/yaml/properties，以及 `.po`/`.mo`/`.xliff`）視為非程式碼。在原始測試專案實測：原本 40 個審查名額有 21 個落在 `.gitignore` 排除的 Yocto 第三方 layer、`commercial/` 與 i18n JSON，修正後 40 個全在專案自己的程式碼，並多找到 2 個需人工研判的候選。
 - **深度審查的模組選取更省、更可控（治大型 repo 掃好幾小時的問題）**：(1) 文件與非程式碼檔（`.md`/`.rst`/圖片/鎖檔/二進位…）不再列為可審模組——AI 深審只推理程式碼邏輯，審 `docs/` 只是白燒慢的模型呼叫；(2) 單次掃描模組數有安全上限 `MAX_AUDIT_MODULES_CEILING`（40），`--max-modules 0`（全審）也受此限，其餘列為 deferred；(3) 新增 `--time-budget <秒>`：AI 深審的整體時間預算，用完就把待審模組 deferred、把執行標為 incomplete（`time_budget_exhausted`），不再無止境磨下去（已審模組的結果保留）。
 - **AI 審查遇格式違約會先自動重問一次再放棄（Reflector）**：回覆違反 JSON 合約時帶著「違反了什麼」重問，至多 `AI_AUDIT_PARSE_RETRIES`（1）次後才記為 `parse_failed`，救回因格式小瑕疵被丟棄的模組；重試情形記入該模組覆蓋 note。原本直接記 `parse_failed`。
 - **`--poc` 新增一次掃描 `POC_MAX_RUNS`（20）個的執行上限**：超過即記為 skipped（不靜默），防大量 High／需人工發現各開一個最長 120s 容器的失控成本。

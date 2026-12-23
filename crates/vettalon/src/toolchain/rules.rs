@@ -1,8 +1,8 @@
-//! Static text rules TC001–TC005, TC007–TC009 and TC013–TC014 (`tc-rules-4`).
+//! Static text rules TC001–TC005, TC007–TC009 and TC013–TC014 (`tc-rules-5`).
 //!
 //! Regex and structure based, deliberately conservative. A clean result
 //! means "no rule matched", not "safe". TC006, TC010, TC011 and TC012 come
-//! from [`super::content`]; MC rules from [`super::mcp`] and [`super::npm`].
+//! from [`super::content`]; MC rules from [`super::mcp`] and [`super::package_rules`].
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -262,7 +262,12 @@ fn is_list_item(line: &str) -> bool {
 /// The line, or for a list item the introducing (non-list) line above it,
 /// carries a negation / defensive marker.
 pub(super) fn is_negated(lines: &[&str], i: usize) -> bool {
-    NEGATION_RE.is_match(lines[i])
+    is_negated_context(lines, i, lines[i])
+}
+
+/// Recognize a prose marker outside the command text, including list introductions.
+pub(super) fn is_negated_context(lines: &[&str], i: usize, prose: &str) -> bool {
+    NEGATION_RE.is_match(prose)
         || (i > 0
             && is_list_item(lines[i])
             && !is_list_item(lines[i - 1])

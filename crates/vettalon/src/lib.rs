@@ -10,6 +10,7 @@ pub mod attest;
 pub mod audit;
 pub mod budget;
 pub mod config;
+pub mod deps_check;
 pub mod disclose;
 pub mod explain;
 pub mod guard;
