@@ -13,6 +13,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -70,6 +71,17 @@ const TARGET_NETWORK: &str = "--network=none";
 const TARGET_PIDS: u32 = 128;
 const TARGET_MEMORY_MIB: u64 = 512;
 const TARGET_CPUS: u32 = 1;
+
+/// Prefix used for temporary filesystem state owned by this process's sandbox runs.
+pub fn sandbox_temp_prefix() -> String {
+    format!("vettalon-sandbox-{}-", std::process::id())
+}
+
+fn sandbox_tempdir(purpose: &str) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(&format!("{}{purpose}-", sandbox_temp_prefix()))
+        .tempdir()
+}
 
 pub(crate) fn target_limits(
     cleanup_verified: bool,
@@ -203,6 +215,128 @@ pub struct DockerSandbox {
     pub image: String,
 }
 
+#[derive(Clone)]
+enum DockerRoute {
+    Inherited,
+    Local {
+        host: String,
+        config: Arc<tempfile::TempDir>,
+    },
+}
+
+impl DockerRoute {
+    fn command(&self, bin: &str) -> tokio::process::Command {
+        match self {
+            Self::Inherited => docker_command(bin),
+            Self::Local { host, config } => {
+                let mut command = tokio::process::Command::new(bin);
+                command
+                    .env_clear()
+                    .arg("--config")
+                    .arg(config.path())
+                    .args(["--host", host]);
+                command
+            }
+        }
+    }
+}
+
+/// A sandbox whose metadata, execution and cleanup all use the same explicit socket.
+pub(crate) struct LocalMcpSandbox {
+    sandbox: DockerSandbox,
+    route: DockerRoute,
+}
+
+pub(crate) struct McpProcess {
+    pub(crate) exit_code: i64,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr_bytes: usize,
+}
+
+impl LocalMcpSandbox {
+    pub(crate) async fn detect(
+        image: &str,
+        host: String,
+        target_root: &Path,
+    ) -> Result<Self, String> {
+        validate_image_name(image)?;
+        let bin = crate::util::which_cli_for_scan("docker", target_root)
+            .ok_or("trusted docker CLI not found")?;
+        let config = sandbox_tempdir("mcp-client")
+            .map_err(|_| "cannot create private Docker CLI configuration")?;
+        let route = DockerRoute::Local {
+            host,
+            config: Arc::new(config),
+        };
+        let sandbox = tokio::time::timeout(DOCKER_CALL_LIMIT, resolve_sandbox(image, &bin, &route))
+            .await
+            .map_err(|_| "docker preflight exceeded its hard timeout")??;
+        Ok(Self { sandbox, route })
+    }
+
+    pub(crate) fn image(&self) -> &str {
+        &self.sandbox.image
+    }
+
+    pub(crate) async fn run(&self, input: &str, timeout: Duration) -> Result<McpProcess, String> {
+        let name = format!("vettalon-poc-{}", uuid::Uuid::new_v4().simple());
+        let args = self.run_args(&name);
+        self.sandbox
+            .run_container_with(
+                &self.route,
+                &name,
+                &args,
+                Some(input),
+                timeout,
+                |code, out, err| {
+                    let (stdout, stderr) = bounded_pipes(out, err)?;
+                    let diagnostic = String::from_utf8_lossy(&stderr);
+                    if is_docker_failure(code, &diagnostic) {
+                        return Err("MCP container could not start".into());
+                    }
+                    Ok(McpProcess {
+                        exit_code: i64::from(code),
+                        stdout,
+                        stderr_bytes: stderr.len(),
+                    })
+                },
+            )
+            .await
+    }
+
+    fn run_args(&self, name: &str) -> Vec<String> {
+        let command = [
+            "-i",
+            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "HOME=/tmp",
+            "python3",
+            "-I",
+            "-B",
+            "-",
+        ]
+        .map(String::from);
+        let mut args =
+            self.sandbox
+                .build_run_args(name, &[], "/tmp", true, Pid1::Command, &command);
+        let image_index = args.len() - command.len() - 1;
+        args.splice(
+            image_index..image_index,
+            [
+                "--log-driver=none".into(),
+                "--entrypoint".into(),
+                "/usr/bin/env".into(),
+            ],
+        );
+        if let Some(option) = args
+            .iter_mut()
+            .find(|option| option.as_str() == "--security-opt=no-new-privileges")
+        {
+            *option = "--security-opt=no-new-privileges:true".into();
+        }
+        args
+    }
+}
+
 /// One operation's successful Docker preflight, shared across its PoCs.
 ///
 /// This caches metadata only. Every execution still creates a new container;
@@ -264,41 +398,10 @@ impl DockerSandbox {
         docker_bin: &str,
         limit: Duration,
     ) -> Result<Self, String> {
-        validate_image_name(image)?;
-        let docker_bin = std::fs::canonicalize(docker_bin)
-            .map_err(|e| format!("cannot resolve docker CLI: {e}"))?
-            .to_str()
-            .ok_or_else(|| "docker CLI path is not valid UTF-8".to_string())?
-            .to_string();
         let probe = async {
-            let ping =
-                docker_metadata(&docker_bin, &["version", "--format", "{{.Server.Version}}"])
-                    .await?;
-            if !ping.status.success() || ping.stdout.trim().is_empty() {
-                return Err("docker daemon is not reachable".to_string());
-            }
-            let inspect = docker_metadata(
-                &docker_bin,
-                &["image", "inspect", "--format", "{{.Id}}", image],
-            )
-            .await?;
-            if !inspect.status.success() {
-                return Err(format!(
-                    "sandbox image {image} is not present locally (run `docker pull {image}` once)"
-                ));
-            }
-            let resolved = inspect.stdout.trim();
-            if !valid_image_id(resolved) {
-                return Err(
-                    "docker image inspect did not return one immutable sha256 image ID".into(),
-                );
-            }
-            let sb = Self {
-                docker_bin,
-                image: resolved.to_owned(),
-            };
-            sb.remove_leftovers().await?;
-            Ok(sb)
+            let sandbox = resolve_sandbox(image, docker_bin, &DockerRoute::Inherited).await?;
+            sandbox.remove_leftovers().await?;
+            Ok(sandbox)
         };
         tokio::time::timeout(limit, probe)
             .await
@@ -309,6 +412,7 @@ impl DockerSandbox {
     /// process can have multiple concurrent operations; never sweep its runs.
     async fn remove_leftovers(&self) -> Result<(), String> {
         let list = docker_metadata(
+            &DockerRoute::Inherited,
             &self.docker_bin,
             &[
                 "ps",
@@ -339,7 +443,7 @@ impl DockerSandbox {
     /// Removal plus a successful daemon inventory proves this exact container
     /// is absent. A lost connection or an ambiguous client exit proves nothing.
     async fn force_remove(&self, name: &str) -> Result<(), String> {
-        confirm_container_removed(&self.docker_bin, name).await
+        confirm_container_removed(&DockerRoute::Inherited, &self.docker_bin, name).await
     }
 
     /// The unmounted `docker run` argument vector for a direct PoC. Pure, so
@@ -477,10 +581,7 @@ impl DockerSandbox {
             return Ok(None);
         }
         let input = node_install_input(package_json, lockfile)?;
-        let output = tempfile::Builder::new()
-            .prefix("vettalon-node-install-")
-            .tempdir()
-            .map_err(|_| NODE_INSTALL_FAILED)?;
+        let output = sandbox_tempdir("node-install").map_err(|_| NODE_INSTALL_FAILED)?;
         let output_path = output.path().join("deps");
         std::fs::create_dir(&output_path).map_err(|_| NODE_INSTALL_FAILED)?;
         #[cfg(unix)]
@@ -509,10 +610,7 @@ impl DockerSandbox {
         if code != 0 {
             return Err(NODE_INSTALL_FAILED);
         }
-        let dir = tempfile::Builder::new()
-            .prefix("vettalon-node-deps-")
-            .tempdir()
-            .map_err(|_| NODE_INSTALL_FAILED)?;
+        let dir = sandbox_tempdir("node-deps").map_err(|_| NODE_INSTALL_FAILED)?;
         let path = dir.path().join("node_modules");
         let digest =
             deps::copy_and_digest(&output_path.join("node_modules"), &path).map_err(|reason| {
@@ -756,7 +854,39 @@ impl DockerSandbox {
         input: Option<&str>,
         timeout: Duration,
     ) -> Result<(i64, String), String> {
-        let mut child = docker_command(&self.docker_bin)
+        self.run_container_with(
+            &DockerRoute::Inherited,
+            name,
+            args,
+            input,
+            timeout,
+            |code, out, err| {
+                complete_output(out, err).and_then(|combined| {
+                    if is_docker_failure(code, &combined) {
+                        Err(format!(
+                            "container start failed (docker exit {code}): {}",
+                            crate::util::truncate_bytes(combined.trim(), 300)
+                        ))
+                    } else {
+                        Ok((i64::from(code), combined))
+                    }
+                })
+            },
+        )
+        .await
+    }
+
+    async fn run_container_with<T>(
+        &self,
+        route: &DockerRoute,
+        name: &str,
+        args: &[String],
+        input: Option<&str>,
+        timeout: Duration,
+        decode: impl FnOnce(i32, CapturedBytes, CapturedBytes) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut child = route
+            .command(&self.docker_bin)
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -772,7 +902,7 @@ impl DockerSandbox {
         // If this future is dropped mid-run (the scan was cancelled), killing
         // the `docker run` client does not stop the container; the guard
         // removes it. Only a successful daemon absence check disarms it.
-        let mut guard = ContainerGuard::new(&self.docker_bin, name);
+        let mut guard = ContainerGuard::new(route, &self.docker_bin, name);
 
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
@@ -783,6 +913,11 @@ impl DockerSandbox {
                     let mut pipe = stdin
                         .take()
                         .ok_or_else(|| std::io::Error::other("missing container stdin"))?;
+                    if matches!(route, DockerRoute::Local { .. }) {
+                        confirm_mcp_isolation(route, &self.docker_bin, name, &mut child)
+                            .await
+                            .map_err(std::io::Error::other)?;
+                    }
                     pipe.write_all(data.as_bytes()).await?;
                     drop(pipe);
                 }
@@ -798,16 +933,10 @@ impl DockerSandbox {
         };
         let collected = tokio::time::timeout(timeout, collect).await;
         let execution = match collected {
-            Ok((Ok(()), Ok(status), out, err)) => {
-                complete_output(out, err).and_then(|combined| match status.code() {
-                    Some(c) if is_docker_failure(c, &combined) => Err(format!(
-                        "container start failed (docker exit {c}): {}",
-                        crate::util::truncate_bytes(combined.trim(), 300)
-                    )),
-                    Some(c) => Ok((c as i64, combined)),
-                    None => Err("container terminated by a signal".to_string()),
-                })
-            }
+            Ok((Ok(()), Ok(status), out, err)) => match status.code() {
+                Some(code) => decode(code, out, err),
+                None => Err("container terminated by a signal".to_string()),
+            },
             Ok((Err(error), _, _, _)) => Err(format!("cannot stream PoC script: {error}")),
             Ok((_, Err(error), _, _)) => Err(format!("container wait failed: {error}")),
             Err(_) => {
@@ -822,12 +951,14 @@ impl DockerSandbox {
         let cleanup = if execution.is_ok() {
             // `--rm` normally removed the container already. A successful
             // empty daemon inventory is sufficient; avoid a redundant rm.
-            match container_is_absent(&self.docker_bin, name).await {
+            match container_is_absent(route, &self.docker_bin, name).await {
                 Ok(true) => Ok(()),
-                Ok(false) | Err(_) => self.force_remove(name).await,
+                Ok(false) | Err(_) => {
+                    confirm_container_removed(route, &self.docker_bin, name).await
+                }
             }
         } else {
-            self.force_remove(name).await
+            confirm_container_removed(route, &self.docker_bin, name).await
         };
         if cleanup.is_ok() {
             guard.disarm();
@@ -862,7 +993,10 @@ fn valid_image_id(image: &str) -> bool {
 
 type CapturedBytes = std::io::Result<(Vec<u8>, bool)>;
 
-fn complete_output(stdout: CapturedBytes, stderr: CapturedBytes) -> Result<String, String> {
+fn bounded_pipes(
+    stdout: CapturedBytes,
+    stderr: CapturedBytes,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let (out, out_truncated) = stdout.map_err(|e| format!("stdout capture failed: {e}"))?;
     let (err, err_truncated) = stderr.map_err(|e| format!("stderr capture failed: {e}"))?;
     if out_truncated || err_truncated || out.len().saturating_add(err.len()) > OUTPUT_CAP_BYTES {
@@ -871,12 +1005,58 @@ fn complete_output(stdout: CapturedBytes, stderr: CapturedBytes) -> Result<Strin
             out.len().saturating_add(err.len())
         ));
     }
+    Ok((out, err))
+}
+
+fn complete_output(stdout: CapturedBytes, stderr: CapturedBytes) -> Result<String, String> {
+    let (out, err) = bounded_pipes(stdout, stderr)?;
     let mut combined =
         String::from_utf8(out).map_err(|_| "container stdout is not valid UTF-8".to_string())?;
     combined.push_str(
         &String::from_utf8(err).map_err(|_| "container stderr is not valid UTF-8".to_string())?,
     );
     Ok(combined)
+}
+
+async fn resolve_sandbox(
+    image: &str,
+    docker_bin: &str,
+    route: &DockerRoute,
+) -> Result<DockerSandbox, String> {
+    validate_image_name(image)?;
+    let docker_bin = std::fs::canonicalize(docker_bin)
+        .map_err(|error| format!("cannot resolve docker CLI: {error}"))?
+        .to_str()
+        .ok_or("docker CLI path is not valid UTF-8")?
+        .to_owned();
+    let ping = docker_metadata(
+        route,
+        &docker_bin,
+        &["version", "--format", "{{.Server.Version}}"],
+    )
+    .await?;
+    if !ping.status.success() || ping.stdout.trim().is_empty() {
+        return Err("docker daemon is not reachable".into());
+    }
+    let inspect = docker_metadata(
+        route,
+        &docker_bin,
+        &["image", "inspect", "--format", "{{.Id}}", image],
+    )
+    .await?;
+    if !inspect.status.success() {
+        return Err(format!(
+            "sandbox image {image} is not present locally (run `docker pull {image}` once)"
+        ));
+    }
+    let resolved = inspect.stdout.trim();
+    if !valid_image_id(resolved) {
+        return Err("docker image inspect did not return one immutable sha256 image ID".into());
+    }
+    Ok(DockerSandbox {
+        docker_bin,
+        image: resolved.to_owned(),
+    })
 }
 
 struct DockerMetadata {
@@ -887,8 +1067,13 @@ struct DockerMetadata {
 
 /// The CLI is trusted machinery, not a PoC backend. Still bound both pipes,
 /// lifetime, and reaping so a stalled daemon cannot hang preflight or cleanup.
-async fn docker_metadata(docker_bin: &str, args: &[&str]) -> Result<DockerMetadata, String> {
-    let mut child = docker_command(docker_bin)
+async fn docker_metadata(
+    route: &DockerRoute,
+    docker_bin: &str,
+    args: &[&str],
+) -> Result<DockerMetadata, String> {
+    let mut child = route
+        .command(docker_bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -932,10 +1117,126 @@ async fn docker_metadata(docker_bin: &str, args: &[&str]) -> Result<DockerMetada
     }
 }
 
+// Keep inspect output restricted to the fields used by the isolation policy.
+const MCP_INSPECT_FORMAT: &str = concat!(
+    r#"{"Name":{{json .Name}},"User":{{json .Config.User}},"#,
+    r#""GuestMountsPermitted":{{with .Mounts}}{{if eq (len .) 1}}{{with index . 0}}{{and (eq .Type "tmpfs") (eq .Destination "/tmp")}}{{end}}{{else}}false{{end}}{{else}}true{{end}},"#,
+    r#""HostConfig":{"#,
+    r#""NetworkMode":{{json .HostConfig.NetworkMode}},"ReadonlyRootfs":{{json .HostConfig.ReadonlyRootfs}},"Privileged":{{json .HostConfig.Privileged}},"#,
+    r#""PublishAllPorts":{{json .HostConfig.PublishAllPorts}},"CapDrop":{{json .HostConfig.CapDrop}},"SecurityOpt":{{json .HostConfig.SecurityOpt}},"#,
+    r#""Binds":{{with .HostConfig.Binds}}{{len .}}{{else}}0{{end}},"CapAdd":{{with .HostConfig.CapAdd}}{{len .}}{{else}}0{{end}},"Mounts":{{with .HostConfig.Mounts}}{{len .}}{{else}}0{{end}},"#,
+    r#""PortBindings":{{with .HostConfig.PortBindings}}{{len .}}{{else}}0{{end}},"PidsLimit":{{json .HostConfig.PidsLimit}},"Memory":{{json .HostConfig.Memory}},"#,
+    r#""MemorySwap":{{json .HostConfig.MemorySwap}},"NanoCpus":{{json .HostConfig.NanoCPUs}},"TmpfsCount":{{with .HostConfig.Tmpfs}}{{len .}}{{else}}0{{end}},"TmpfsOptions":{{with .HostConfig.Tmpfs}}{{json (index . "/tmp")}}{{else}}null{{end}},"#,
+    r#""Ulimits":{{json .HostConfig.Ulimits}},"PidMode":{{json .HostConfig.PidMode}},"UTSMode":{{json .HostConfig.UTSMode}},"#,
+    r#""IpcMode":{{json .HostConfig.IpcMode}},"Devices":{{with .HostConfig.Devices}}{{len .}}{{else}}0{{end}}}}"#,
+);
+
+async fn confirm_mcp_isolation(
+    route: &DockerRoute,
+    bin: &str,
+    name: &str,
+    child: &mut tokio::process::Child,
+) -> Result<(), &'static str> {
+    loop {
+        if child
+            .try_wait()
+            .map_err(|_| "MCP Docker client status unavailable")?
+            .is_some()
+        {
+            return Err("MCP Docker client exited before isolation could be confirmed");
+        }
+        let result = docker_metadata(
+            route,
+            bin,
+            &[
+                "inspect",
+                "--type",
+                "container",
+                "--format",
+                MCP_INSPECT_FORMAT,
+                name,
+            ],
+        )
+        .await
+        .map_err(|_| "MCP container inspection failed")?;
+        if result.status.success() {
+            return validate_mcp_isolation(&result.stdout, name);
+        }
+        if !result.stderr.contains("No such") {
+            return Err("MCP container inspection refused");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn validate_mcp_isolation(raw: &str, name: &str) -> Result<(), &'static str> {
+    let container: serde_json::Value =
+        vettalon_contract::strict_json::parse_raw_with_limit(raw, 4096)
+            .map_err(|_| "MCP container inspection returned invalid metadata")?;
+    let host = &container["HostConfig"];
+    let security = host["SecurityOpt"].as_array();
+    let no_privilege_escalation = security.is_some_and(|values| {
+        matches!(values.as_slice(), [option] if matches!(
+            option.as_str(), Some("no-new-privileges" | "no-new-privileges:true")
+        ))
+    });
+    let tmpfs_allowed = host["TmpfsCount"] == 1
+        && host["TmpfsOptions"].as_str().is_some_and(|options| {
+            let mut noexec = false;
+            let mut nosuid = false;
+            for option in options.split(',') {
+                match option {
+                    "noexec" => noexec = true,
+                    "nosuid" => nosuid = true,
+                    "exec" | "suid" => return false,
+                    _ => {}
+                }
+            }
+            noexec && nosuid
+        });
+    let ulimit = |name: &str, cap: u64| {
+        host["Ulimits"].as_array().is_some_and(|limits| {
+            limits
+                .iter()
+                .any(|limit| limit["Name"] == name && limit["Soft"] == cap && limit["Hard"] == cap)
+        })
+    };
+    if container["Name"] != format!("/{name}")
+        || host["NetworkMode"] != "none"
+        || host["ReadonlyRootfs"] != true
+        || host["Privileged"] != false
+        || host["PublishAllPorts"] != false
+        || container["User"] != "65534:65534"
+        || host["CapDrop"] != serde_json::json!(["ALL"])
+        || !no_privilege_escalation
+        || container["GuestMountsPermitted"] != true
+        || ["Mounts", "Binds", "CapAdd", "PortBindings", "Devices"]
+            .iter()
+            .any(|field| host[*field] != 0)
+        || host["PidsLimit"] != TARGET_PIDS
+        || host["Memory"] != TARGET_MEMORY_MIB * 1024 * 1024
+        || host["MemorySwap"] != host["Memory"]
+        || host["NanoCpus"] != u64::from(TARGET_CPUS) * 1_000_000_000
+        || host["PidMode"] != ""
+        || host["UTSMode"] != ""
+        || host["IpcMode"].as_str().is_none_or(|mode| mode == "host")
+        || !tmpfs_allowed
+        || !ulimit("nofile", 256)
+        || !ulimit("fsize", 67_108_864)
+    {
+        return Err("MCP container does not match the offline isolation profile");
+    }
+    Ok(())
+}
+
 /// A successful empty inventory is an observation of absence at this
 /// instant. It does not prove that an earlier cancelled create cannot finish
 /// later; cancellation therefore never returns a successful proof receipt.
-async fn container_is_absent(docker_bin: &str, name: &str) -> Result<bool, String> {
+async fn container_is_absent(
+    route: &DockerRoute,
+    docker_bin: &str,
+    name: &str,
+) -> Result<bool, String> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("invalid cleanup container identity".into());
     }
@@ -944,26 +1245,31 @@ async fn container_is_absent(docker_bin: &str, name: &str) -> Result<bool, Strin
     } else {
         format!("id={name}")
     };
-    let inventory = docker_metadata(docker_bin, &["ps", "-aq", "--filter", &selector]).await?;
+    let inventory =
+        docker_metadata(route, docker_bin, &["ps", "-aq", "--filter", &selector]).await?;
     if !inventory.status.success() {
         return Err("docker cleanup inventory failed".into());
     }
     Ok(inventory.stdout.trim().is_empty())
 }
 
-async fn confirm_container_removed(docker_bin: &str, name: &str) -> Result<(), String> {
+async fn confirm_container_removed(
+    route: &DockerRoute,
+    docker_bin: &str,
+    name: &str,
+) -> Result<(), String> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("invalid cleanup container identity".into());
     }
     let cleanup = async {
-        let removed = docker_metadata(docker_bin, &["rm", "-f", name]).await?;
+        let removed = docker_metadata(route, docker_bin, &["rm", "-f", name]).await?;
         let already_absent = (removed.stderr.contains("No such container")
             || removed.stderr.contains("No such object"))
             && removed.stderr.contains(name);
         if !removed.status.success() && !already_absent {
             return Err("docker container removal failed".into());
         }
-        if !container_is_absent(docker_bin, name).await? {
+        if !container_is_absent(route, docker_bin, name).await? {
             return Err("container remains after removal".into());
         }
         Ok(())
@@ -980,10 +1286,8 @@ fn write_scratch(
     files: &[(&str, &str)],
     tree_mountpoint: bool,
 ) -> Result<tempfile::TempDir, String> {
-    let scratch = tempfile::Builder::new()
-        .prefix("vettalon-poc-")
-        .tempdir()
-        .map_err(|e| format!("cannot create temp workspace: {e}"))?;
+    let scratch =
+        sandbox_tempdir("poc").map_err(|e| format!("cannot create temp workspace: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1051,6 +1355,7 @@ pub async fn with_cleanup_hold<F: std::future::Future>(hold: CleanupHold, future
 /// await, so a detached thread performs bounded removal and confirmation.
 /// Cancellation never returns a successful proof receipt.
 struct ContainerGuard {
+    route: DockerRoute,
     docker_bin: String,
     name: String,
     armed: bool,
@@ -1060,8 +1365,9 @@ struct ContainerGuard {
 }
 
 impl ContainerGuard {
-    fn new(docker_bin: &str, name: &str) -> Self {
+    fn new(route: &DockerRoute, docker_bin: &str, name: &str) -> Self {
         ContainerGuard {
+            route: route.clone(),
             docker_bin: docker_bin.to_string(),
             name: name.to_string(),
             armed: true,
@@ -1080,6 +1386,7 @@ impl Drop for ContainerGuard {
             return;
         }
         let docker_bin = self.docker_bin.clone();
+        let route = self.route.clone();
         let name = self.name.clone();
         // Moved into the thread: the operation's hold (e.g. a request slot)
         // stays taken until the removal below has returned.
@@ -1094,7 +1401,7 @@ impl Drop for ContainerGuard {
                     .build()
                     .map_err(|e| format!("cannot start cleanup runtime: {e}"))
                     .and_then(|runtime| {
-                        runtime.block_on(confirm_container_removed(&docker_bin, &name))
+                        runtime.block_on(confirm_container_removed(&route, &docker_bin, &name))
                     });
                 if let Err(error) = result {
                     eprintln!("sandbox cancellation cleanup unconfirmed: {error}");
@@ -1182,6 +1489,116 @@ mod tests {
     use super::*;
 
     include!("sandbox_node_tests.rs");
+
+    #[test]
+    fn mcp_python_runs_directly_as_pid_one_with_an_armed_deadline() {
+        let sandbox = LocalMcpSandbox {
+            sandbox: DockerSandbox {
+                docker_bin: "docker".into(),
+                image: format!("sha256:{}", "a".repeat(64)),
+            },
+            route: DockerRoute::Inherited,
+        };
+        let args = sandbox.run_args("vettalon-poc-fixture");
+        let image = args
+            .iter()
+            .position(|argument| argument == sandbox.image())
+            .unwrap();
+        assert!(
+            args[..image]
+                .windows(2)
+                .any(|pair| pair == ["--entrypoint", "/usr/bin/env"])
+        );
+        assert!(
+            args[..image]
+                .iter()
+                .any(|argument| argument == "--init=false")
+        );
+        assert_eq!(
+            &args[image + 1..],
+            [
+                "-i",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "HOME=/tmp",
+                "python3",
+                "-I",
+                "-B",
+                "-"
+            ]
+        );
+        let harness = include_str!("mcp_verify/harness.py");
+        assert!(harness.contains(
+            "signal.signal(signal.SIGALRM, lambda *_: os._exit(124))\n    signal.alarm(125)"
+        ));
+    }
+
+    #[test]
+    fn mcp_isolation_rejects_weakened_daemon_settings() {
+        use serde_json::json;
+
+        let valid = json!({
+            "Name": "/vettalon-poc-fixture", "User": "65534:65534", "GuestMountsPermitted": true,
+            "HostConfig": {
+                "NetworkMode":"none", "ReadonlyRootfs":true, "Privileged":false,
+                "PublishAllPorts":false, "CapDrop":["ALL"], "SecurityOpt":["no-new-privileges:true"],
+                "Mounts":0, "Binds":0, "CapAdd":0, "PortBindings":0, "Devices":0,
+                "PidsLimit":TARGET_PIDS, "Memory":TARGET_MEMORY_MIB * 1024 * 1024,
+                "MemorySwap":TARGET_MEMORY_MIB * 1024 * 1024, "NanoCpus":1_000_000_000,
+                "PidMode":"", "UTSMode":"", "IpcMode":"private", "TmpfsCount":1,
+                "TmpfsOptions":"rw,noexec,nosuid,size=64m",
+                "Ulimits":[{"Name":"nofile","Soft":256,"Hard":256},{"Name":"fsize","Soft":67_108_864,"Hard":67_108_864}],
+            }
+        });
+        let name = "vettalon-poc-fixture";
+        assert!(validate_mcp_isolation(&valid.to_string(), name).is_ok());
+        for (field, invalid) in [
+            ("MemorySwap", json!(-1)),
+            (
+                "SecurityOpt",
+                json!(["no-new-privileges", "seccomp=unconfined"]),
+            ),
+            (
+                "SecurityOpt",
+                json!(["no-new-privileges", "apparmor=unconfined"]),
+            ),
+            ("TmpfsOptions", json!("rw,nosuid,size=64m")),
+            ("TmpfsOptions", json!("rw,noexec,size=64m")),
+            ("TmpfsOptions", json!("rw,noexec,nosuid,exec")),
+            ("PidMode", json!("host")),
+            ("UTSMode", json!("host")),
+            ("IpcMode", json!("host")),
+            ("Devices", json!(1)),
+        ] {
+            let mut changed = valid.clone();
+            changed["HostConfig"][field] = invalid;
+            assert!(
+                validate_mcp_isolation(&changed.to_string(), name).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_inspection_reports_early_client_exit_before_daemon_polling() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 125"])
+            .spawn()
+            .unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(125));
+        let error = confirm_mcp_isolation(
+            &DockerRoute::Inherited,
+            "/invalid-docker-fixture",
+            "vettalon-poc-fixture",
+            &mut child,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "MCP Docker client exited before isolation could be confirmed"
+        );
+    }
 
     #[test]
     fn default_node_poc_image_is_versioned_local_tag() {
@@ -1990,10 +2407,14 @@ for line in open('/proc/self/status'):
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = fake.display().to_string();
 
-        let mut done = ContainerGuard::new(&bin, "finished");
+        let mut done = ContainerGuard::new(&DockerRoute::Inherited, &bin, "finished");
         done.disarm();
         drop(done);
-        drop(ContainerGuard::new(&bin, "cancelled"));
+        drop(ContainerGuard::new(
+            &DockerRoute::Inherited,
+            &bin,
+            "cancelled",
+        ));
 
         // The removal runs on a detached thread; wait for it briefly.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -2036,11 +2457,15 @@ for line in open('/proc/self/status'):
         let weak = std::sync::Arc::downgrade(&hold);
         with_cleanup_hold(hold, async {
             // Dropped while armed, as when the request future is cancelled.
-            drop(ContainerGuard::new(&bin, "cancelled"));
+            drop(ContainerGuard::new(
+                &DockerRoute::Inherited,
+                &bin,
+                "cancelled",
+            ));
         })
         .await;
         // Without a scope, a guard carries no hold.
-        let mut unscoped = ContainerGuard::new(&bin, "unscoped");
+        let mut unscoped = ContainerGuard::new(&DockerRoute::Inherited, &bin, "unscoped");
         assert!(unscoped.hold.is_none());
         unscoped.disarm();
         drop(unscoped);

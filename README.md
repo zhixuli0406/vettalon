@@ -326,6 +326,22 @@ Offline (air-gapped) deployment: [docs/OFFLINE-DEPLOYMENT.md](docs/OFFLINE-DEPLO
 
 Before sending, document independent human review and sandbox reproduction tied to the target and source identity, check the current maintainer/channel policy, and obtain explicit approval. Draft eligibility does not prove those requirements have been met. Dates are suggested coordination checkpoints; the legacy 90/60-day calculation is neither a verified platform policy nor permission to publish. Publication requires separate approval. vettalon never submits anything for you.
 
+### Offline MCP assessment records
+
+In Vettalon 0.14.0, `vettalon verification mcp run` checks initialization and tool discovery for an authorized local Python server in offline Docker. Use an installed local image and a file containing its exact OCI image configuration bytes. The runner matches the configuration hash to the local image ID and never pulls images.
+
+```sh
+vettalon verification mcp run --target ./server.py --image-config ./image-config.json \
+  --repo-id example/server --transport stdio --bundle-out ./assessment.zip \
+  --settings-out ./assessment-settings.json --sarif-out ./assessment.sarif
+```
+
+Use `--transport loopback-http` for a Python server that takes a port argument and serves `/mcp` on guest `127.0.0.1`. The default guest port is 8765. Host ports remain unpublished. The client uses a direct connection, refuses redirects, and checks that an invalid Origin receives HTTP 403. Stdio checks UTF-8, newline framing, JSON-RPC 2.0 and response IDs. The bounded profile uses MCP 2025-03-26 initialization, its completion notification, and `tools/list`. HTTP consumes one bounded JSON response or SSE event for each request. [MCP transport specification](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports)
+
+Run `vettalon verification mcp check-scope --target <directory> --scratch <directory>` to hash a local disclosure policy and check scratch isolation. Use `vettalon receipt verify-package <bundle> --public-key <spki.pem>` to verify a saved MCP assessment record offline. Add `--disclosure-draft <file.md>` to write private Markdown and JSON summaries. A locally generated unsigned record has `integrity_only` assurance. `vettalon verification mcp run` exits 0 when every required defensive check passes and exits 2 for nonconformance, incomplete assessment, or an error. `vettalon receipt verify-package` exits 0 when the requested integrity or signature verification succeeds. Review the record's `observations` to determine the assessment outcome. The runner writes a bundle only after Docker confirms cleanup. Review the [authorized-use policy](docs/DUAL-USE-POLICY.md).
+
+An MCP receipt bundle is a ZIP or directory containing `manifest.json`, `record.json`, and an optional detached `signature.ed25519`. The manifest uses `vettalon.mcp-receipt-bundle/1` and declares the record's byte length and SHA-256. The record uses `vettalon.mcp-receipt/1` and binds the repository, transport, candidate digest, verifier and sandbox profile, expiry, and typed observations. An external Ed25519 SPKI PEM key verifies the signature over the UTF-8 domain `vettalon.mcp-receipt/1`, a zero byte, and the exact manifest bytes. The result is `record_verifiable` with `integrity_only` or `signature_verified` assurance.
+
 ### Policy gates (`--gate`)
 
 `--fail-on` only looks at severity. `--gate` is a conditional gate. You can stack several; the run fails if any one of them matches, and the result is written to the report's `summary.policy`:
@@ -341,7 +357,7 @@ With `--gate` and no `--fail-on`, `--fail-on` is treated as `none`; with both, f
 
 Use `vettalon verification gate --report audit.json --receipts receipts --format json` to check saved evidence offline. For scans, use `--gate verified-only:high` with `--gate-receipts`. See the [Verified-Only CI gate](docs/VERIFICATION-GATE.md) for evidence requirements and exit codes.
 
-Vettalon 0.13.0 supports versioned repository policies through [vettalon.policy.toml](docs/POLICY.md).
+Vettalon supports versioned repository policies through [vettalon.policy.toml](docs/POLICY.md).
 
 ### Exit codes
 

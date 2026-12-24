@@ -4,6 +4,13 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.14.0]
+
+### Added
+
+- Assess local MCP stdio and loopback HTTP initialization and discovery in an offline Docker sandbox. Check message framing, invalid Origin refusal, redirects, and cleanup, and export typed JSON, SARIF, or unsigned receipts.
+- Verify offline MCP assessment receipts by schema and snapshot local disclosure policy and scratch isolation.
+
 ## [0.13.0]
 
 ### Added

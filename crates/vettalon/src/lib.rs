@@ -26,5 +26,6 @@ pub mod toolchain;
 pub mod util;
 
 pub mod mcp;
+pub mod mcp_verify;
 pub mod policy;
 pub mod remediation;

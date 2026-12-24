@@ -1750,7 +1750,7 @@ async fn validate_git_configs(
 /// Resolve only a trusted executable and self-contained metadata, refusing
 /// includes (except actions/checkout's credential includes on GitHub
 /// Actions) and executable helpers before any repository read command.
-pub(super) async fn prepare_readonly_git(
+pub(crate) async fn prepare_readonly_git(
     repo_root: &Path,
 ) -> Result<(String, std::path::PathBuf), String> {
     prepare_readonly_git_with(repo_root, &CheckoutCredentialContext::from_env()).await

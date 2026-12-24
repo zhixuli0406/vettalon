@@ -49,6 +49,15 @@ pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PackageRefus
         .map_err(|_| refusal("package_json_invalid"))
 }
 
+pub(super) fn parse_raw<T: DeserializeOwned>(
+    bytes: &[u8],
+    cap: usize,
+) -> Result<T, PackageRefusal> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| refusal("package_json_invalid"))?;
+    vettalon_contract::strict_json::parse_raw_with_limit(raw, cap)
+        .map_err(|_| refusal("package_json_invalid"))
+}
+
 pub fn verify_package(path: &Path, key: Option<&Path>) -> Result<Verification, VerifyError> {
     verify_package_with_pq(path, key, None)
 }
@@ -59,6 +68,44 @@ pub fn verify_package_with_pq(
     pq_key: Option<&Path>,
 ) -> Result<Verification, VerifyError> {
     let files = read_package(path)?;
+    verify_retest_package(path, &files, key, pq_key)
+}
+
+pub enum PackageVerification {
+    Retest(Verification),
+    Mcp(Box<super::mcp_receipt::Verification>),
+}
+
+pub fn verify_by_schema(
+    path: &Path,
+    key: Option<&Path>,
+    pq_key: Option<&Path>,
+    public_key: Option<&Path>,
+) -> Result<PackageVerification, VerifyError> {
+    let files = read_package(path)?;
+    let manifest = files
+        .get("manifest.json")
+        .ok_or_else(|| mismatch("package_manifest_missing"))?;
+    let metadata: Value = parse_raw(manifest, PACKAGE_MAX_BYTES as usize)?;
+    match metadata["schema"].as_str() {
+        Some(PACKAGE_SCHEMA) if public_key.is_none() => {
+            verify_retest_package(path, &files, key, pq_key).map(PackageVerification::Retest)
+        }
+        Some(super::mcp_receipt::SCHEMA) if key.is_none() && pq_key.is_none() => {
+            super::mcp_receipt::verify_files(&files, path, public_key, chrono::Utc::now())
+                .map(|record| PackageVerification::Mcp(Box::new(record)))
+                .map_err(|token| refusal(token).into())
+        }
+        _ => Err(refusal("package_schema_or_key_option_unsupported").into()),
+    }
+}
+
+fn verify_retest_package(
+    path: &Path,
+    files: &Files,
+    key: Option<&Path>,
+    pq_key: Option<&Path>,
+) -> Result<Verification, VerifyError> {
     let canonical = path
         .canonicalize()
         .map_err(|_| refusal("package_path_unsafe"))?;
@@ -70,7 +117,7 @@ pub fn verify_package_with_pq(
             .ok_or_else(|| refusal("package_path_unsafe"))?
             .to_path_buf()
     };
-    verify_files_excluding(&files, key, pq_key, &[excluded])
+    verify_files_excluding(files, key, pq_key, &[excluded])
 }
 
 #[cfg(unix)]

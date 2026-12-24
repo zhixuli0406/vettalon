@@ -553,3 +553,109 @@ fn hybrid_package_cli_verifies_both_layers_and_refuses_false_claims() {
     let tampered = run(&verify_args, 1);
     assert!(String::from_utf8_lossy(&tampered.stderr).contains("package_hash_mismatch"));
 }
+
+#[test]
+fn mcp_receipt_cli_verifies_saved_record_and_writes_embargoed_drafts() {
+    use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
+    use vettalon::audit::retest_package::mcp_receipt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let now = chrono::Utc::now();
+    let record = serde_json::json!({
+        "schema": mcp_receipt::RECORD_SCHEMA,
+        "repo_id": "example/assessment",
+        "transport": "loopback_http",
+        "verifier_version": mcp_receipt::VERIFIER_VERSION,
+        "target_immutable_digest": format!("sha256:{}", "a".repeat(64)),
+        "sandbox_isolation_profile": mcp_receipt::SANDBOX_PROFILE,
+        "network_mode": "none",
+        "reverify_trigger": mcp_receipt::REVERIFY_TRIGGER,
+        "expires_at": now + chrono::Duration::days(1),
+        "observations": [{"class":"origin_validation", "outcome":"observed"}]
+    });
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let bytes = mcp_receipt::encode_signed_package(record.to_string().as_bytes(), now, |message| {
+        Ok(key.sign(message).to_bytes())
+    })
+    .unwrap();
+    std::fs::write(root.join("receipt.zip"), bytes).unwrap();
+    std::fs::write(
+        root.join("receipt.pub"),
+        key.verifying_key()
+            .to_public_key_pem(Default::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let result = cli(root, &["receipt", "verify-package", "receipt.zip"], 0);
+    let output: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(output["status"], "record_verifiable");
+    assert_eq!(output["assurance"], "integrity_only");
+
+    let result = cli(
+        root,
+        &[
+            "receipt",
+            "verify-package",
+            "receipt.zip",
+            "--public-key",
+            "receipt.pub",
+            "--disclosure-draft",
+            "draft.md",
+        ],
+        0,
+    );
+    let output: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(output["assurance"], "signature_verified");
+    assert!(
+        std::fs::read_to_string(root.join("draft.md"))
+            .unwrap()
+            .contains(mcp_receipt::CONFIDENTIAL_NOTICE)
+    );
+    let draft: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("draft.json")).unwrap()).unwrap();
+    assert_eq!(draft["network_mode"], "none");
+    assert_eq!(draft["notice"], mcp_receipt::CONFIDENTIAL_NOTICE);
+    cli(
+        root,
+        &[
+            "receipt",
+            "verify-package",
+            "receipt.zip",
+            "--public-key",
+            "missing.pem",
+        ],
+        2,
+    );
+}
+
+#[test]
+fn mcp_scope_cli_snapshots_local_policy_only() {
+    let target = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let args = [
+        "verification",
+        "mcp",
+        "check-scope",
+        "--target",
+        ".",
+        "--scratch",
+        scratch.path().to_str().unwrap(),
+    ];
+    cli(target.path(), &args, 2);
+    std::fs::write(
+        target.path().join("SECURITY.md"),
+        "Contact the project security team.",
+    )
+    .unwrap();
+    let output = cli(target.path(), &args, 0);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["schema"], "vettalon.mcp-scope/1");
+    assert_eq!(
+        result["notice"],
+        vettalon::audit::retest_package::mcp_receipt::CONFIDENTIAL_NOTICE
+    );
+    assert_eq!(result["scratch_isolation"], "outside_target");
+    assert_eq!(result["scope_snapshot_sha256"].as_str().unwrap().len(), 64);
+}
