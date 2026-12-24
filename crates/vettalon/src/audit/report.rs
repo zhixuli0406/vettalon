@@ -125,6 +125,15 @@ pub fn render_scan_summary(
     fail_on: Option<Severity>,
     allow_incomplete: bool,
 ) -> String {
+    render_scan_summary_with_policy(report, fail_on, allow_incomplete, None)
+}
+
+pub(super) fn render_scan_summary_with_policy(
+    report: &AuditReport,
+    fail_on: Option<Severity>,
+    allow_incomplete: bool,
+    audit: Option<&crate::policy::Audit>,
+) -> String {
     let mut out = String::new();
     out.push_str(pick(
         "程式碼安全審計（vettalon）\n",
@@ -370,9 +379,14 @@ pub fn render_scan_summary(
     }
 
     out.push('\n');
-    if !report.summary.policy.is_empty() {
+    let conditions = audit
+        .and_then(|audit| audit.policy_result.as_ref())
+        .map_or(report.summary.policy.as_slice(), |result| {
+            result.gate_conditions.as_slice()
+        });
+    if !conditions.is_empty() {
         out.push_str(pick("政策門檻（--gate）：\n", "Policy gate (--gate):\n"));
-        for r in &report.summary.policy {
+        for r in conditions {
             out.push_str(&tr!(
                 "  [{}] {} — 實際 {} 筆\n",
                 "  [{}] {} — {} matched\n",
@@ -388,7 +402,11 @@ pub fn render_scan_summary(
         out.push('\n');
     }
     crate::audit::report_evidence::render_finding_evidence(report, &mut out);
-    crate::audit::report_verdict::render_verdict(report, fail_on, allow_incomplete, &mut out);
+    if let Some(audit) = audit {
+        out.push_str(&audit.render_result());
+    } else {
+        crate::audit::report_verdict::render_verdict(report, fail_on, allow_incomplete, &mut out);
+    }
     out
 }
 
@@ -737,6 +755,14 @@ fn render_verifier_and_prior(report: &AuditReport, out: &mut String) {
 /// violation, one per line. Any failure here is an infra error (exit 2) at
 /// the call site.
 pub fn write_json_report(report: &AuditReport, path: &Path) -> std::io::Result<()> {
+    write_json_report_with_policy(report, path, None)
+}
+
+pub(super) fn write_json_report_with_policy(
+    report: &AuditReport,
+    path: &Path,
+    audit: Option<&crate::policy::Audit>,
+) -> std::io::Result<()> {
     let violations = validate_report(report);
     if !violations.is_empty() {
         let lines: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
@@ -745,9 +771,22 @@ pub fn write_json_report(report: &AuditReport, path: &Path) -> std::io::Result<(
             format!("report failed validation:\n{}", lines.join("\n")),
         ));
     }
-    let json = serde_json::to_string_pretty(report)
-        .map_err(|e| std::io::Error::other(format!("serialize report: {e}")))?;
+    let json = serialized_report(report, audit)?;
     crate::util::write_private(path, (json + "\n").as_bytes())
+}
+
+fn serialized_report(
+    report: &AuditReport,
+    audit: Option<&crate::policy::Audit>,
+) -> std::io::Result<String> {
+    if audit.is_some() {
+        serde_json::to_value(report).and_then(|value| {
+            serde_json::to_string_pretty(&crate::policy::audit_json(value, audit, false))
+        })
+    } else {
+        serde_json::to_string_pretty(report)
+    }
+    .map_err(|e| std::io::Error::other(format!("serialize report: {e}")))
 }
 
 /// Names `--save` tries for one timestamp before giving up (the first plus
@@ -851,6 +890,23 @@ fn save_report_at(
     report: &AuditReport,
     now: chrono::DateTime<chrono::Utc>,
 ) -> std::io::Result<PathBuf> {
+    save_report_at_with_policy(home_dir, report, now, None)
+}
+
+pub(super) fn save_report_with_policy(
+    home_dir: &Path,
+    report: &AuditReport,
+    audit: &crate::policy::Audit,
+) -> std::io::Result<PathBuf> {
+    save_report_at_with_policy(home_dir, report, chrono::Utc::now(), Some(audit))
+}
+
+fn save_report_at_with_policy(
+    home_dir: &Path,
+    report: &AuditReport,
+    now: chrono::DateTime<chrono::Utc>,
+    audit: Option<&crate::policy::Audit>,
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
     // Validate before creating anything, so a bad report never leaves an
     // empty reports directory.
@@ -862,8 +918,7 @@ fn save_report_at(
             format!("report failed validation:\n{}", lines.join("\n")),
         ));
     }
-    let json = serde_json::to_string_pretty(report)
-        .map_err(|e| std::io::Error::other(format!("serialize report: {e}")))?;
+    let json = serialized_report(report, audit)?;
     let dir = home_dir.join("reports");
     std::fs::create_dir_all(&dir)?;
     // Not `.json`, so `prior_run` never picks up a temporary file. Created

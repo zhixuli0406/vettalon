@@ -1206,6 +1206,7 @@ impl TargetPocReceipt {
                 event.ir.subject.line,
             )?;
             canonical.binding.repo_commit = event.ir.binding.repo_commit.clone();
+            canonical.binding.repo_id = event.ir.binding.repo_id.clone();
             if event.ir != canonical {
                 return Err("receipt and verification event identities disagree".into());
             }
@@ -1862,6 +1863,23 @@ pub(crate) async fn run_replays_with_sandbox<S: TargetSandbox>(
     run_replays_until(repo_root, finding, call, sandbox, emit_test, replays, None).await
 }
 
+async fn receipt_snapshot(
+    repo_root: &Path,
+    deadline: Option<Instant>,
+) -> Option<super::diff_scope::RepositorySnapshot> {
+    let cap = std::time::Duration::from_secs(2);
+    let budget = deadline.map_or(cap, |deadline| {
+        deadline.saturating_duration_since(Instant::now()).min(cap)
+    });
+    if budget.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(budget, super::diff_scope::repository_snapshot(repo_root))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The replay loop; with a `deadline` it starts no replay once it has
 /// passed. A run stopped that way is inconclusive with reason
 /// `deadline_exceeded` (also when no replay started at all).
@@ -1877,6 +1895,7 @@ pub(crate) async fn run_replays_until<S: TargetSandbox>(
     if let Err(reason) = validate_replays(replays) {
         return refused_with(call, reason, emit_test, replays);
     }
+    let repository = receipt_snapshot(repo_root, deadline).await;
     let mut first: Option<TargetPocReceipt> = None;
     let mut runs = Vec::new();
     let mut snapshot = None;
@@ -1948,6 +1967,16 @@ pub(crate) async fn run_replays_until<S: TargetSandbox>(
         {
             attach_verification_event(&mut receipt, finding, call, class);
         }
+    }
+    if let Some(repository) = repository
+        && receipt.verification_event.is_some()
+        && receipt_snapshot(repo_root, deadline).await.as_ref() == Some(&repository)
+        && let Some(class) = call
+            .runtime()
+            .ok()
+            .and_then(|runtime| classify_target(finding, runtime))
+    {
+        attach_snapshot_event(&mut receipt, finding, call, class, Some(&repository));
     }
     if !emit_test {
         return TargetPocWithTest {
@@ -2343,17 +2372,31 @@ fn attach_verification_event(
     call: &TargetCall,
     class: OracleClass,
 ) {
+    attach_snapshot_event(receipt, finding, call, class, None);
+}
+
+fn attach_snapshot_event(
+    receipt: &mut TargetPocReceipt,
+    finding: &Finding,
+    call: &TargetCall,
+    class: OracleClass,
+    repository: Option<&super::diff_scope::RepositorySnapshot>,
+) {
     if receipt.target_file != call.file || receipt.target_function != call.function {
         return;
     }
     let Some(image_id) = receipt.image_id.clone() else {
         return;
     };
-    let ir = match receipt.canonical_ir(class, &finding.id, finding.line) {
+    let mut ir = match receipt.canonical_ir(class, &finding.id, finding.line) {
         Ok(ir) => ir,
         Err(_) => return,
     };
 
+    if let Some(repository) = repository {
+        ir.binding.repo_id = Some(repository.id.clone());
+        ir.binding.repo_commit = Some(repository.commit.clone());
+    }
     let reason = receipt.reason.as_deref();
     let mut tampering = Vec::new();
     if matches!(

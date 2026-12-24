@@ -223,6 +223,13 @@ fn result(f: &ReportFinding) -> Value {
 }
 
 pub fn render(report: &ToolchainReport) -> String {
+    render_with_policy(report, None)
+}
+
+pub(super) fn render_with_policy(
+    report: &ToolchainReport,
+    audit: Option<&crate::policy::Audit>,
+) -> String {
     let rules: Vec<Value> = RULES
         .iter()
         .map(|(id, name, desc)| {
@@ -266,7 +273,8 @@ pub fn render(report: &ToolchainReport) -> String {
             }],
         }],
     });
-    let mut s = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
+    let mut s = serde_json::to_string_pretty(&crate::policy::audit_json(doc, audit, true))
+        .unwrap_or_else(|_| "{}".into());
     s.push('\n');
     s
 }

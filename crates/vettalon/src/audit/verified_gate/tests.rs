@@ -120,3 +120,94 @@ fn python_v2_and_node_v3_require_bound_three_phase_records() {
         assert!(reasons.contains(&"missing_fresh_nonce_rerun"));
     }
 }
+
+#[test]
+fn policy_records_each_active_gate_finding_once() {
+    use crate::audit::schema::{FindingStatus, GatePolicy, Summary};
+    use crate::policy::{Command, Effective, Overrides, parse};
+    let active = Finding::candidate(
+        "semgrep",
+        FindingKind::StaticAnalysis,
+        Severity::High,
+        "Active fixture",
+        "src/active.py",
+        Some(1),
+        "",
+        "rule",
+        Vec::new(),
+    );
+    let mut inactive = Finding::candidate(
+        "semgrep",
+        FindingKind::StaticAnalysis,
+        Severity::High,
+        "Inactive fixture",
+        "src/inactive.py",
+        Some(1),
+        "",
+        "rule",
+        Vec::new(),
+    );
+    inactive.status = FindingStatus::Refuted;
+    let findings = [active, inactive];
+    let report = serde_json::from_value(json!({
+        "schema_version":3,"repo":"/fixture","started_at":"2026-12-24T00:00:00Z","profile":{"mode":"quick"},
+        "engines_run":[],"engines_missing":[],"findings":findings,
+        "summary":Summary::from_findings(&findings, 0, 0, GatePolicy::default(), &[])
+    })).unwrap();
+    let repo = parse(
+        r#"
+schema_version = 1
+[[waivers]]
+id = "active"
+rule_id = "rule"
+reason = "Active fixture"
+expires_at = "2099-01-01T00:00:00Z"
+path_prefix = "src/active.py"
+[[waivers]]
+id = "inactive"
+rule_id = "rule"
+reason = "Inactive fixture"
+expires_at = "2099-01-01T00:00:00Z"
+path_prefix = "src/inactive.py"
+"#,
+    )
+    .unwrap();
+    let mut repository = Effective::new(
+        repo,
+        Command::Scan,
+        Overrides::default(),
+        "high",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let decisions = super::finding_severities(&report, &mut repository);
+    let result = super::adjudicate_with_policy(
+        &report,
+        &super::Policy::default(),
+        Vec::new(),
+        Some(&decisions),
+    );
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        repository
+            .audit
+            .applied_waivers
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["active"]
+    );
+    assert_eq!(
+        repository
+            .audit
+            .decisions
+            .iter()
+            .filter(|decision| decision.outcome == "waived")
+            .count(),
+        1
+    );
+    assert_eq!(
+        result.total_active_findings,
+        result.unverified_denominator + result.verified_backed_count
+    );
+}

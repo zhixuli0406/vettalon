@@ -1043,6 +1043,27 @@ pub async fn cmd_scan_with_verified_gate(
     verified_severity: Option<Severity>,
     receipts: &[PathBuf],
 ) -> i32 {
+    cmd_scan_with_policy(
+        home_dir,
+        opts,
+        allow_incomplete,
+        verified_severity,
+        receipts,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn cmd_scan_with_policy(
+    home_dir: &Path,
+    opts: ScanOptions,
+    allow_incomplete: bool,
+    verified_severity: Option<Severity>,
+    receipts: &[PathBuf],
+    pubkey: Option<&Path>,
+    mut repository: Option<crate::policy::Effective>,
+) -> i32 {
     let fail_on: Option<Severity> = if opts.fail_on.eq_ignore_ascii_case("none") {
         None
     } else {
@@ -1064,13 +1085,35 @@ pub async fn cmd_scan_with_verified_gate(
             return 2;
         }
     };
+    let severities = repository
+        .as_mut()
+        .map(|policy| verified_gate::finding_severities(&audit_report, policy));
     let verified = if let Some(severity) = verified_severity {
+        let thresholds = repository.as_ref().map(|value| &value.thresholds);
         let policy = verified_gate::Policy {
-            severity,
+            severity: thresholds
+                .and_then(|value| value.min_severity.as_deref())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(severity),
+            evidence: match thresholds.and_then(|value| value.min_evidence.as_deref()) {
+                Some("target") => verified_gate::MinimumEvidence::Target,
+                Some("confirmed") => verified_gate::MinimumEvidence::Confirmed,
+                _ => verified_gate::MinimumEvidence::Differential,
+            },
+            allow_maintainer_confirmed: thresholds
+                .and_then(|value| value.allow_maintainer_confirmed)
+                .unwrap_or_default(),
             allow_incomplete,
-            ..Default::default()
         };
-        match verified_gate::evaluate(&audit_report, &policy, receipts, None).await {
+        match verified_gate::evaluate_with_severities(
+            &audit_report,
+            &policy,
+            receipts,
+            pubkey,
+            severities.as_ref(),
+        )
+        .await
+        {
             Ok(gate) => {
                 println!("{}", gate.render_text());
                 Some(gate)
@@ -1084,17 +1127,60 @@ pub async fn cmd_scan_with_verified_gate(
         None
     };
 
+    let effective_report = severities.as_ref().map(|severities| {
+        let mut filtered = audit_report.clone();
+        filtered
+            .findings
+            .retain_mut(|finding| match severities.get(&finding.id) {
+                Some(Some(severity)) => {
+                    finding.severity = *severity;
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            });
+        recompute_summary(&mut filtered, &opts);
+        filtered
+    });
+    let evaluated = effective_report.as_ref().unwrap_or(&audit_report);
+    let code = verified.as_ref().map_or_else(
+        || report::scan_exit_code(evaluated, fail_on, allow_incomplete),
+        |gate| {
+            gate.exit_code()
+                .max(report::scan_exit_code(evaluated, fail_on, true))
+        },
+    );
+    if let Some(repository) = &mut repository {
+        repository
+            .finish(code, verified.as_ref().map(|gate| gate.gate_verdict))
+            .gate_conditions =
+            effective_report.map_or_else(Vec::new, |report| report.summary.policy);
+    }
+    let audit = repository.as_ref().map(|policy| &policy.audit);
+
     // Repo-derived strings (paths, extensions, errors) reach the terminal:
     // drop control characters so they cannot inject escape sequences.
-    let summary_text: String =
-        report::render_scan_summary(&audit_report, fail_on, allow_incomplete)
-            .chars()
-            .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
-            .collect();
+    let rendered = match audit {
+        Some(audit) => report::render_scan_summary_with_policy(
+            &audit_report,
+            fail_on,
+            allow_incomplete,
+            Some(audit),
+        ),
+        None => report::render_scan_summary(&audit_report, fail_on, allow_incomplete),
+    };
+    let summary_text: String = rendered
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
+        .collect();
     println!("{summary_text}");
 
     if let Some(path) = &opts.report {
-        if let Err(e) = report::write_json_report(&audit_report, path) {
+        let written = match audit {
+            Some(audit) => report::write_json_report_with_policy(&audit_report, path, Some(audit)),
+            None => report::write_json_report(&audit_report, path),
+        };
+        if let Err(e) = written {
             eprintln!(
                 "[vettalon] {}",
                 crate::tr!(
@@ -1111,9 +1197,18 @@ pub async fn cmd_scan_with_verified_gate(
         );
     }
     if let Some(path) = &opts.sarif {
-        let written = match &verified {
-            Some(gate) => sarif::write_sarif_with_gate(&audit_report, gate, path),
-            None => sarif::write_sarif(&audit_report, path),
+        let written = match (&verified, audit) {
+            (Some(gate), None) => sarif::write_sarif_with_gate(&audit_report, gate, path),
+            (None, None) => sarif::write_sarif(&audit_report, path),
+            (gate, audit) => {
+                let value = gate.as_ref().map_or_else(
+                    || sarif::to_sarif(&audit_report),
+                    |gate| sarif::to_sarif_with_gate(&audit_report, gate),
+                );
+                serde_json::to_string_pretty(&crate::policy::audit_json(value, audit, true))
+                    .map_err(std::io::Error::other)
+                    .and_then(|json| crate::util::write_private(path, json.as_bytes()))
+            }
         };
         if let Err(e) = written {
             eprintln!(
@@ -1153,7 +1248,11 @@ pub async fn cmd_scan_with_verified_gate(
         );
     }
     if opts.save && !audit_report.since_last.as_ref().is_some_and(|s| s.skipped) {
-        match report::save_report(home_dir, &audit_report) {
+        let saved = match audit {
+            Some(audit) => report::save_report_with_policy(home_dir, &audit_report, audit),
+            None => report::save_report(home_dir, &audit_report),
+        };
+        match saved {
             Ok(path) => println!(
                 "{}",
                 crate::tr!(
@@ -1175,35 +1274,25 @@ pub async fn cmd_scan_with_verified_gate(
         }
     }
 
-    if verified.is_some() && report::ai_audit_unavailable(&audit_report) && !allow_incomplete {
-        eprintln!(
-            "[vettalon] No AI engine could run; deep audit is incomplete. See the skipped AI engine diagnostics. Use --allow-incomplete to evaluate the gate despite this."
-        );
-    }
-    if let Some(gate) = &verified {
-        return gate
-            .exit_code()
-            .max(report::scan_exit_code(&audit_report, fail_on, true));
-    }
     if report::ai_audit_unavailable(&audit_report) {
         eprintln!(
             "[vettalon] {}",
             if allow_incomplete {
-                crate::lang::pick(
+                let message = crate::lang::pick(
                     "沒有任何 AI 引擎能執行，深度審查沒有做；因為有 --allow-incomplete，結束碼照門檻結果決定。",
                     "no AI engine could run, so the deep audit did not happen; --allow-incomplete is set, so the exit code follows the gate result.",
-                )
-                .to_string()
+                );
+                format!("{message} (exit {code})")
             } else {
                 crate::tr!(
                     "沒有任何 AI 引擎能執行，深度審查沒有做，結束碼 {}。先修好上面 [略過] ai_audit 列的問題（例如 `vettalon agents pull`、確認 CLI 路徑或供應商連線）再掃一次；要照舊以門檻結果結束，加 --allow-incomplete。",
                     "no AI engine could run, so the deep audit did not happen: exit {}. Fix what the [skipped] ai_audit lines above report (for example `vettalon agents pull`, the CLI path or the provider connection) and scan again, or pass --allow-incomplete to exit on the gate result as before.",
-                    report::AI_UNAVAILABLE_EXIT
+                    code
                 )
             }
         );
     }
-    report::scan_exit_code(&audit_report, fail_on, allow_incomplete)
+    code
 }
 
 /// Fields that are identifiers or fixed vocabulary, never free text.

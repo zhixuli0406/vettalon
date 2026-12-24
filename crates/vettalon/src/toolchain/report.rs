@@ -83,6 +83,8 @@ pub struct ReportFinding {
     pub line: Option<usize>,
     pub message: String,
     pub excerpt: String,
+    #[serde(skip)]
+    pub(super) package: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +132,15 @@ pub fn render_text(
     report: &ToolchainReport,
     fail_on: Option<Severity>,
     allow_incomplete: bool,
+) -> String {
+    render_text_with_policy(report, fail_on, allow_incomplete, None)
+}
+
+pub(super) fn render_text_with_policy(
+    report: &ToolchainReport,
+    fail_on: Option<Severity>,
+    allow_incomplete: bool,
+    audit: Option<&crate::policy::Audit>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&tr!(
@@ -220,7 +231,7 @@ pub fn render_text(
         "沒有發現的項目：{clean}；未釘選（PN002）：{unpinned}\n",
         "Items without findings: {clean}; unpinned (PN002): {unpinned}\n",
     ));
-    render_footer(&mut out, report, fail_on, allow_incomplete);
+    render_footer(&mut out, report, fail_on, allow_incomplete, audit);
     out
 }
 
@@ -316,6 +327,7 @@ fn render_footer(
     report: &ToolchainReport,
     fail_on: Option<Severity>,
     allow_incomplete: bool,
+    audit: Option<&crate::policy::Audit>,
 ) {
     let counts = report
         .summary
@@ -344,26 +356,29 @@ fn render_footer(
             out.push_str(&format!("  - {r}\n"));
         }
     }
-    let gate = match fail_on {
-        None => pick(
-            "門檻：無（--fail-on none）\n",
-            "Gate: none (--fail-on none)\n",
-        )
-        .to_string(),
-        Some(t) if report.gate_failed(fail_on) => tr!(
-            "門檻：失敗（有 {} 以上的發現）\n",
-            "Gate: FAILED (findings at or above {})\n",
-            t.as_str()
-        ),
-        Some(t) => tr!(
-            "門檻：通過（沒有 {} 以上的發現）\n",
-            "Gate: passed (no finding at or above {})\n",
-            t.as_str()
-        ),
-    };
-    out.push_str(&gate);
-    if !report.summary.complete && !report.gate_failed(fail_on) {
-        out.push_str(if allow_incomplete {
+    if let Some(audit) = audit {
+        out.push_str(&audit.render_result());
+    } else {
+        let gate = match fail_on {
+            None => pick(
+                "門檻：無（--fail-on none）\n",
+                "Gate: none (--fail-on none)\n",
+            )
+            .to_string(),
+            Some(t) if report.gate_failed(fail_on) => tr!(
+                "門檻：失敗（有 {} 以上的發現）\n",
+                "Gate: FAILED (findings at or above {})\n",
+                t.as_str()
+            ),
+            Some(t) => tr!(
+                "門檻：通過（沒有 {} 以上的發現）\n",
+                "Gate: passed (no finding at or above {})\n",
+                t.as_str()
+            ),
+        };
+        out.push_str(&gate);
+        if !report.summary.complete && !report.gate_failed(fail_on) {
+            out.push_str(if allow_incomplete {
             pick(
                 "稽核不完整，但已指定 --allow-incomplete：結束碼只依門檻\n",
                 "Audit incomplete, but --allow-incomplete was given: exit code follows the gate only\n",
@@ -374,6 +389,7 @@ fn render_footer(
                 "Exit 2: the audit is incomplete (add --allow-incomplete after reviewing the reasons)\n",
             )
         });
+        }
     }
     out.push_str(pick(
         "注意：沒有發現代表「沒有規則命中」，不代表安全。\n",

@@ -228,6 +228,14 @@ pub fn parse_all(exprs: &[String]) -> Result<Vec<GateCondition>, String> {
         .collect()
 }
 
+/// Stable digest input for conditions whose display order is chosen by the operator.
+pub fn canonical_expressions(conditions: &[GateCondition]) -> Vec<String> {
+    let mut expressions: Vec<_> = conditions.iter().map(ToString::to_string).collect();
+    expressions.sort_unstable();
+    expressions.dedup();
+    expressions
+}
+
 /// Evaluate `conditions` in order.
 pub fn evaluate_all(conditions: &[GateCondition], findings: &[Finding]) -> Vec<GateResult> {
     conditions.iter().map(|c| c.evaluate(findings)).collect()

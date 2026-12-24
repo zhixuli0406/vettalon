@@ -39,7 +39,10 @@ pub mod sarif;
 mod settings;
 mod settings_exec;
 
-pub use cli::{AuditOptions, Format, audit_report, cmd_audit, cmd_pin, cmd_pins, parse_fail_on};
+pub use cli::{
+    AuditOptions, Format, audit_report, cmd_audit, cmd_audit_with_policy, cmd_pin, cmd_pins,
+    parse_fail_on,
+};
 
 /// Exit code of `audit` when the audit is incomplete (without
 /// `--allow-incomplete`) and no finding reached `--fail-on`.
@@ -611,6 +614,7 @@ pub struct RawFinding {
     pub message: String,
     /// Already masked, escaped and capped.
     pub excerpt: String,
+    pub(super) package: Option<String>,
 }
 
 impl RawFinding {
@@ -629,6 +633,7 @@ impl RawFinding {
             line,
             message: message(msg),
             excerpt: excerpt(excerpt_text),
+            package: None,
         }
     }
 }

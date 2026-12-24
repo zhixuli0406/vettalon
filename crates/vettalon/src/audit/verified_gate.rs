@@ -15,7 +15,7 @@ use vettalon_contract::coverage::RunStatus;
 use super::evidence_level::EvidenceLevel;
 use super::schema::{AuditReport, EvidenceKind, Finding, FindingStatus, ProofLevel, Severity};
 
-pub use input::{read_report, write_atomic};
+pub use input::{parse_report, read_report, write_atomic};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,7 +174,7 @@ pub fn printable(value: &str) -> String {
         .collect()
 }
 
-fn active(finding: &Finding) -> bool {
+pub(super) fn active(finding: &Finding) -> bool {
     !matches!(
         finding.status,
         FindingStatus::Refuted | FindingStatus::Suppressed
@@ -215,7 +215,7 @@ fn report_evidence(finding: &Finding) -> (TrustTier, &'static str) {
 }
 
 pub fn evaluate_report(report: &AuditReport, policy: &Policy) -> GateResult {
-    adjudicate(report, policy, Vec::new())
+    adjudicate_with_policy(report, policy, Vec::new(), None)
 }
 
 pub async fn evaluate(
@@ -224,14 +224,88 @@ pub async fn evaluate(
     receipts: &[PathBuf],
     key: Option<&Path>,
 ) -> Result<GateResult, String> {
+    evaluate_with_policy(report, policy, receipts, key, None).await
+}
+
+pub async fn evaluate_with_policy(
+    report: &AuditReport,
+    policy: &Policy,
+    receipts: &[PathBuf],
+    key: Option<&Path>,
+    repository: Option<&mut crate::policy::Effective>,
+) -> Result<GateResult, String> {
+    let severities = repository.map(|repository| finding_severities(report, repository));
+    evaluate_with_severities(report, policy, receipts, key, severities.as_ref()).await
+}
+
+pub(super) type FindingSeverities = HashMap<String, Option<Severity>>;
+
+pub(super) fn finding_severities(
+    report: &AuditReport,
+    repository: &mut crate::policy::Effective,
+) -> FindingSeverities {
+    report
+        .findings
+        .iter()
+        .filter(|finding| active(finding))
+        .map(|finding| {
+            let severity = repository.finding(
+                &finding.id,
+                &finding.rule_id,
+                Some(&finding.file),
+                finding
+                    .package
+                    .as_ref()
+                    .map(|package| package.name.as_str()),
+                finding.severity,
+            );
+            (finding.id.clone(), severity)
+        })
+        .collect()
+}
+
+pub(super) async fn evaluate_with_severities(
+    report: &AuditReport,
+    policy: &Policy,
+    receipts: &[PathBuf],
+    key: Option<&Path>,
+    severities: Option<&FindingSeverities>,
+) -> Result<GateResult, String> {
     if policy.evidence == MinimumEvidence::Confirmed && !policy.allow_maintainer_confirmed {
         return Err("confirmed evidence requires maintainer confirmation to be enabled".into());
     }
-    let candidates = input::load_candidates(report, receipts, key).await?;
-    Ok(adjudicate(report, policy, candidates))
+    let candidates = input::load_candidates(report, receipts, key, None, None).await?;
+    Ok(adjudicate_with_policy(
+        report, policy, candidates, severities,
+    ))
 }
 
-fn adjudicate(report: &AuditReport, policy: &Policy, mut candidates: Vec<Candidate>) -> GateResult {
+/// Evaluate a snapshot and return hashes of the receipt bytes used by the gate.
+pub async fn evaluate_with_source_digests(
+    report: &AuditReport,
+    policy: &Policy,
+    receipts: &[PathBuf],
+    key: Option<&Path>,
+    repo_id: &str,
+) -> Result<(GateResult, std::collections::BTreeSet<String>), String> {
+    if policy.evidence == MinimumEvidence::Confirmed && !policy.allow_maintainer_confirmed {
+        return Err("confirmed evidence requires maintainer confirmation to be enabled".into());
+    }
+    let mut digests = std::collections::BTreeSet::new();
+    let candidates =
+        input::load_candidates(report, receipts, key, Some(&mut digests), Some(repo_id)).await?;
+    Ok((
+        adjudicate_with_policy(report, policy, candidates, None),
+        digests,
+    ))
+}
+
+fn adjudicate_with_policy(
+    report: &AuditReport,
+    policy: &Policy,
+    mut candidates: Vec<Candidate>,
+    severities: Option<&FindingSeverities>,
+) -> GateResult {
     batch::enforce(&mut candidates);
     let mut incomplete = Vec::new();
     if report.run_status == RunStatus::Incomplete || report.incomplete_reason.is_some() {
@@ -322,12 +396,17 @@ fn adjudicate(report: &AuditReport, policy: &Policy, mut candidates: Vec<Candida
             let mut limitations = limitations_by_id.remove(&finding.id).unwrap_or_default();
             limitations.sort_unstable();
             limitations.dedup();
+            let blocking_severity = severities
+                .and_then(|values| values.get(&finding.id))
+                .copied()
+                .unwrap_or(Some(finding.severity));
             FindingResult {
                 finding_id: printable(&finding.id),
                 trust_tier: tier,
                 verified_backed: verified,
                 maintainer_confirmed: confirmed,
-                blocks: qualifies && finding.severity >= policy.severity,
+                blocks: qualifies
+                    && blocking_severity.is_some_and(|severity| severity >= policy.severity),
                 receipt_rejections: rejections,
                 differential_limitations: limitations,
                 evidence_rejection: if !active {

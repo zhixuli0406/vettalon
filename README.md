@@ -341,6 +341,8 @@ With `--gate` and no `--fail-on`, `--fail-on` is treated as `none`; with both, f
 
 Use `vettalon verification gate --report audit.json --receipts receipts --format json` to check saved evidence offline. For scans, use `--gate verified-only:high` with `--gate-receipts`. See the [Verified-Only CI gate](docs/VERIFICATION-GATE.md) for evidence requirements and exit codes.
 
+Vettalon 0.13.0 supports versioned repository policies through [vettalon.policy.toml](docs/POLICY.md).
+
 ### Exit codes
 
 `vettalon scan`:

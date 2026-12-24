@@ -147,6 +147,19 @@ impl RuntimeIdentity {
     }
 }
 
+pub fn valid_repository_id(id: &str) -> bool {
+    id.split_once('/').is_some_and(|(owner, repo)| {
+        [owner, repo].into_iter().all(|name| {
+            !name.is_empty()
+                && name.len() <= 128
+                && !matches!(name, "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindingManifest {
@@ -154,6 +167,8 @@ pub struct BindingManifest {
     pub runtime: Option<RuntimeIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
     pub finding_id: String,
     pub source_sha256: String,
     pub target_file_sha256: String,
@@ -201,6 +216,14 @@ impl VerificationIr {
         .any(|value| !is_sha256(value))
         {
             return Err(ContractError::InvalidDigest);
+        }
+        if self
+            .binding
+            .repo_id
+            .as_deref()
+            .is_some_and(|id| self.binding.repo_commit.is_none() || !valid_repository_id(id))
+        {
+            return Err(ContractError::BindingMismatch);
         }
         if self.binding.repo_commit.as_ref().is_some_and(|commit| {
             !matches!(commit.len(), 40 | 64)
@@ -819,6 +842,7 @@ mod tests {
             capabilities: vec![Capability::ReadPreparedTree, Capability::WriteEphemeralTemp],
             binding: BindingManifest {
                 repo_commit: None,
+                repo_id: None,
                 runtime: None,
                 finding_id: "finding-1".into(),
                 source_sha256: hash('a'),

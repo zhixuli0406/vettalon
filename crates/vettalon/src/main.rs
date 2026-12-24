@@ -32,6 +32,11 @@ struct Cli {
 
 #[derive(Args)]
 struct ScanArgs {
+    #[command(flatten)]
+    policy: vettalon::policy::PolicyArgs,
+    /// Operator-selected receipt verification key.
+    #[arg(long = "gate-pubkey", value_name = "PATH")]
+    gate_pubkey: Option<PathBuf>,
     /// Finder attack-class methodologies: auto selects up to three; all uses all eight (more tokens).
     /// Overrides config attack_classes; defaults to off when neither is set.
     #[arg(long, value_enum)]
@@ -1058,6 +1063,8 @@ enum ToolchainAction {
     Audit {
         #[command(flatten)]
         select: ToolchainSelectArgs,
+        #[command(flatten)]
+        policy: vettalon::policy::PolicyArgs,
         /// text | json | sarif
         #[arg(long, default_value = "text", value_parser = ["text", "json", "sarif"])]
         format: String,
@@ -1066,8 +1073,8 @@ enum ToolchainAction {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Exit 1 when a finding is at or above this severity (`none` to disable).
-        #[arg(long, default_value = "high")]
-        fail_on: String,
+        #[arg(long)]
+        fail_on: Option<String>,
         /// Do not exit 2 for an incomplete audit; exit by --fail-on alone.
         #[arg(long)]
         allow_incomplete: bool,
@@ -1133,33 +1140,78 @@ async fn cmd_toolchain(action: ToolchainAction) -> i32 {
     match action {
         ToolchainAction::Audit {
             select,
+            policy: policy_args,
             format,
             out,
             fail_on,
             allow_incomplete,
             online,
             max_file_bytes,
-            exclude_scopes,
+            mut exclude_scopes,
         } => {
             let selection = match toolchain_selection(Some(&select)) {
                 Ok(s) => s,
                 Err(e) => return fail(e),
             };
+            use vettalon::policy::{self, Command, Effective, Overrides};
+            let policy = match policy::load(&selection.project, &policy_args).and_then(|repo| {
+                repo.map(|repo| {
+                    Effective::new(
+                        repo,
+                        Command::Toolchain,
+                        Overrides {
+                            fail_on: fail_on
+                                .as_ref()
+                                .map(|value| {
+                                    toolchain::parse_fail_on(value).map(|level| {
+                                        level.map_or("none", |level| level.as_str()).to_owned()
+                                    })
+                                })
+                                .transpose()?,
+                            exclude_scopes: (!exclude_scopes.is_empty())
+                                .then(|| exclude_scopes.clone()),
+                            context: serde_json::json!({
+                                "agents": selection.agents, "scopes": selection.scopes,
+                                "online": online, "allow_incomplete": allow_incomplete,
+                                "max_file_bytes": max_file_bytes,
+                            }),
+                            ..Default::default()
+                        },
+                        "high",
+                        chrono::Utc::now(),
+                    )
+                })
+                .transpose()
+            }) {
+                Ok(policy) => policy,
+                Err(error) => return fail(error),
+            };
+            if let Some(policy) = &policy {
+                exclude_scopes.clone_from(&policy.repo.registries.private_npm_scopes);
+            }
+            let fail_on = policy
+                .as_ref()
+                .and_then(|p| p.thresholds.fail_on.as_deref())
+                .or(fail_on.as_deref())
+                .unwrap_or("high");
             let (format, fail_on) =
-                match (Format::parse(&format), toolchain::parse_fail_on(&fail_on)) {
+                match (Format::parse(&format), toolchain::parse_fail_on(fail_on)) {
                     (Ok(f), Ok(t)) => (f, t),
                     (Err(e), _) | (_, Err(e)) => return fail(e),
                 };
-            toolchain::cmd_audit(toolchain::AuditOptions {
-                selection,
-                format,
-                out,
-                fail_on,
-                allow_incomplete,
-                online,
-                max_file_bytes,
-                exclude_scopes,
-            })
+            toolchain::cmd_audit_with_policy(
+                toolchain::AuditOptions {
+                    selection,
+                    format,
+                    out,
+                    fail_on,
+                    allow_incomplete,
+                    online,
+                    max_file_bytes,
+                    exclude_scopes,
+                },
+                policy,
+            )
             .await
         }
         ToolchainAction::Pin {
@@ -1748,6 +1800,8 @@ async fn cmd_verify(a: VerifyArgs) -> i32 {
 
 async fn cmd_scan(args: ScanArgs) -> i32 {
     let ScanArgs {
+        policy: policy_args,
+        gate_pubkey,
         path,
         diff_base,
         since_last,
@@ -1828,13 +1882,19 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
             return 2;
         }
     };
-    let mut verified_severity = None;
+    let mut verified_enabled = false;
+    let mut explicit_severity = None;
     let mut expressions = Vec::new();
     for expression in gates {
+        if expression.trim().eq_ignore_ascii_case("verified-only") {
+            verified_enabled = true;
+            continue;
+        }
         match audit::verified_gate::scan_severity(&expression) {
             Ok(Some(severity)) => {
-                verified_severity = Some(
-                    verified_severity.map_or(severity, |prior: audit::schema::Severity| {
+                verified_enabled = true;
+                explicit_severity = Some(
+                    explicit_severity.map_or(severity, |prior: audit::schema::Severity| {
                         prior.min(severity)
                     }),
                 );
@@ -1846,10 +1906,6 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
             }
         }
     }
-    if verified_severity.is_none() && !gate_receipts.is_empty() {
-        eprintln!("[vettalon] --gate-receipts requires --gate verified-only");
-        return 2;
-    }
     let gates = match audit::gate::parse_all(&expressions) {
         Ok(g) => g,
         Err(e) => {
@@ -1857,14 +1913,67 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
             return 2;
         }
     };
-    let fail_on = fail_on.unwrap_or_else(|| {
-        if gates.is_empty() && verified_severity.is_none() {
-            "high"
-        } else {
-            "none"
+    let default_fail_on = if gates.is_empty() && !verified_enabled {
+        "high"
+    } else {
+        "none"
+    };
+    use vettalon::policy::{self, Command, Effective, Overrides};
+    let policy = match policy::load(&path, &policy_args).and_then(|repo| {
+        repo.map(|repo| {
+            Effective::new(
+                repo,
+                Command::Scan,
+                Overrides {
+                    fail_on: fail_on
+                        .as_ref()
+                        .map(|value| {
+                            vettalon::toolchain::parse_fail_on(value).map(|level| {
+                                level.map_or("none", |level| level.as_str()).to_owned()
+                            })
+                        })
+                        .transpose()?,
+                    min_severity: explicit_severity.map(|level| level.as_str().to_owned()),
+                    require_signed: (verified_enabled && gate_pubkey.is_some()).then_some(true),
+                    scan_verified: verified_enabled,
+                    context: serde_json::json!({
+                        "gates": audit::gate::canonical_expressions(&gates), "allow_incomplete": allow_incomplete,
+                        "diff_base": diff_base,
+                        "fail_on_needs_human": fail_on_needs_human,
+                        "scope": if diff_base.is_some() { "diff" } else if since_last { "since_last" } else { "repository" },
+                    }),
+                    ..Default::default()
+                },
+                default_fail_on,
+                chrono::Utc::now(),
+            )
+        })
+        .transpose()
+    }) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("[vettalon] {error}");
+            return 2;
         }
-        .into()
-    });
+    };
+    let require_signed = policy
+        .as_ref()
+        .is_some_and(|value| value.thresholds.require_signed == Some(true));
+    if require_signed && gate_pubkey.is_none() {
+        eprintln!("[vettalon] signed receipt policy requires --gate-pubkey");
+        return 2;
+    }
+    let verified_severity = (verified_enabled || require_signed)
+        .then(|| explicit_severity.unwrap_or(audit::schema::Severity::High));
+    if verified_severity.is_none() && (!gate_receipts.is_empty() || gate_pubkey.is_some()) {
+        eprintln!("[vettalon] gate receipt inputs require --gate verified-only");
+        return 2;
+    }
+    let fail_on = policy
+        .as_ref()
+        .and_then(|p| p.thresholds.fail_on.clone())
+        .or(fail_on)
+        .unwrap_or_else(|| default_fail_on.into());
     // Same parser the pipeline uses (case-insensitive), so `--profile Deep`
     // loads the roster too; a bad value is reported by the pipeline (exit 2).
     let deep = profile.parse::<ProfileMode>() == Ok(ProfileMode::Deep);
@@ -2112,12 +2221,14 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
         poc_models,
         roster,
     };
-    audit::cmd_scan_with_verified_gate(
+    audit::cmd_scan_with_policy(
         &home_dir(),
         opts,
         allow_incomplete,
         verified_severity,
         &gate_receipts,
+        gate_pubkey.as_deref(),
+        policy,
     )
     .await
 }
