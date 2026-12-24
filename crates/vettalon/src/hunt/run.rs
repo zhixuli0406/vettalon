@@ -146,6 +146,8 @@ pub struct StageEvidence {
 /// scope and engine gaps without duplicating source snippets or transcripts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DependencyAuditEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ast_slice: Option<crate::audit::ast_slice::Report>,
     pub run_status: Option<RunStatus>,
     pub incomplete_reason: Option<IncompleteReason>,
     pub coverage: Vec<crate::audit::schema::ModuleCoverage>,
@@ -256,6 +258,22 @@ pub struct HuntReport {
 }
 
 impl HuntReport {
+    pub fn ast_slice_exit_code(&self, strict: bool) -> i32 {
+        if strict
+            && self.audited.iter().any(|dependency| {
+                dependency
+                    .audit_evidence
+                    .ast_slice
+                    .as_ref()
+                    .is_some_and(|slice| slice.summary.incomplete > 0)
+            })
+        {
+            2
+        } else {
+            0
+        }
+    }
+
     pub fn has_complete_scope_evidence(&self) -> bool {
         self.run_status == Some(RunStatus::Complete)
             && self
@@ -305,6 +323,7 @@ pub trait DirAuditor: Send + Sync {
 /// (each dependency is audited fresh), no gate / fail-on (hunt decides outcomes
 /// itself).
 pub struct EngineAuditor {
+    pub ast_slice: crate::audit::ast_slice::Mode,
     pub attack_classes: crate::audit::attack_classes::AttackClassMode,
     pub home: std::path::PathBuf,
     pub finders: Vec<crate::llm::ModelHandle>,
@@ -361,6 +380,7 @@ impl EngineAuditor {
         finders: Vec<crate::llm::ModelHandle>,
     ) -> Result<DirAuditResult, String> {
         let opts = crate::audit::ScanOptions {
+            ast_slice: self.ast_slice,
             repo_path: dir.to_path_buf(),
             diff_base: None,
             since_last: false,
@@ -403,6 +423,7 @@ impl EngineAuditor {
         Ok(DirAuditResult {
             findings: report.findings,
             evidence: DependencyAuditEvidence {
+                ast_slice: report.ast_slice,
                 run_status: Some(report.run_status),
                 incomplete_reason: report.incomplete_reason,
                 coverage: report.coverage,
@@ -1107,6 +1128,14 @@ async fn audit_dependency<F: SourceFetcher, A: DirAuditor>(
             result.findings = audit.findings;
             result.audit_evidence = audit.evidence;
             result.audit.status = match result.audit_evidence.run_status {
+                _ if result
+                    .audit_evidence
+                    .ast_slice
+                    .as_ref()
+                    .is_some_and(|r| r.summary.incomplete > 0) =>
+                {
+                    StageStatus::Incomplete
+                }
                 Some(RunStatus::Complete) => StageStatus::Succeeded,
                 Some(RunStatus::Incomplete | RunStatus::PartialByDesign) => StageStatus::Incomplete,
                 None => StageStatus::Unknown,
@@ -1678,6 +1707,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let missing = home.path().join("no-such-source");
         let auditor = EngineAuditor {
+            ast_slice: Default::default(),
             attack_classes: Default::default(),
             home: home.path().to_path_buf(),
             finders: Vec::new(),
@@ -1814,6 +1844,7 @@ mod tests {
             Ok(DirAuditResult {
                 findings: self.audit(dir).await?,
                 evidence: DependencyAuditEvidence {
+                    ast_slice: None,
                     run_status: Some(RunStatus::Complete),
                     ..Default::default()
                 },
@@ -1878,6 +1909,7 @@ mod tests {
             Ok(DirAuditResult {
                 findings: vec![],
                 evidence: DependencyAuditEvidence {
+                    ast_slice: None,
                     run_status: Some(RunStatus::Incomplete),
                     incomplete_reason: Some(IncompleteReason::ScopeNotFullyReviewed),
                     coverage,
@@ -1886,6 +1918,73 @@ mod tests {
                 },
             })
         }
+    }
+
+    #[tokio::test]
+    async fn ast_slice_incomplete_child_is_incomplete_for_parent() {
+        struct AstGap;
+        #[async_trait]
+        impl DirAuditor for AstGap {
+            async fn audit(&self, _: &Path) -> Result<Vec<Finding>, String> {
+                panic!("use evidence seam")
+            }
+
+            async fn audit_with_evidence(&self, dir: &Path) -> Result<DirAuditResult, String> {
+                use crate::audit::ast_slice::{AstSliceLimits, analyze};
+                let mut finding = Finding::candidate(
+                    "synthetic",
+                    crate::audit::schema::FindingKind::StaticAnalysis,
+                    crate::audit::schema::Severity::High,
+                    "Synthetic locator",
+                    "missing.js",
+                    Some(1),
+                    "",
+                    "fixture",
+                    vec![],
+                );
+                finding.cwe = Some("CWE-78".into());
+                let findings = vec![finding];
+                let slice = analyze(dir, &findings, AstSliceLimits::default());
+                Ok(DirAuditResult {
+                    findings,
+                    evidence: DependencyAuditEvidence {
+                        ast_slice: Some(slice),
+                        run_status: Some(RunStatus::Complete),
+                        ..Default::default()
+                    },
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_cargo_project(dir.path());
+        let report = run_hunt(
+            dir.path(),
+            &HuntOptions::default(),
+            &FakeOsv(HashMap::new()),
+            &FakeFetcher,
+            &AstGap,
+        )
+        .await
+        .unwrap();
+        let child = &report.audited[0];
+        assert_eq!(child.audit.status, StageStatus::Incomplete);
+        assert_eq!(
+            child
+                .audit_evidence
+                .ast_slice
+                .as_ref()
+                .unwrap()
+                .summary
+                .incomplete,
+            1
+        );
+        assert_eq!(child.findings.len(), 1);
+        assert!(!child.has_completed_audit());
+        assert_eq!(report.run_status, Some(RunStatus::Incomplete));
+        let serialized = serde_json::to_vec(&report).unwrap();
+        let readback: HuntReport = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(readback.ast_slice_exit_code(true), 2);
+        assert_eq!(readback.ast_slice_exit_code(false), 0);
     }
 
     struct LegacyAuditor;
@@ -1949,6 +2048,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         write_cargo_project(dir.path());
         let auditor = EngineAuditor {
+            ast_slice: Default::default(),
             attack_classes: crate::audit::attack_classes::AttackClassMode::All,
             home: home.path().into(),
             finders: vec![crate::llm::ModelHandle {
@@ -1994,6 +2094,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         write_cargo_project(dir.path());
         let auditor = EngineAuditor {
+            ast_slice: Default::default(),
             attack_classes: Default::default(),
             home: home.path().into(),
             finders: vec![crate::llm::ModelHandle {
@@ -2883,6 +2984,7 @@ mod tests {
             Ok(DirAuditResult {
                 findings: self.audit(dir).await?,
                 evidence: DependencyAuditEvidence {
+                    ast_slice: None,
                     run_status: Some(RunStatus::Complete),
                     ..Default::default()
                 },

@@ -32,6 +32,12 @@ struct Cli {
 
 #[derive(Args)]
 struct ScanArgs {
+    /// Attach bounded static JS/TS evidence to existing findings.
+    #[arg(long)]
+    ast_slice: bool,
+    /// Enable AST slicing and fail closed when a slice is incomplete.
+    #[arg(long)]
+    ast_slice_strict: bool,
     #[command(flatten)]
     policy: vettalon::policy::PolicyArgs,
     /// Operator-selected receipt verification key.
@@ -1367,6 +1373,12 @@ enum AgentsAction {
 
 #[derive(clap::Args)]
 struct HuntArgs {
+    /// Attach bounded static JS/TS evidence to existing findings.
+    #[arg(long)]
+    ast_slice: bool,
+    /// Enable AST slicing and fail closed when a slice is incomplete.
+    #[arg(long)]
+    ast_slice_strict: bool,
     /// Finder attack-class methodologies: auto selects up to three; all uses all eight (more tokens).
     /// Overrides config attack_classes; defaults to off when neither is set.
     #[arg(long, value_enum)]
@@ -1836,6 +1848,8 @@ async fn cmd_verify(a: VerifyArgs) -> i32 {
 
 async fn cmd_scan(args: ScanArgs) -> i32 {
     let ScanArgs {
+        ast_slice,
+        ast_slice_strict,
         policy: policy_args,
         gate_pubkey,
         path,
@@ -2221,6 +2235,7 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
             )
         };
     let opts = ScanOptions {
+        ast_slice: audit::ast_slice::Mode::from_flags(ast_slice, ast_slice_strict),
         repo_path: path,
         diff_base,
         since_last,
@@ -2573,8 +2588,7 @@ async fn cmd_hunt(args: HuntArgs) -> i32 {
     use vettalon::hunt::fetch::HttpSourceFetcher;
     use vettalon::hunt::osv::HttpOsvClient;
     use vettalon::hunt::run::{
-        EngineAuditor, HuntOptions, disclosure_drafts, plan_hunt, render_plan, render_summary,
-        run_hunt_seeded,
+        EngineAuditor, HuntOptions, disclosure_drafts, plan_hunt, render_plan, run_hunt_seeded,
     };
 
     let budget = match vettalon::budget::validate_hunt(args.hunt_budget, args.dep_timeout) {
@@ -2725,6 +2739,7 @@ async fn cmd_hunt(args: HuntArgs) -> i32 {
         o
     });
     let auditor = EngineAuditor {
+        ast_slice: audit::ast_slice::Mode::from_flags(args.ast_slice, args.ast_slice_strict),
         home: home_dir(),
         attack_classes: args
             .attack_classes
@@ -2864,38 +2879,13 @@ async fn cmd_hunt(args: HuntArgs) -> i32 {
                 };
                 report.malicious = Some(malicious_report(&args, &plan, true).await);
             }
-            print!("{}", render_summary(&report));
-            if let Some(path) = &args.report {
-                match serde_json::to_string_pretty(&report) {
-                    Ok(json) => match vettalon::util::write_private(path, json.as_bytes()) {
-                        Ok(()) => eprintln!(
-                            "[vettalon] {}",
-                            vettalon::tr!("報告已寫入 {}", "report written: {}", path.display())
-                        ),
-                        Err(e) => {
-                            eprintln!(
-                                "[vettalon] {}",
-                                vettalon::tr!(
-                                    "無法寫入報告 {}：{e}",
-                                    "cannot write the report {}: {e}",
-                                    path.display()
-                                )
-                            );
-                            return 2;
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!(
-                            "[vettalon] {}",
-                            vettalon::tr!(
-                                "報告序列化失敗：{e}",
-                                "cannot serialise the report: {e}"
-                            )
-                        );
-                        return 2;
-                    }
+            let code = match publish_hunt_report(&args, &report) {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("[vettalon] {error}");
+                    return 2;
                 }
-            }
+            };
             if let (Some(dir), Some(opts)) = (&args.disclose_dir, &draft_opts) {
                 let today = chrono::Local::now().date_naive();
                 let src = vettalon::disclose::dedupe::HttpDedupeSource::new();
@@ -2921,13 +2911,37 @@ async fn cmd_hunt(args: HuntArgs) -> i32 {
                     return 2;
                 }
             }
-            0
+            code
         }
         Err(e) => {
             eprintln!("[vettalon] {e}");
             2
         }
     }
+}
+
+fn publish_hunt_report(
+    args: &HuntArgs,
+    report: &vettalon::hunt::run::HuntReport,
+) -> Result<i32, String> {
+    print!("{}", vettalon::hunt::run::render_summary(report));
+    if let Some(path) = &args.report {
+        let json = serde_json::to_vec_pretty(report).map_err(|e| {
+            vettalon::tr!("報告序列化失敗：{e}", "cannot serialise the report: {e}")
+        })?;
+        vettalon::util::write_private(path, &json).map_err(|e| {
+            vettalon::tr!(
+                "無法寫入報告 {}：{e}",
+                "cannot write the report {}: {e}",
+                path.display()
+            )
+        })?;
+        eprintln!(
+            "[vettalon] {}",
+            vettalon::tr!("報告已寫入 {}", "report written: {}", path.display())
+        );
+    }
+    Ok(report.ast_slice_exit_code(args.ast_slice_strict))
 }
 
 /// Rule-based malicious-package signals over every planned target (O18).
@@ -3360,6 +3374,7 @@ mod remediation_output_tests {
         let finding_id = finding.id.clone();
         let findings = vec![finding];
         let report = AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,
@@ -5154,6 +5169,66 @@ mod hunt_intake_cli_tests {
         };
         assert_eq!(cmd_hunt(args).await, 2);
     }
+    #[test]
+    fn hunt_ast_slice_cli_writes_incomplete_child_and_parent_before_strict_exit() {
+        use serde_json::json;
+        use vettalon::hunt::run::HuntReport;
+        let root = intake_real_tempdir();
+        use vettalon::audit::{
+            ast_slice::{AstSliceLimits, analyze},
+            schema::{Finding, FindingKind, Severity},
+        };
+        let mut finding = Finding::candidate(
+            "synthetic",
+            FindingKind::StaticAnalysis,
+            Severity::High,
+            "Locator",
+            "missing.js",
+            Some(1),
+            "",
+            "fixture",
+            vec![],
+        );
+        finding.cwe = Some("CWE-78".into());
+        let findings = [finding];
+        let slice = analyze(root.path(), &findings, AstSliceLimits::default());
+        let report: HuntReport = serde_json::from_value(json!({
+            "project":"synthetic", "total_targets":1, "skipped":[],
+            "run_status":"incomplete", "incomplete_reasons":["dependency_audit_incomplete"],
+            "audited":[{
+                "target":{"ecosystem":"npm","name":"synthetic","version":"1.0.0","direct":true},
+                "known":[], "audited":false, "upstream":{"security_emails":[]}, "findings":findings,
+                "audit":{"status":"incomplete","duration_ms":0}, "audit_evidence":{
+                    "run_status":"complete", "coverage":[], "engines_missing":[],
+                    "ast_slice":slice
+                }
+            }]
+        }))
+        .unwrap();
+        for (flag, expected) in [("--ast-slice", 0), ("--ast-slice-strict", 2)] {
+            let output = tempfile::tempdir_in(root.path()).unwrap();
+            let path = output.path().join("hunt.json");
+            assert!(!path.exists());
+            let cli = Cli::try_parse_from([
+                "vettalon",
+                "hunt",
+                ".",
+                flag,
+                "--report",
+                path.to_str().unwrap(),
+            ])
+            .unwrap();
+            let Command::Hunt(args) = cli.command else {
+                panic!("hunt parser");
+            };
+            assert_eq!(publish_hunt_report(&args, &report).unwrap(), expected);
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["run_status"], "incomplete");
+            assert_eq!(saved["audited"][0]["audit"]["status"], "incomplete");
+        }
+    }
+
     fn no_record(_: &vettalon::hunt::run::HuntDisclosure) -> Result<(), String> {
         Ok(())
     }

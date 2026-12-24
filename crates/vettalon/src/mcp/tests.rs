@@ -21,6 +21,7 @@ fn fixture() -> (tempfile::TempDir, LocalBackend, Vec<u8>) {
     finding.id = "f1".into();
     let findings = vec![finding];
     let report = AuditReport {
+        ast_slice: None,
         repo_commit: None,
         repo_tree_clean: None,
         since_last: None,

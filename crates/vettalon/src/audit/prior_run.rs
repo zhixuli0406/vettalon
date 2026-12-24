@@ -984,6 +984,7 @@ mod tests {
             }
         }
         AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,

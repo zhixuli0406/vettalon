@@ -325,6 +325,8 @@ vettalon verification mcp run --target ./server.py --image-config ./image-config
 
 `vettalon verification mcp run` 在所有必檢防禦項目通過時回傳退出碼 0。遇到不合規、未完成或錯誤時回傳 2。`vettalon receipt verify-package` 回傳 0 表示指定的完整性或簽章驗證通過，評估結果仍須查閱收據的 `observations`。請遵循[授權使用政策](docs/DUAL-USE-POLICY.md)。
 
+Vettalon 0.15.0 可用 `vettalon scan --ast-slice` 為既有發現附上有資源上限的 JS/TS 靜態證據。使用 `--ast-slice-strict` 時，未完成的切片會觸發退出碼 2，優先順序詳見 [JS/TS 靜態證據](docs/AST-SLICING.md)。
+
 ### 政策門檻（`--gate`）
 
 `--fail-on` 只看嚴重度。`--gate` 是條件式門檻，可以疊好幾條，任一條成立就算不通過，結果寫進報告的 `summary.policy`：

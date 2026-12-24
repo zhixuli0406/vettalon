@@ -158,6 +158,7 @@ mod tests {
         f.id = "f1".into();
         let findings = vec![f];
         AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,

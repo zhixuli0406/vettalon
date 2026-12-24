@@ -1,0 +1,23 @@
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]
+private = { ignore = true }
+
+# The existing Mozilla trust anchor data is separately licensed and is not
+# executable parser code. Restrict the exception to the locked data release.
+[[licenses.exceptions]]
+crate = "webpki-roots@1.0.10"
+allow = ["CDLA-Permissive-2.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

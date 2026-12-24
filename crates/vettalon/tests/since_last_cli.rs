@@ -1189,3 +1189,116 @@ async fn supplements_are_limited_to_five_newest_compatible_reports() {
     assert_eq!(report["findings"][0]["file"], "old/a.rs");
     assert_eq!(report["since_last"]["base_report"], "20261101T000000Z.json");
 }
+
+#[tokio::test]
+async fn since_last_ast_slice_rebuilds_final_inventory_and_writes_before_strict_exit() {
+    use vettalon::audit::{
+        ast_slice::{AstSliceLimits, analyze},
+        schema::*,
+    };
+    let fixture = Fixture::new().await;
+    std::fs::write(
+        fixture.root.join("old/locator.js"),
+        "function choose(name) { return require(name); }\n",
+    )
+    .unwrap();
+    git(&fixture.root, &["add", "old/locator.js"]).await;
+    git(&fixture.root, &["commit", "-qm", "add static fixture"]).await;
+    let mut base: AuditReport = serde_json::from_value(fixture.baseline()).unwrap();
+    let mut finding = Finding::candidate(
+        "semgrep",
+        FindingKind::StaticAnalysis,
+        Severity::Medium,
+        "Base locator",
+        "old/locator.js",
+        Some(1),
+        "",
+        "synthetic/base",
+        vec![],
+    );
+    finding.cwe = Some("CWE-78".into());
+    base.findings.push(finding.clone());
+    base.started_at = "2026-11-01T00:00:00Z".into();
+    refresh_summary(&mut base);
+    let mut supplement = base.clone();
+    supplement.started_at = "2026-11-02T00:00:00Z".into();
+    supplement.repo_tree_clean = Some(false);
+    supplement.findings[0].title = "Replacement locator".into();
+    let mut added = Finding::candidate(
+        "semgrep",
+        FindingKind::StaticAnalysis,
+        Severity::Medium,
+        "Supplement locator",
+        "old/locator.js",
+        Some(1),
+        "",
+        "synthetic/supplement",
+        vec![],
+    );
+    added.cwe = Some("CWE-22".into());
+    supplement.findings.push(added.clone());
+    refresh_summary(&mut supplement);
+    fixture.save(
+        "20261102T000000Z.json",
+        &serde_json::to_value(supplement).unwrap(),
+    );
+
+    for cached_evidence in [false, true] {
+        base.ast_slice = cached_evidence
+            .then(|| analyze(&fixture.root, &base.findings, AstSliceLimits::default()));
+        fixture.save(
+            "20261101T000000Z.json",
+            &serde_json::to_value(&base).unwrap(),
+        );
+        for (mode, expected) in [
+            (None, 0),
+            (Some("--ast-slice"), 0),
+            (Some("--ast-slice-strict"), 2),
+        ] {
+            let sarif = fixture.home.join("slice.sarif");
+            let json = fixture.home.join("out.json");
+            for path in [&json, &sarif] {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => panic!("could not clear {}: {err}", path.display()),
+                }
+                assert!(!path.exists(), "stale output: {}", path.display());
+            }
+            let mut args = vec![
+                "--profile",
+                "deep",
+                "--since-last",
+                "--fail-on",
+                "none",
+                "--sarif",
+                sarif.to_str().unwrap(),
+            ];
+            args.extend(mode);
+            let output = fixture.scan(&args);
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            let report = fixture.report();
+            let sarif: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sarif).unwrap()).unwrap();
+            assert_eq!(report["since_last"]["skipped"], true);
+            assert_eq!(report["findings"].as_array().unwrap().len(), 2);
+            assert_eq!(report["findings"][0]["title"], "Replacement locator");
+            let tally = &sarif["runs"][0]["properties"]["vettalon"]["ast_slice"];
+            if mode.is_some() {
+                assert_eq!(report["ast_slice"]["total_units"], 2);
+                assert_eq!(
+                    report["ast_slice"]["by_finding"][&finding.id]["reason"],
+                    "dynamic_import_unresolved"
+                );
+                assert_eq!(
+                    report["ast_slice"]["by_finding"][&added.id]["reason"],
+                    "dynamic_import_unresolved"
+                );
+                assert_eq!(tally["incomplete"], 2);
+            } else {
+                assert!(report.get("ast_slice").is_none());
+                assert!(tally.is_null());
+            }
+        }
+    }
+}

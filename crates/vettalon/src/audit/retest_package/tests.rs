@@ -288,6 +288,7 @@ fn finding(id: &str, cwe: &str, file_hash: &str) -> Finding {
 
 fn report(findings: Vec<Finding>) -> ReportInput {
     let report = AuditReport {
+        ast_slice: None,
         repo_commit: Some("a".repeat(40)),
         repo_tree_clean: Some(true),
         since_last: None,

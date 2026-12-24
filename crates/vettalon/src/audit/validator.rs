@@ -967,6 +967,7 @@ mod tests {
             .flat_map(|f| f.evidence.iter())
             .any(|e| e.source == "adversarial");
         AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,

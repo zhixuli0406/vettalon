@@ -121,6 +121,7 @@ impl Loopback {
 
 fn opts(repo: &Path, rank: crate::audit::RankStrategy) -> crate::audit::ScanOptions {
     crate::audit::ScanOptions {
+        ast_slice: Default::default(),
         repo_path: repo.into(),
         diff_base: None,
         since_last: false,

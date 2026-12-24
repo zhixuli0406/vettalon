@@ -342,6 +342,8 @@ Run `vettalon verification mcp check-scope --target <directory> --scratch <direc
 
 An MCP receipt bundle is a ZIP or directory containing `manifest.json`, `record.json`, and an optional detached `signature.ed25519`. The manifest uses `vettalon.mcp-receipt-bundle/1` and declares the record's byte length and SHA-256. The record uses `vettalon.mcp-receipt/1` and binds the repository, transport, candidate digest, verifier and sandbox profile, expiry, and typed observations. An external Ed25519 SPKI PEM key verifies the signature over the UTF-8 domain `vettalon.mcp-receipt/1`, a zero byte, and the exact manifest bytes. The result is `record_verifiable` with `integrity_only` or `signature_verified` assurance.
 
+Vettalon 0.15.0 can attach bounded JS/TS static evidence to existing findings with `vettalon scan --ast-slice`. Use `--ast-slice-strict` to fail on incomplete slices. See [Static JS/TS evidence](docs/AST-SLICING.md).
+
 ### Policy gates (`--gate`)
 
 `--fail-on` only looks at severity. `--gate` is a conditional gate. You can stack several; the run fails if any one of them matches, and the result is written to the report's `summary.policy`:

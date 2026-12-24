@@ -85,6 +85,7 @@ impl DirAuditor for SeedAwareAuditor {
                 finding("src/other.rs", "CWE-79"),
             ],
             evidence: DependencyAuditEvidence {
+                ast_slice: None,
                 run_status: Some(RunStatus::Complete),
                 ..Default::default()
             },
@@ -300,6 +301,7 @@ async fn engine_auditor_prepends_seeds_to_finder_prompts_only() {
     let src = tempfile::tempdir().unwrap();
     std::fs::write(src.path().join("lib.rs"), "fn f(){}").unwrap();
     let auditor = EngineAuditor {
+        ast_slice: Default::default(),
         attack_classes: Default::default(),
         home: home.path().into(),
         finders: vec![crate::llm::ModelHandle {

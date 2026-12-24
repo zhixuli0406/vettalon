@@ -41,6 +41,7 @@ mod refuter_score;
 pub const DEFAULT_FINDER_PARSE_RETRIES: usize = ai_audit::AI_AUDIT_PARSE_RETRIES;
 mod ai_audit;
 mod assign;
+pub mod ast_slice;
 pub mod attack_classes;
 pub mod bisect;
 pub mod cbom;
@@ -167,6 +168,7 @@ pub enum RankStrategy {
 /// Flags of `vettalon scan`, with the model roster already resolved.
 #[derive(Clone)]
 pub struct ScanOptions {
+    pub ast_slice: ast_slice::Mode,
     pub repo_path: PathBuf,
     /// Deep-only diff scope; validated before any scan subprocess.
     pub diff_base: Option<String>,
@@ -555,7 +557,7 @@ pub async fn run_scan_with_progress(
                     base.findings = since_last::merged_findings(&base, &supplements);
                     since_last::remove_outside_diff_scope(&mut base.findings);
                     base.since_last = since_last;
-                    recompute_summary(&mut base, opts);
+                    finalize_scan_findings(&mut base, opts, &repo_root);
                     let safe_name: String = name
                         .chars()
                         .map(|c| if c.is_control() { '?' } else { c })
@@ -888,6 +890,7 @@ pub async fn run_scan_with_progress(
         })
     });
     let mut audit_report = AuditReport {
+        ast_slice: None,
         repo_commit: repo_state.as_ref().map(|s| s.commit.clone()),
         repo_tree_clean: repo_state.as_ref().and_then(|s| s.clean),
         since_last,
@@ -949,7 +952,7 @@ pub async fn run_scan_with_progress(
             );
         }
     }
-    recompute_summary(&mut audit_report, opts);
+    finalize_scan_findings(&mut audit_report, opts, &repo_root);
     let violations = validator::validate_report(&audit_report);
     if !violations.is_empty() {
         return Err(ScanError::ReportInvalid(
@@ -1019,6 +1022,36 @@ fn write_trace_jsonl(path: &Path, events: &[crate::llm::TraceEvent]) -> std::io:
 /// report is there to read whatever the exit code.
 pub async fn cmd_scan(home_dir: &Path, opts: ScanOptions) -> i32 {
     cmd_scan_with(home_dir, opts, false).await
+}
+
+fn final_scan_exit(
+    evaluated: &AuditReport,
+    fail_on: Option<Severity>,
+    allow_incomplete: bool,
+    verified_exit: Option<i32>,
+    mode: ast_slice::Mode,
+    slice: Option<&ast_slice::Report>,
+) -> i32 {
+    let ordinary = match verified_exit {
+        Some(code) => code.max(report::scan_exit_code(evaluated, fail_on, true)),
+        None => report::scan_exit_code(evaluated, fail_on, allow_incomplete),
+    };
+    if mode != ast_slice::Mode::Off && !allow_incomplete && report::ai_audit_unavailable(evaluated)
+    {
+        return report::AI_UNAVAILABLE_EXIT;
+    }
+    ast_slice::exit_code(ordinary, mode, slice)
+}
+
+fn finalize_scan_findings(report: &mut AuditReport, opts: &ScanOptions, repo_root: &Path) {
+    recompute_summary(report, opts);
+    report.ast_slice = (opts.ast_slice != ast_slice::Mode::Off).then(|| {
+        ast_slice::analyze(
+            repo_root,
+            &report.findings,
+            ast_slice::AstSliceLimits::default(),
+        )
+    });
 }
 
 fn recompute_summary(report: &mut AuditReport, opts: &ScanOptions) {
@@ -1147,12 +1180,13 @@ pub async fn cmd_scan_with_policy(
         filtered
     });
     let evaluated = effective_report.as_ref().unwrap_or(&audit_report);
-    let code = verified.as_ref().map_or_else(
-        || report::scan_exit_code(evaluated, fail_on, allow_incomplete),
-        |gate| {
-            gate.exit_code()
-                .max(report::scan_exit_code(evaluated, fail_on, true))
-        },
+    let code = final_scan_exit(
+        evaluated,
+        fail_on,
+        allow_incomplete,
+        verified.as_ref().map(verified_gate::GateResult::exit_code),
+        opts.ast_slice,
+        audit_report.ast_slice.as_ref(),
     );
     if let Some(repository) = &mut repository {
         repository
@@ -1178,6 +1212,21 @@ pub async fn cmd_scan_with_policy(
         .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
         .collect();
     println!("{summary_text}");
+    if let Some(slice) = &audit_report.ast_slice {
+        let ast_slice::Summary {
+            total_units,
+            evaluated,
+            skipped,
+            incomplete,
+            ..
+        } = slice.summary;
+        println!(
+            "Static AST Evidence: {total_units} units, {evaluated} evaluated, {skipped} skipped, {incomplete} incomplete"
+        );
+        if opts.ast_slice == ast_slice::Mode::Strict && incomplete > 0 {
+            println!("AST strict decision: incomplete");
+        }
+    }
 
     if let Some(path) = &opts.report {
         let written = match audit {
@@ -2386,6 +2435,7 @@ fn normalize_saved_evidence_report(report: &mut AuditReport) -> Result<(), Strin
     {
         return Err("audit report contains duplicate finding IDs".into());
     }
+    ast_slice::validate_or_reconcile_ast_slice(report)?;
     if report.schema_version == 1 {
         for finding in &mut report.findings {
             if finding.root_fingerprint.is_empty() {
@@ -2578,6 +2628,7 @@ mod tests {
 
     fn opts(repo_path: PathBuf) -> ScanOptions {
         ScanOptions {
+            ast_slice: Default::default(),
             repo_path,
             diff_base: None,
             since_last: false,
@@ -2696,6 +2747,7 @@ mod tests {
             }
         }
         let report = AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,

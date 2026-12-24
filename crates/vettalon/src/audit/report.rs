@@ -1009,6 +1009,7 @@ mod tests {
 
     fn base_report(findings: Vec<Finding>) -> AuditReport {
         AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,
@@ -1107,6 +1108,7 @@ mod tests {
         // Dogfood requirement: a machine with zero scanners installed must
         // still produce exit 0 with an honest, non-empty engines_missing list.
         let report = AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,
