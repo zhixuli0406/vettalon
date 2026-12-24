@@ -72,6 +72,65 @@ pub(crate) fn read_regular_capped_with_policy(
     String::from_utf8(bytes).map_err(|_| format!("{label} must be UTF-8"))
 }
 
+/// Read a canonical regular path without following link replacements on Unix.
+pub fn read_canonical_regular_capped(path: &Path, cap: u64, label: &str) -> Result<String, String> {
+    #[cfg(not(unix))]
+    {
+        if path.canonicalize().ok().as_deref() != Some(path) {
+            return Err(format!("{label} path changed while resolving"));
+        }
+        read_regular_capped(path, cap, label)
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let file = open_canonical_regular(path)?;
+        let len = file
+            .metadata()
+            .map_err(|_| format!("cannot inspect {label}"))?
+            .len();
+        if len > cap {
+            return Err(format!("{label} exceeds its size limit"));
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        (&file)
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| format!("cannot read {label}"))?;
+        if bytes.len() as u64 != len || file.metadata().ok().map(|info| info.len()) != Some(len) {
+            return Err(format!("{label} changed while reading"));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{label} must be UTF-8"))
+    }
+}
+
+pub(crate) fn open_canonical_regular(path: &Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (parent, leaf) = absolute_output_parent(path)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: parent is open and leaf is a NUL-terminated name.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("cannot open canonical regular file".into());
+        }
+        // SAFETY: openat returned a new descriptor.
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if path.canonicalize().ok().as_deref() != Some(path) {
+            return Err("regular file path changed while resolving".into());
+        }
+        std::fs::File::open(path).map_err(|_| "cannot open canonical regular file")?
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err("input must be a regular file".into());
+    }
+    Ok(file)
+}
+
 /// Canonicalize the command's repository and require it to be the report's
 /// own repository (reproduce, fix-check, retest and bisect). Returns the
 /// canonical path.
@@ -301,7 +360,7 @@ impl NewOutput {
         Ok(())
     }
 
-    pub(crate) fn write_atomic(self, bytes: &[u8]) -> Result<(), String> {
+    pub fn write_atomic(self, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write;
         #[cfg(unix)]
         {

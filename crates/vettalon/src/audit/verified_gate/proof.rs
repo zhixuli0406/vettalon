@@ -128,6 +128,7 @@ fn canonical_event(event: &VerificationEvent) -> bool {
     })
     .is_ok_and(|mut compiled| {
         compiled.binding.repo_commit = ir.binding.repo_commit.clone();
+        compiled.binding.repo_id = ir.binding.repo_id.clone();
         compiled == *ir
     })
 }

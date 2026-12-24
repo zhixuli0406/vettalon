@@ -35,7 +35,7 @@ impl Fixture {
     }
 
     fn write(&self, path: &str, value: &Value) -> PathBuf {
-        let path = self.dir.path().join(path);
+        let path = self.dir.path().canonicalize().unwrap().join(path);
         std::fs::write(&path, value.to_string()).unwrap();
         path
     }

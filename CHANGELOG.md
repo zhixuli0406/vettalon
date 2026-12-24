@@ -1,8 +1,15 @@
 # Changelog
 
-格式依 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-TW/1.1.0/)，版本號依 [SemVer](https://semver.org/lang/zh-TW/)。
+This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.13.0]
+
+### Added
+
+- Apply a strict, auditable repository policy to scan, toolchain audit, dependency check, and evidence gates.
+- Add opt-in local Docker lifecycle acceptance covering cleanup and bounded concurrency.
 
 ## [0.12.0] - 2026-12-24
 

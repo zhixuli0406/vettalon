@@ -16,7 +16,7 @@ use super::discover::{Discovered, Discovery, discover};
 use super::finding_window::{FindingWindow, Retention};
 use super::pins::{self, PinRecord, PinStore};
 use super::report::{
-    PinState, ReportFinding, ReportItem, ReportScope, ReportSummary, ToolchainReport, render_text,
+    PinState, ReportFinding, ReportItem, ReportScope, ReportSummary, ToolchainReport,
     severity_counts,
 };
 use super::{
@@ -572,6 +572,7 @@ fn build_report(
             line: f.line,
             message: f.message,
             excerpt: f.excerpt,
+            package: f.package,
         });
     };
     for (i, f) in raw {
@@ -617,6 +618,7 @@ fn build_report(
             line: None,
             message: super::message(&chain.summary),
             excerpt: String::new(),
+            package: None,
         });
     }
     let highest = a.highest.max(findings.iter().map(|f| f.severity).max());
@@ -754,6 +756,13 @@ fn emit(text: &str, out: Option<crate::remediation::NewOutput>) -> i32 {
 
 /// `vettalon toolchain audit`.
 pub async fn cmd_audit(opts: AuditOptions) -> i32 {
+    cmd_audit_with_policy(opts, None).await
+}
+
+pub async fn cmd_audit_with_policy(
+    opts: AuditOptions,
+    mut policy: Option<crate::policy::Effective>,
+) -> i32 {
     if opts.max_file_bytes == 0 {
         return fail("--max-file-bytes must be at least 1");
     }
@@ -768,32 +777,105 @@ pub async fn cmd_audit(opts: AuditOptions) -> i32 {
     };
     let http = opts.online.then(HttpRegistryGet::for_package_names);
     let osv = opts.online.then(HttpOsvClient::new);
-    let online = http
+    let allowed = policy
         .as_ref()
-        .zip(osv.as_ref())
-        .map(|(http, osv)| (http as &dyn HttpGet, osv));
-    let report = match audit_report(
+        .and_then(|policy| policy.repo.registries.allowed_registries.clone());
+    let registry = http
+        .as_ref()
+        .zip(allowed.as_deref())
+        .map(|(client, allowed)| crate::policy::registry::RegistryHttp {
+            client,
+            allowed,
+            blocked: Default::default(),
+        });
+    let http = registry
+        .as_ref()
+        .map(|client| client as &dyn HttpGet)
+        .or_else(|| http.as_ref().map(|client| client as &dyn HttpGet));
+    let online = http.zip(osv.as_ref());
+    let (report, mut policy_exit) = match audit_report_with_policy(
         &opts,
         &crate::util::vettalon_home(),
         online,
         chrono::Utc::now(),
+        policy.as_mut(),
     )
     .await
     {
-        Ok(report) => report,
+        Ok(result) => result,
         Err(error) => return fail(&error),
     };
+    let mut gates = false;
+    if let Some(policy) = &mut policy {
+        if registry.is_some_and(|client| client.blocked.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            policy.record(
+                "registry",
+                "blocked",
+                "registry origin is absent from the allowlist",
+            );
+            policy_exit = policy_exit.max(1);
+        }
+        let prefix = report.scope.project.trim_end_matches('/');
+        for finding in &report.findings {
+            let repository_path = finding
+                .file
+                .as_deref()
+                .and_then(|path| path.strip_prefix(prefix))
+                .and_then(|path| path.strip_prefix('/'));
+            let severity = policy.finding(
+                &finding.id,
+                &finding.rule,
+                repository_path,
+                finding.package.as_deref(),
+                finding.severity,
+            );
+            gates |= opts
+                .fail_on
+                .zip(severity)
+                .is_some_and(|(threshold, severity)| severity >= threshold);
+        }
+        let identity_restricted = policy.repo.allowlist.mcp.is_some()
+            || policy.repo.allowlist.packages.is_some()
+            || policy.repo.denylist.mcp.is_some()
+            || policy.repo.denylist.packages.is_some();
+        let identity_incomplete = identity_restricted
+            && report
+                .summary
+                .incomplete_reasons
+                .iter()
+                .any(|reason| !crate::policy::package_intel_issue(reason));
+        if identity_incomplete
+            || (!report.summary.complete && !opts.allow_incomplete && policy_exit == 0 && !gates)
+        {
+            policy_exit = 2;
+        }
+        policy.finish(policy_exit.max(i32::from(gates)), None);
+    }
+    let audit = policy.as_ref().map(|policy| &policy.audit);
     let text = match opts.format {
-        Format::Text => render_text(&report, opts.fail_on, opts.allow_incomplete),
-        Format::Json => match serde_json::to_string_pretty(&report) {
+        Format::Text => super::report::render_text_with_policy(
+            &report,
+            opts.fail_on,
+            opts.allow_incomplete,
+            audit,
+        ),
+        Format::Json if audit.is_none() => match serde_json::to_string_pretty(&report) {
             Ok(s) => s + "\n",
             Err(e) => return fail(&e.to_string()),
         },
-        Format::Sarif => sarif::render(&report),
+        Format::Json => match serde_json::to_value(&report).and_then(|value| {
+            serde_json::to_string_pretty(&crate::policy::audit_json(value, audit, false))
+        }) {
+            Ok(s) => s + "\n",
+            Err(e) => return fail(&e.to_string()),
+        },
+        Format::Sarif => sarif::render_with_policy(&report, audit),
     };
     // The report is printed or written first; the exit code then reflects
     // the gate and, unless --allow-incomplete, completeness.
     match emit(&text, output) {
+        0 if audit.is_some() => policy_exit.max(i32::from(gates)),
         0 => report.exit_code(opts.fail_on, opts.allow_incomplete),
         code => code,
     }
@@ -806,6 +888,18 @@ pub async fn audit_report(
     online: Option<(&dyn HttpGet, &impl OsvClient)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ToolchainReport, String> {
+    audit_report_with_policy(opts, vettalon_home, online, now, None)
+        .await
+        .map(|(report, _)| report)
+}
+
+async fn audit_report_with_policy(
+    opts: &AuditOptions,
+    vettalon_home: &Path,
+    online: Option<(&dyn HttpGet, &impl OsvClient)>,
+    now: chrono::DateTime<chrono::Utc>,
+    mut policy: Option<&mut crate::policy::Effective>,
+) -> Result<(ToolchainReport, i32), String> {
     if opts.max_file_bytes == 0 {
         return Err("--max-file-bytes must be at least 1".into());
     }
@@ -824,12 +918,27 @@ pub async fn audit_report(
         &vettalon_home.join("mal-index"),
     )
     .await;
-    Ok(build_report(
-        &opts.selection,
-        &mut analysis,
-        &store,
-        online.is_some(),
-        &display,
+    let mut exit = 0;
+    if let Some(policy) = policy.as_mut() {
+        for item in &analysis.disc.items {
+            for (index, server) in item.mcp.iter().enumerate() {
+                exit = exit.max(server.entry.check_policy(
+                    &opts.selection.project,
+                    &format!("mcp:{}:{}", item.id, index + 1),
+                    policy,
+                ));
+            }
+        }
+    }
+    Ok((
+        build_report(
+            &opts.selection,
+            &mut analysis,
+            &store,
+            online.is_some(),
+            &display,
+        ),
+        exit,
     ))
 }
 
@@ -1127,6 +1236,7 @@ mod tests {
             line: None,
             message: String::new(),
             excerpt: String::new(),
+            package: None,
         };
         let mut items = [item("older"), item("higher"), item("other-file")];
         let mut findings = vec![
@@ -1201,7 +1311,7 @@ mod tests {
         assert_eq!(report.exit_code(Some(Severity::High), false), 2);
         assert_eq!(report.exit_code(None, false), 2);
         assert_eq!(report.exit_code(Some(Severity::High), true), 0);
-        let text = render_text(&report, Some(Severity::High), false);
+        let text = super::super::report::render_text(&report, Some(Severity::High), false);
         assert!(
             text.contains("Exit 2") || text.contains("結束碼 2"),
             "{text}"

@@ -31,6 +31,20 @@ pub async fn check(
     http: Option<&dyn HttpGet>,
     now: DateTime<Utc>,
 ) -> std::io::Result<Report> {
+    check_with_policy(root, mal_dir, scopes, max_files, http, now, None)
+        .await
+        .map(|(report, _)| report)
+}
+
+pub(super) async fn check_with_policy(
+    root: &Path,
+    mal_dir: &Path,
+    scopes: &[String],
+    max_files: usize,
+    http: Option<&dyn HttpGet>,
+    now: DateTime<Utc>,
+    mut policy: Option<&mut crate::policy::Effective>,
+) -> std::io::Result<(Report, i32)> {
     let root = root.canonicalize()?;
     if !root.is_dir() {
         return Err(std::io::Error::other("project path must be a directory"));
@@ -215,6 +229,7 @@ pub async fn check(
     let mut lookups = http.map(PackageNames::new);
     let mut seen = HashSet::new();
     let mut cargo_seen = HashSet::new();
+    let mut policy_exit = 0;
     for site in declarations
         .iter()
         .filter(|site| seen.insert((&site.path, site.line, &site.package, site.ghost)))
@@ -227,6 +242,13 @@ pub async fn check(
                 )))
         {
             continue;
+        }
+        if let Some(policy) = policy.as_deref_mut() {
+            policy_exit = policy_exit.max(policy.package(
+                site.package.ecosystem.as_str(),
+                &popular::normalize(site.package.ecosystem, &site.package.name),
+                site.package.version.as_deref(),
+            ));
         }
         let namespace = site.path.ancestors().skip(1).find_map(|dir| nodes.get(dir));
         let excluded = private.contains(site.package.ecosystem, &site.package.name)
@@ -248,7 +270,7 @@ pub async fn check(
     project.report.findings.sort_by(|a, b| {
         (&a.path, a.line, a.rule, &a.name).cmp(&(&b.path, b.line, b.rule, &b.name))
     });
-    Ok(project.report)
+    Ok((project.report, policy_exit))
 }
 
 fn member(dir: &Path, includes: &[String], excludes: &[String]) -> bool {

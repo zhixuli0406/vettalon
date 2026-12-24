@@ -60,14 +60,18 @@ impl Assessed<'_> {
             .version
             .as_ref()
             .map_or_else(|| name.clone(), |v| format!("{name}@{v}"));
-        RawFinding::new(
+        let mut finding = RawFinding::new(
             rule,
             severity,
             Some(&site.file),
             site.line,
             &format!("{} package {label}: {evidence}", p.ecosystem.as_str()),
             &label,
-        )
+        );
+        if crate::hunt::registry::names::valid_name(p.ecosystem, &name) {
+            finding.package = Some(name);
+        }
+        finding
     }
 }
 

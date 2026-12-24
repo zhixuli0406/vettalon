@@ -157,7 +157,7 @@ pub fn which_cli_for_scan(bin: &str, repo_root: &Path) -> Option<String> {
     (!Path::new(&resolved).starts_with(root)).then_some(resolved)
 }
 
-fn which_cli_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<String> {
+pub(crate) fn which_cli_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<String> {
     let names = cli_candidate_names(bin);
     for dir in dirs.iter().filter(|dir| dir.is_absolute()) {
         for name in &names {

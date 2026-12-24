@@ -21,7 +21,14 @@ const MAX_DEPTH: usize = 8;
 
 pub fn read_report(path: &Path) -> Result<AuditReport, String> {
     let raw = crate::remediation::read_regular_capped(path, MAX_REPORT, "audit report")?;
-    crate::audit::parse_saved_evidence_report(raw.as_bytes())
+    parse_report(raw.as_bytes())
+}
+
+pub fn parse_report(raw: &[u8]) -> Result<AuditReport, String> {
+    if raw.len() as u64 > MAX_REPORT {
+        return Err("audit report exceeds the size limit".into());
+    }
+    crate::audit::parse_saved_evidence_report(raw)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -225,6 +232,8 @@ pub(super) async fn load_candidates(
     report: &AuditReport,
     inputs: &[PathBuf],
     key: Option<&Path>,
+    mut source_digests: Option<&mut BTreeSet<String>>,
+    repo_id: Option<&str>,
 ) -> Result<Vec<Candidate>, String> {
     let key = match key {
         Some(key) => Some(crate::attest::prepare_gate_key(key)?),
@@ -265,7 +274,10 @@ pub(super) async fn load_candidates(
             if total > MAX_TOTAL_RECEIPTS {
                 return Err("total receipt size limit exceeded".into());
             }
-            inspect(&raw, &ids, &paths, report, &mut candidate);
+            if let Some(digests) = source_digests.as_deref_mut() {
+                digests.insert(crate::audit::schema::sha256_hex(raw.as_bytes()));
+            }
+            inspect(&raw, &ids, &paths, report, &mut candidate, repo_id);
             if let Some(key) = &key {
                 let bundle = crate::attest::default_bundle_path(&candidate.path);
                 let rejection = match fs::symlink_metadata(&bundle) {
@@ -309,6 +321,7 @@ fn inspect(
     paths: &HashMap<&str, Option<&Finding>>,
     report: &AuditReport,
     candidate: &mut Candidate,
+    repo_id: Option<&str>,
 ) {
     // serde_json enforces its nesting limit even for unknown input shapes.
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
@@ -316,20 +329,36 @@ fn inspect(
         return;
     };
     candidate.incomplete = value["incomplete"] == true || value["run_status"] == "incomplete";
-    if candidate.incomplete {
-        candidate.finding = value["finding_id"].as_str().map(str::to_owned);
-        candidate.reasons.push("receipt_incomplete");
-        return;
-    }
     let receipt = match Receipt::parse(raw, &value) {
         Ok(receipt) => receipt,
         Err(reason) => {
             candidate.finding = value["finding_id"].as_str().map(str::to_owned);
-            candidate.reasons.push(reason);
+            candidate.reasons.push(if candidate.incomplete {
+                "receipt_incomplete"
+            } else {
+                reason
+            });
             return;
         }
     };
-    candidate.incomplete = receipt.incomplete();
+    candidate.incomplete |= receipt.incomplete();
+    if candidate.incomplete {
+        candidate.reasons.push("receipt_incomplete");
+    }
+    if let Some(repo_id) = repo_id {
+        let bound = receipt.event().is_some_and(|event| {
+            event.ir.binding.repo_id.as_deref() == Some(repo_id)
+                && report.repo_commit.is_some()
+                && event.ir.binding.repo_commit == report.repo_commit
+        });
+        if !bound {
+            candidate.finding = receipt.id().map(str::to_owned);
+            candidate
+                .reasons
+                .push("receipt_repository_attribution_missing_or_mismatched");
+            return;
+        }
+    }
     let finding = if let Some(id) = receipt.id() {
         ids.get(id).copied()
     } else {
@@ -347,9 +376,7 @@ fn inspect(
         candidate.reasons.push("finding_inactive");
     } else if !in_scope(report, finding) {
         candidate.reasons.push("outside_diff_scope");
-    } else if candidate.incomplete {
-        candidate.reasons.push("receipt_incomplete");
-    } else {
+    } else if !candidate.incomplete {
         candidate.tier = match &receipt {
             Receipt::Event(event) => proof::event(event, finding, &mut candidate.reasons),
             Receipt::Target(target) => proof::target(target, finding, &mut candidate.reasons),

@@ -25,6 +25,14 @@ fn stdio(command: &str, args: &[&str]) -> Value {
 
 #[test]
 fn mc001_unpinned_launchers() {
+    let findings = rules_for(stdio("uvx", &["Fixture_Pkg"]));
+    assert_eq!(
+        findings
+            .iter()
+            .find(|finding| finding.rule == "MC001")
+            .and_then(|finding| finding.package.as_deref()),
+        Some("fixture-pkg")
+    );
     for (cmd, args) in [
         ("npx", vec!["-y", "some-mcp-server"]),
         ("npx", vec!["-y", "@scope/server@latest"]),

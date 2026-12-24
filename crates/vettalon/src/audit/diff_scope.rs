@@ -419,6 +419,63 @@ pub(super) async fn ignored_intake_count(root: &Path) -> Result<usize, String> {
         .count())
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct RepositorySnapshot {
+    pub id: String,
+    pub commit: String,
+}
+
+pub(super) async fn repository_snapshot(root: &Path) -> Option<RepositorySnapshot> {
+    let (git, git_dir) = super::intake::prepare_readonly_git(root).await.ok()?;
+    let state = repo_state_with(&git, &git_dir, root).await.ok()?;
+    if state.clean != Some(true) {
+        return None;
+    }
+    let origin = git_read_capped(
+        &git,
+        &git_dir,
+        root,
+        &[
+            "config",
+            "--local",
+            "--no-includes",
+            "--get-all",
+            "remote.origin.url",
+        ],
+        4096,
+    )
+    .await
+    .ok()?;
+    let origin = origin.strip_suffix('\n')?;
+    if origin.contains(['\n', '\r']) {
+        return None;
+    }
+    let path = if let Some(path) = origin.strip_prefix("git@github.com:") {
+        path.to_owned()
+    } else {
+        let url = reqwest::Url::parse(origin).ok()?;
+        if !matches!(url.scheme(), "https" | "ssh")
+            || url.host_str() != Some("github.com")
+            || url
+                .port()
+                .is_some_and(|port| port != if url.scheme() == "https" { 443 } else { 22 })
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (url.scheme() == "https" && !url.username().is_empty())
+            || (url.scheme() == "ssh" && url.username() != "git")
+        {
+            return None;
+        }
+        url.path().strip_prefix('/')?.to_owned()
+    };
+    let id = path.strip_suffix(".git").unwrap_or(&path);
+    vettalon_contract::verification::valid_repository_id(id).then(|| RepositorySnapshot {
+        id: id.into(),
+        commit: state.commit,
+    })
+}
+
 pub(super) struct RepoState {
     pub commit: String,
     /// Unknown when index flags can hide edits; never eligible for skipping.

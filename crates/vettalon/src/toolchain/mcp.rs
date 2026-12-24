@@ -479,7 +479,7 @@ fn mc001(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFi
         .into_iter()
         .find(|(launch, _)| spec_is_exact(launch) == Some(false))
     {
-        out.push(RawFinding::new(
+        let mut finding = RawFinding::new(
             "MC001",
             Severity::Medium,
             Some(file),
@@ -490,7 +490,10 @@ fn mc001(entry: &McpEntry, file: &Path, line: Option<usize>, out: &mut Vec<RawFi
                 redact_args(std::slice::from_ref(&launch.spec), Redact::Display)[0]
             ),
             &entry.display_command_line().unwrap_or_default(),
-        ));
+        );
+        finding.package = super::package_commands::launch_package(&launch)
+            .map(|package| crate::hunt::popular::normalize(package.ecosystem, &package.name));
+        out.push(finding);
     }
 }
 
@@ -725,6 +728,317 @@ pub(super) fn shadowing(items: &[Discovered]) -> Vec<(usize, RawFinding)> {
         }
     }
     out
+}
+
+impl McpEntry {
+    /// Resolve execution identity without launching repository code.
+    pub(super) fn check_policy(
+        &self,
+        root: &std::path::Path,
+        subject: &str,
+        policy: &mut crate::policy::Effective,
+    ) -> i32 {
+        if policy.repo.allowlist.mcp.is_none()
+            && policy.repo.allowlist.packages.is_none()
+            && policy.repo.denylist.mcp.is_none()
+            && policy.repo.denylist.packages.is_none()
+            && policy.repo.registries.allowed_registries.is_none()
+        {
+            return 0;
+        }
+        let identity = match self.policy_identity(root) {
+            Ok(identity) => identity,
+            Err(reason) => {
+                policy.record(subject, "indeterminate", reason);
+                return 2;
+            }
+        };
+        if policy
+            .repo
+            .denylist
+            .mcp
+            .as_ref()
+            .is_some_and(|list| list.contains(&identity))
+        {
+            policy.record(
+                subject,
+                "blocked",
+                "resolved MCP execution identity is denied",
+            );
+            return 1;
+        }
+        if let Some(list) = &policy.repo.allowlist.mcp
+            && !list.contains(&identity)
+        {
+            policy.record(
+                subject,
+                "blocked",
+                "resolved MCP launcher and target are absent from the allowlist",
+            );
+            return 1;
+        }
+        if let Some(package) = identity.package {
+            let origin = if package.ecosystem == "npm" {
+                "https://registry.npmjs.org"
+            } else {
+                "https://pypi.org"
+            };
+            if !policy.permits_registry(origin) {
+                policy.record(
+                    subject,
+                    "blocked",
+                    "launcher registry is absent from the allowlist",
+                );
+                return 1;
+            }
+            let exit = policy.package(&package.ecosystem, &package.name, Some(&package.version));
+            if exit != 0 {
+                return exit;
+            }
+        }
+        policy.record(
+            subject,
+            "allowed",
+            "resolved MCP execution identity meets repository policy",
+        );
+        0
+    }
+
+    fn policy_identity(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<crate::policy::McpIdentity, &'static str> {
+        use crate::{
+            hunt::registry::names::valid_name,
+            policy::{McpIdentity, PackageIdentity},
+        };
+        use std::path::Path;
+        let object = self.raw.as_object().ok_or("invalid MCP entry")?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "command" | "args" | "env" | "type"))
+            || object
+                .get("env")
+                .is_some_and(|env| !env.as_object().is_some_and(serde_json::Map::is_empty))
+            || object.get("type").is_some_and(|kind| kind != "stdio")
+        {
+            return Err("MCP runtime configuration is not a resolved local stdio identity");
+        }
+        let command = self.command().ok_or("MCP executable is unspecified")?;
+        let args: &[Value] = match object.get("args") {
+            Some(value) => value
+                .as_array()
+                .filter(|args| args.iter().all(Value::is_string))
+                .ok_or("MCP argument vector is not a list of strings")?,
+            None => &[],
+        };
+        let argv: Vec<String> = args
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let root = root
+            .canonicalize()
+            .map_err(|_| "cannot resolve MCP working root")?;
+        let command_path = Path::new(command);
+        let path_command = command_path.is_absolute() || command.contains(['/', '\\']);
+        let executable = if path_command {
+            crate::policy::contained(&root, &root.join(command_path))
+                .map_err(|_| "MCP executable is unresolved or escapes the working root")?
+        } else {
+            let operator_path = std::env::var_os("PATH").ok_or("operator PATH is missing")?;
+            let dirs: Vec<_> = std::env::split_paths(&operator_path).collect();
+            if dirs.iter().any(|dir| !dir.is_absolute()) {
+                return Err("relative operator PATH entries make MCP execution identity ambiguous");
+            }
+            let resolved = std::path::PathBuf::from(
+                crate::util::which_cli_in_dirs(command, &dirs)
+                    .ok_or("MCP executable cannot be resolved on the operator PATH")?,
+            );
+            if resolved.starts_with(&root) {
+                return Err("bare MCP executable resolves inside the working root");
+            }
+            resolved
+        };
+        let name = executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("MCP executable name is invalid")?;
+        let launcher = base_name(command);
+        let mut identity = McpIdentity {
+            name: self.name.clone(),
+            executable: if path_command {
+                executable
+                    .strip_prefix(&root)
+                    .map_err(|_| "MCP executable escapes the working root")?
+                    .to_str()
+                    .ok_or("MCP executable path is not UTF-8")?
+                    .replace('\\', "/")
+            } else {
+                command.to_string()
+            },
+            executable_sha256: policy_file_sha256(&executable, true)?,
+            args_sha256: (!argv.is_empty())
+                .then(|| crate::policy::canonical_digest(&argv).expect("string list")),
+            target: None,
+            target_sha256: None,
+            package: None,
+        };
+        let is_wrapper = |value: &str| {
+            matches!(
+                value,
+                "sh" | "bash"
+                    | "dash"
+                    | "zsh"
+                    | "fish"
+                    | "cmd"
+                    | "powershell"
+                    | "pwsh"
+                    | "env"
+                    | "sudo"
+                    | "docker"
+                    | "podman"
+                    | "npm"
+                    | "pnpm"
+                    | "pnpx"
+                    | "bun"
+                    | "bunx"
+                    | "yarn"
+                    | "uv"
+                    | "deno"
+                    | "pipx"
+                    | "xargs"
+                    | "busybox"
+                    | "wsl"
+            )
+        };
+        let resolved_base = base_name(name);
+        if (matches!(launcher.as_str(), "npx" | "uvx")
+            || matches!(resolved_base.as_str(), "npx" | "uvx" | "npx-cli.js"))
+            && !(launcher == resolved_base || (launcher == "npx" && resolved_base == "npx-cli.js"))
+        {
+            return Err("MCP wrapper name and resolved launcher class differ");
+        }
+        if is_wrapper(&launcher) || is_wrapper(&resolved_base) {
+            return Err("wrapper target cannot be resolved unambiguously");
+        }
+        match launcher.as_str() {
+            "npx" | "uvx" => {
+                let args = if launcher.starts_with("npx") {
+                    argv.strip_prefix(&["--yes".into()])
+                        .or_else(|| argv.strip_prefix(&["-y".into()]))
+                        .unwrap_or(&argv)
+                } else {
+                    &argv
+                };
+                let spec = match args {
+                    [spec] => spec,
+                    _ => return Err("package wrapper requires one exact registry target"),
+                };
+                let (name, version) = split_npm_spec(spec);
+                let registry = if launcher.starts_with("npx") {
+                    Registry::Npm
+                } else {
+                    Registry::PyPi
+                };
+                let (name, version) = if registry == Registry::PyPi {
+                    let (name, version) = spec
+                        .split_once("==")
+                        .ok_or("uvx target must have an exact version")?;
+                    (name.to_owned(), Some(version.to_owned()))
+                } else {
+                    (name, version)
+                };
+                let ecosystem = if registry == Registry::Npm {
+                    crate::hunt::Ecosystem::Npm
+                } else {
+                    crate::hunt::Ecosystem::PyPi
+                };
+                if spec_is_exact(&Launch {
+                    launcher: "policy",
+                    registry,
+                    spec: spec.clone(),
+                }) != Some(true)
+                    || !valid_name(ecosystem, &name)
+                {
+                    return Err("wrapper target is not an exact registry package");
+                }
+                identity.package = Some(PackageIdentity {
+                    ecosystem: ecosystem.as_str().into(),
+                    name: crate::hunt::popular::normalize(ecosystem, &name),
+                    version: version.ok_or("wrapper package version is unspecified")?,
+                });
+            }
+            _ if matches!(launcher.as_str(), "node" | "python" | "python3")
+                || resolved_base.starts_with("python")
+                || resolved_base == "node" =>
+            {
+                let target = argv
+                    .first()
+                    .filter(|arg| !arg.starts_with('-'))
+                    .ok_or("interpreter requires a local script argument")?;
+                let script = crate::policy::contained(&root, &root.join(target))
+                    .map_err(|_| "script is unresolved or escapes the working root")?;
+                identity.target = Some(
+                    script
+                        .strip_prefix(&root)
+                        .map_err(|_| "script escapes the working root")?
+                        .to_str()
+                        .ok_or("script path is not UTF-8")?
+                        .replace('\\', "/"),
+                );
+                identity.target_sha256 = Some(policy_file_sha256(&script, false)?);
+            }
+            _ if !argv.is_empty() => {
+                return Err("arguments of this launcher cannot be resolved to a target");
+            }
+            _ => {}
+        }
+        identity
+            .validate()
+            .map_err(|_| "invalid MCP execution identity")?;
+        Ok(identity)
+    }
+}
+
+fn policy_file_sha256(path: &std::path::Path, executable: bool) -> Result<String, &'static str> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    const CAP: u64 = 256 * 1024 * 1024;
+    let file = crate::remediation::open_canonical_regular(path)
+        .map_err(|_| "cannot open MCP execution input")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect MCP execution input")?;
+    if !metadata.is_file() || metadata.len() > CAP {
+        return Err("MCP execution input is not a bounded regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if executable && metadata.permissions().mode() & 0o111 == 0 {
+            return Err("MCP executable lacks launch permissions");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    let mut digest = Sha256::new();
+    struct Writer<'a>(&'a mut Sha256);
+    impl std::io::Write for Writer<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let bytes = std::io::copy(&mut file.take(CAP + 1), &mut Writer(&mut digest))
+        .map_err(|_| "cannot read MCP execution input")?;
+    if bytes != metadata.len() || bytes > CAP {
+        return Err("MCP execution input changed during inspection");
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 #[cfg(test)]

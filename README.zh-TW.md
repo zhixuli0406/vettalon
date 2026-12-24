@@ -324,6 +324,8 @@ Vettalon 的 `tc-rules-5` 共 35 條規則，涵蓋自動執行的 hook 與任�
 
 用 `vettalon verification gate --report audit.json --receipts receipts --format json` 離線裁決已存證據。掃描可搭配 `--gate verified-only:high` 與 `--gate-receipts`。證據要求與退出碼見 [Verified-Only CI gate](docs/VERIFICATION-GATE.md)。
 
+Vettalon 0.13.0 支援透過 [vettalon.policy.toml](docs/POLICY.md) 設定有版本的儲存庫政策。
+
 ### 結束碼
 
 `vettalon scan`：

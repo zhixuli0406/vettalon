@@ -96,6 +96,7 @@ pub fn compile_ir(input: &CompileInput) -> Result<VerificationIr, &'static str> 
         capabilities,
         binding: BindingManifest {
             repo_commit: None,
+            repo_id: None,
             runtime: input.runtime.clone(),
             finding_id: input.finding_id.clone(),
             source_sha256: input.source_sha256.clone(),
