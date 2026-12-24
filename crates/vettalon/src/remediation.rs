@@ -301,6 +301,52 @@ impl NewOutput {
         Ok(())
     }
 
+    pub(crate) fn write_atomic(self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut output = self;
+            let destination = std::mem::replace(
+                &mut output.name,
+                std::ffi::CString::new(format!(".vettalon-{}", uuid::Uuid::new_v4()))
+                    .expect("generated name has no NUL"),
+            );
+            let mut file = create_new_private_output(&output)?;
+            let result = file
+                .write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    let dir = output.dir.as_raw_fd();
+                    // Link the complete temporary inode without replacing any destination.
+                    if unsafe {
+                        libc::linkat(dir, output.name.as_ptr(), dir, destination.as_ptr(), 0)
+                    } == 0
+                    {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            output.cleanup(&file);
+            result.map_err(|error| {
+                format!("cannot publish output {}: {error}", output.path.display())
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file =
+                tempfile::NamedTempFile::new_in(self.path.parent().ok_or("output needs a parent")?)
+                    .map_err(|error| error.to_string())?;
+            file.write_all(bytes)
+                .and_then(|()| file.as_file().sync_all())
+                .map_err(|error| error.to_string())?;
+            file.persist_noclobber(&self.path)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+    }
+
     fn cleanup(&self, file: &std::fs::File) {
         #[cfg(unix)]
         {
@@ -342,7 +388,9 @@ impl NewOutput {
 /// Start at the filesystem root, then open every parent component without
 /// following links. Shared by general outputs and repository test outputs.
 #[cfg(unix)]
-fn absolute_output_parent(path: &Path) -> Result<(std::fs::File, std::ffi::CString), String> {
+pub(crate) fn absolute_output_parent(
+    path: &Path,
+) -> Result<(std::fs::File, std::ffi::CString), String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;

@@ -301,6 +301,11 @@ fn cwe_taxonomy(taxa: &[String]) -> Value {
 }
 
 pub fn to_sarif(report: &AuditReport) -> Value {
+    let gate = super::verified_gate::evaluate_report(report, &Default::default());
+    to_sarif_with_gate(report, &gate)
+}
+
+pub fn to_sarif_with_gate(report: &AuditReport, gate: &super::verified_gate::GateResult) -> Value {
     // One rule per rule id, at the highest severity seen for it, tagged with
     // every CWE its findings carry (GitHub's `external/cwe/cwe-NNN` form).
     // `security-severity` only from source-supplied CVSS vectors.
@@ -404,14 +409,41 @@ pub fn to_sarif(report: &AuditReport) -> Value {
         "version": "2.1.0",
         "runs": [{
             "tool": { "driver": driver },
-            "results": report.findings.iter().map(|f| {
+            "results": report.findings.iter().zip(&gate.findings).map(|(f, credit)| {
                 let mut output = result(f, &taxa);
+                let mut evidence = json!({
+                    "verified_backed": credit.verified_backed,
+                    "maintainer_confirmed": credit.maintainer_confirmed,
+                    "trust_tier": credit.trust_tier,
+                });
+                if !credit.receipt_rejections.is_empty() {
+                    evidence["receipt_rejections"] = json!(credit.receipt_rejections.iter()
+                        .map(|index| &gate.rejected_receipts[*index]).collect::<Vec<_>>());
+                }
+                if !credit.differential_limitations.is_empty() {
+                    evidence["differential_limitations"] = json!(credit.differential_limitations);
+                }
+                if let Some(reason) = credit.evidence_rejection {
+                    evidence["evidence_rejection"] = json!(reason);
+                }
+                output["properties"]["vettalon"] = evidence;
                 if let Some(class) = result_attack_class(report, f) {
                     output["properties"]["vettalon.attack_class"] = json!(class);
                 }
                 output
             }).collect::<Vec<_>>(),
             "properties": {
+                "vettalon": { "verification_gate": {
+                    "total_active_findings": gate.total_active_findings,
+                    "verified_backed_count": gate.verified_backed_count,
+                    "maintainer_confirmed_is_overlapping": true,
+                    "rejected_receipts": gate.rejected_receipts,
+                    "maintainer_confirmed_count": gate.maintainer_confirmed_count,
+                    "unverified_denominator": gate.unverified_denominator,
+                    "rejected_receipt_count": gate.rejected_receipt_count,
+                    "gate_verdict": gate.gate_verdict,
+                    "incomplete_reasons": gate.incomplete_reasons,
+                }},
                 "vettalon.run_status": report.run_status,
                 "vettalon.incomplete_reason": report.incomplete_reason,
                 "vettalon.coverage": report.coverage,
@@ -433,6 +465,16 @@ pub fn to_sarif(report: &AuditReport) -> Value {
 
 pub fn write_sarif(report: &AuditReport, path: &Path) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(&to_sarif(report)).map_err(std::io::Error::other)?;
+    crate::util::write_private(path, text.as_bytes())
+}
+
+pub(super) fn write_sarif_with_gate(
+    report: &AuditReport,
+    gate: &super::verified_gate::GateResult,
+    path: &Path,
+) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(&to_sarif_with_gate(report, gate))
+        .map_err(std::io::Error::other)?;
     crate::util::write_private(path, text.as_bytes())
 }
 

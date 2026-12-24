@@ -95,6 +95,7 @@ fn reason_code(reason: IncompleteReason) -> (&'static str, RepairAction) {
         R::InjectionUncrosschecked => ("injection_uncrosschecked", A::Models),
         R::PocBudgetExhausted => ("poc_budget_exhausted", A::ConfigureScan),
         R::FixCheckCapReached => ("fix_check_cap_reached", A::ConfigureScan),
+        R::LegacyIncompleteReasonUnrecorded => ("unknown_reason", A::Inspect),
     }
 }
 

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "repo": "/fixture-repo",
+  "started_at": "2026-12-24T00:00:00Z",
+  "profile": { "mode": "quick" },
+  "engines_run": [
+    {
+      "engine": "semgrep",
+      "findings_count": 1,
+      "duration_ms": 1,
+      "timed_out": false
+    }
+  ],
+  "engines_missing": [],
+  "findings": [
+    {
+      "id": "legacy-quick-finding",
+      "source_engine": "semgrep",
+      "kind": "static_analysis",
+      "severity": "high",
+      "title": "Synthetic observation",
+      "file": "src/main.py",
+      "line": 1,
+      "snippet": "",
+      "rule_id": "synthetic-rule",
+      "evidence": [],
+      "status": "candidate"
+    }
+  ],
+  "summary": {
+    "total_findings": 1,
+    "by_severity": { "critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0 },
+    "engines_run_count": 1,
+    "engines_missing_count": 0
+  }
+}

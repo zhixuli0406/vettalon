@@ -225,6 +225,8 @@ pub enum IncompleteReason {
     /// The scan reached its cap on harness fix checks, so later suggested
     /// fixes were not checked.
     FixCheckCapReached,
+    /// A historical report marked the run incomplete without recording its cause.
+    LegacyIncompleteReasonUnrecorded,
 }
 
 impl fmt::Display for IncompleteReason {
@@ -247,6 +249,9 @@ impl fmt::Display for IncompleteReason {
             Self::PocBudgetExhausted => "the PoC run cap was reached before every eligible PoC ran",
             Self::FixCheckCapReached => {
                 "the per-scan fix-check cap was reached before every suggested fix was checked"
+            }
+            Self::LegacyIncompleteReasonUnrecorded => {
+                "the legacy report did not record why the run was incomplete"
             }
         })
     }
@@ -862,6 +867,7 @@ mod tests {
             "injection_uncrosschecked",
             "poc_budget_exhausted",
             "fix_check_cap_reached",
+            "legacy_incomplete_reason_unrecorded",
         ] {
             let parsed: IncompleteReason = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), wire);

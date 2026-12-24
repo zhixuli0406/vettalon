@@ -16,7 +16,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell};
 
 /// Default image: small, has `python3` and `bash`. Never pulled
@@ -67,6 +66,28 @@ const DOCKER_CALL_LIMIT: Duration = Duration::from_secs(30);
 const OUTPUT_CAP_BYTES: usize = 64 * 1024;
 const METADATA_CAP_BYTES: usize = 16 * 1024;
 const CLIENT_REAP_LIMIT: Duration = Duration::from_secs(1);
+const TARGET_NETWORK: &str = "--network=none";
+const TARGET_PIDS: u32 = 128;
+const TARGET_MEMORY_MIB: u64 = 512;
+const TARGET_CPUS: u32 = 1;
+
+pub(crate) fn target_limits(
+    cleanup_verified: bool,
+    timeout: Duration,
+) -> vettalon_contract::verification::SandboxLimits {
+    vettalon_contract::verification::SandboxLimits {
+        network_mode: "none".into(),
+        read_only_root: true,
+        pids_limit: TARGET_PIDS,
+        memory_bytes: TARGET_MEMORY_MIB * 1024 * 1024,
+        cpus: TARGET_CPUS,
+        timeout_secs: timeout.as_secs(),
+        cleanup_verified,
+    }
+}
+
+mod docker_env;
+pub(crate) use docker_env::{docker_command, docker_std_command};
 
 const NODE_INSTALL_LIMIT: Duration = Duration::from_secs(300);
 const NODE_INSTALL_FAILED: &str = "node_deps_install_failed";
@@ -529,7 +550,7 @@ impl DockerSandbox {
             "--label",
             &owner_label,
             "--pull=never",
-            "--network=none",
+            TARGET_NETWORK,
             "--read-only",
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,size=64m",
@@ -537,10 +558,10 @@ impl DockerSandbox {
             "--security-opt=no-new-privileges",
             "--user",
             "65534:65534",
-            "--pids-limit=128",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--cpus=1",
+            &format!("--pids-limit={TARGET_PIDS}"),
+            &format!("--memory={TARGET_MEMORY_MIB}m"),
+            &format!("--memory-swap={TARGET_MEMORY_MIB}m"),
+            &format!("--cpus={TARGET_CPUS}"),
             "--ulimit",
             "nofile=256:256",
             "--ulimit",
@@ -735,7 +756,7 @@ impl DockerSandbox {
         input: Option<&str>,
         timeout: Duration,
     ) -> Result<(i64, String), String> {
-        let mut child = Command::new(&self.docker_bin)
+        let mut child = docker_command(&self.docker_bin)
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -867,7 +888,7 @@ struct DockerMetadata {
 /// The CLI is trusted machinery, not a PoC backend. Still bound both pipes,
 /// lifetime, and reaping so a stalled daemon cannot hang preflight or cleanup.
 async fn docker_metadata(docker_bin: &str, args: &[&str]) -> Result<DockerMetadata, String> {
-    let mut child = Command::new(docker_bin)
+    let mut child = docker_command(docker_bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

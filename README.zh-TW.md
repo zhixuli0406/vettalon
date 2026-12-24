@@ -322,6 +322,8 @@ Vettalon 的 `tc-rules-5` 共 35 條規則，涵蓋自動執行的 hook 與任�
 
 沒給 `--fail-on` 又有 `--gate` 時，`--fail-on` 視為 `none`；兩者都給時任一不通過即失敗。報告後續的人工判定會重算門檻結果。`summary.policy` 只證明「結果與報告內的條件一致」，不證明條件沒被改過；以掃描當下的結束碼為準。
 
+用 `vettalon verification gate --report audit.json --receipts receipts --format json` 離線裁決已存證據。掃描可搭配 `--gate verified-only:high` 與 `--gate-receipts`。證據要求與退出碼見 [Verified-Only CI gate](docs/VERIFICATION-GATE.md)。
+
 ### 結束碼
 
 `vettalon scan`：

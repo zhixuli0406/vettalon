@@ -253,6 +253,7 @@ fn add_verification_event(receipt: &mut Value) {
     let event = VerificationEvent::from_host_observations(
         ir,
         HostObservations {
+            sandbox_limits: None,
             backend_kind: BackendKind::Docker,
             backend_identity: format!("sha256:{}", "e".repeat(64)),
             platform: "linux/arm64".into(),
@@ -1825,4 +1826,23 @@ fn empty_phase_exceptions_require_reasons_and_consistent_replays() {
         .unwrap()
         .push(replay_run(1, "inconclusive"));
     assert!(extract(&mixed.to_string()).is_err());
+}
+
+#[test]
+fn gate_key_requires_structural_spki_without_cosign() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = temp.path().join("key.pub");
+    let write = |base64| {
+        std::fs::write(
+            &key,
+            format!("-----BEGIN PUBLIC KEY-----\n{base64}\n-----END PUBLIC KEY-----\n"),
+        )
+        .unwrap()
+    };
+    write("MCowBQYDK2VwAyEAfU0Of2FTpptiQrUiq77mhf2kQg+INLEIw72uNp71Sfo=");
+    assert!(super::prepare_gate_key(&key).is_ok());
+    write("MCoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==");
+    assert!(super::prepare_gate_key(&key).is_err());
+    write("not-base64");
+    assert!(super::prepare_gate_key(&key).is_err());
 }

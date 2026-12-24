@@ -86,6 +86,7 @@ pub mod target_poc;
 pub mod variants;
 pub mod verification;
 pub mod verification_context;
+pub mod verified_gate;
 pub use poc::attach_proof_evidence;
 mod precheck;
 pub mod prescreen;
@@ -1032,6 +1033,16 @@ fn recompute_summary(report: &mut AuditReport, opts: &ScanOptions) {
 /// [`cmd_scan`] with `--allow-incomplete`: a deep scan whose AI audit could
 /// not run exits on the gate result instead of [`report::AI_UNAVAILABLE_EXIT`].
 pub async fn cmd_scan_with(home_dir: &Path, opts: ScanOptions, allow_incomplete: bool) -> i32 {
+    cmd_scan_with_verified_gate(home_dir, opts, allow_incomplete, None, &[]).await
+}
+
+pub async fn cmd_scan_with_verified_gate(
+    home_dir: &Path,
+    opts: ScanOptions,
+    allow_incomplete: bool,
+    verified_severity: Option<Severity>,
+    receipts: &[PathBuf],
+) -> i32 {
     let fail_on: Option<Severity> = if opts.fail_on.eq_ignore_ascii_case("none") {
         None
     } else {
@@ -1052,6 +1063,25 @@ pub async fn cmd_scan_with(home_dir: &Path, opts: ScanOptions, allow_incomplete:
             eprintln!("[vettalon] {e}");
             return 2;
         }
+    };
+    let verified = if let Some(severity) = verified_severity {
+        let policy = verified_gate::Policy {
+            severity,
+            allow_incomplete,
+            ..Default::default()
+        };
+        match verified_gate::evaluate(&audit_report, &policy, receipts, None).await {
+            Ok(gate) => {
+                println!("{}", gate.render_text());
+                Some(gate)
+            }
+            Err(error) => {
+                eprintln!("[vettalon] {}", verified_gate::printable(&error));
+                return 2;
+            }
+        }
+    } else {
+        None
     };
 
     // Repo-derived strings (paths, extensions, errors) reach the terminal:
@@ -1081,7 +1111,11 @@ pub async fn cmd_scan_with(home_dir: &Path, opts: ScanOptions, allow_incomplete:
         );
     }
     if let Some(path) = &opts.sarif {
-        if let Err(e) = sarif::write_sarif(&audit_report, path) {
+        let written = match &verified {
+            Some(gate) => sarif::write_sarif_with_gate(&audit_report, gate, path),
+            None => sarif::write_sarif(&audit_report, path),
+        };
+        if let Err(e) = written {
             eprintln!(
                 "[vettalon] {}",
                 crate::tr!(
@@ -1141,6 +1175,16 @@ pub async fn cmd_scan_with(home_dir: &Path, opts: ScanOptions, allow_incomplete:
         }
     }
 
+    if verified.is_some() && report::ai_audit_unavailable(&audit_report) && !allow_incomplete {
+        eprintln!(
+            "[vettalon] No AI engine could run; deep audit is incomplete. See the skipped AI engine diagnostics. Use --allow-incomplete to evaluate the gate despite this."
+        );
+    }
+    if let Some(gate) = &verified {
+        return gate
+            .exit_code()
+            .max(report::scan_exit_code(&audit_report, fail_on, true));
+    }
     if report::ai_audit_unavailable(&audit_report) {
         eprintln!(
             "[vettalon] {}",
@@ -2211,26 +2255,85 @@ pub(crate) fn load_report_for_delivery_with_sha256(
     Ok((report, schema::sha256_hex(&raw)))
 }
 
-/// Parse and validate report bytes the caller already read (and bounded).
-/// Same rules as [`load_report_for_delivery_with_sha256`].
-pub(crate) fn parse_report_for_delivery(raw: &[u8]) -> Result<AuditReport, String> {
+fn parse_saved_evidence_report(raw: &[u8]) -> Result<AuditReport, String> {
+    #[derive(serde::Deserialize)]
+    struct LegacyRunMarker {
+        #[serde(default)]
+        incomplete: bool,
+    }
+
     let mut report: AuditReport = serde_json::from_slice(raw).map_err(|e| {
         crate::tr!(
             "不是有效的 vettalon 報告：{e}",
             "not a valid vettalon report: {e}"
         )
     })?;
+    if serde_json::from_slice::<LegacyRunMarker>(raw)
+        .map_err(|error| format!("invalid report completeness marker: {error}"))?
+        .incomplete
+    {
+        report.run_status = RunStatus::Incomplete;
+        report
+            .incomplete_reason
+            .get_or_insert(IncompleteReason::LegacyIncompleteReasonUnrecorded);
+    }
+    normalize_saved_evidence_report(&mut report)?;
+    Ok(report)
+}
+
+fn normalize_saved_evidence_report(report: &mut AuditReport) -> Result<(), String> {
+    if !(1..=schema::CURRENT_SCHEMA_VERSION).contains(&report.schema_version) {
+        return Err("unsupported audit report schema version".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    if report
+        .findings
+        .iter()
+        .any(|finding| !ids.insert(&finding.id))
+    {
+        return Err("audit report contains duplicate finding IDs".into());
+    }
+    if report.schema_version == 1 {
+        for finding in &mut report.findings {
+            if finding.root_fingerprint.is_empty() {
+                finding.root_fingerprint = schema::compute_root_fingerprint(
+                    &finding.source_engine,
+                    &finding.rule_id,
+                    &finding.file,
+                    &finding.rule_id,
+                );
+            }
+        }
+    }
     // A report saved before the per-CWE trust policy: its model-only
     // refutations of capped CWEs are reopened before the strict check. The
     // returned hash stays the hash of the file as read.
-    let migrated = trust_policy::migrate_capped_refutations(&mut report);
+    let migrated = trust_policy::migrate_capped_refutations(report);
     if migrated > 0 {
         eprintln!(
             "[vettalon] {}",
             trust_policy::migration_note(&crate::tr!("已存報告", "saved report"), migrated)
         );
     }
-    let errors = validation_errors(&report);
+    Ok(())
+}
+
+/// Apply saved-report migrations and validate an already decoded delivery report.
+pub fn prepare_report_for_delivery(mut report: AuditReport) -> Result<AuditReport, String> {
+    normalize_saved_evidence_report(&mut report)?;
+    validate_prepared_delivery_report(report)
+}
+
+fn validate_prepared_delivery_report(report: AuditReport) -> Result<AuditReport, String> {
+    let errors = if report.schema_version < schema::MIN_SUPPORTED_SCHEMA_VERSION {
+        let validation_report = AuditReport {
+            schema_version: schema::MIN_SUPPORTED_SCHEMA_VERSION,
+            ..report.clone()
+        };
+        validation_errors(&validation_report)
+    } else {
+        validation_errors(&report)
+    };
     if !errors.is_empty() {
         let head: Vec<&str> = errors.iter().take(5).map(String::as_str).collect();
         return Err(crate::tr!(
@@ -2241,6 +2344,11 @@ pub(crate) fn parse_report_for_delivery(raw: &[u8]) -> Result<AuditReport, Strin
         ));
     }
     Ok(report)
+}
+
+/// Parse and validate report bytes for delivery after applying shared migrations.
+pub(crate) fn parse_report_for_delivery(raw: &[u8]) -> Result<AuditReport, String> {
+    validate_prepared_delivery_report(parse_saved_evidence_report(raw)?)
 }
 
 pub async fn cmd_validate(report_path: &Path) -> i32 {

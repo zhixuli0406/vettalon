@@ -7,8 +7,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use crate::sandbox::docker_command;
 use serde::Serialize;
-use tokio::process::Command;
 
 use super::keep::{JoernVerdict, KeepRule};
 use super::query::{self, KeepQuery, QueryOutcome, RunResult};
@@ -167,7 +167,7 @@ async fn docker_quiet(bin: &str, args: &[&str]) -> bool {
     matches!(
         tokio::time::timeout(
             DOCKER_CALL_LIMIT,
-            Command::new(bin)
+            docker_command(bin)
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -285,7 +285,7 @@ async fn run_template_inner(
     );
     let args = run_args(&name, &s.image, src, &input, &work, s.timeout_secs);
     let started = Instant::now();
-    let child = Command::new(&bin)
+    let child = docker_command(&bin)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

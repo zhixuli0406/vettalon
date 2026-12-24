@@ -152,6 +152,8 @@ impl RuntimeIdentity {
 pub struct BindingManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_commit: Option<String>,
     pub finding_id: String,
     pub source_sha256: String,
     pub target_file_sha256: String,
@@ -198,6 +200,14 @@ impl VerificationIr {
         .iter()
         .any(|value| !is_sha256(value))
         {
+            return Err(ContractError::InvalidDigest);
+        }
+        if self.binding.repo_commit.as_ref().is_some_and(|commit| {
+            !matches!(commit.len(), 40 | 64)
+                || !commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
             return Err(ContractError::InvalidDigest);
         }
         if self
@@ -297,6 +307,18 @@ pub struct ControlObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SandboxLimits {
+    pub network_mode: String,
+    pub read_only_root: bool,
+    pub pids_limit: u32,
+    pub memory_bytes: u64,
+    pub cpus: u32,
+    pub timeout_secs: u64,
+    pub cleanup_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionEnvelope {
     pub schema: String,
     pub verification_ir_sha256: String,
@@ -310,6 +332,8 @@ pub struct ExecutionEnvelope {
     pub exit_code: Option<i64>,
     pub transcript_sha256: Option<String>,
     pub replay_grade: ReplayGrade,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_limits: Option<SandboxLimits>,
 }
 
 impl ExecutionEnvelope {
@@ -342,6 +366,16 @@ impl ExecutionEnvelope {
         }
         if self.controls.len() > MAX_CONTROLS {
             return Err(ContractError::TooManyControls);
+        }
+        if let Some(limits) = &self.sandbox_limits
+            && (!matches!(limits.network_mode.as_str(), "none" | "bridge")
+                || limits.pids_limit == 0
+                || limits.memory_bytes == 0
+                || limits.cpus == 0
+                || limits.timeout_secs == 0
+                || limits.cleanup_verified != (self.cleanup == CleanupState::Confirmed))
+        {
+            return Err(ContractError::InvalidBackendIdentity);
         }
         let mut ids = HashSet::new();
         if self
@@ -784,6 +818,7 @@ mod tests {
             }],
             capabilities: vec![Capability::ReadPreparedTree, Capability::WriteEphemeralTemp],
             binding: BindingManifest {
+                repo_commit: None,
                 runtime: None,
                 finding_id: "finding-1".into(),
                 source_sha256: hash('a'),
@@ -839,6 +874,7 @@ mod tests {
     fn sample_envelope() -> ExecutionEnvelope {
         let ir = sample_ir();
         ExecutionEnvelope {
+            sandbox_limits: None,
             schema: EXECUTION_ENVELOPE_SCHEMA.into(),
             verification_ir_sha256: ir.identity_sha256().unwrap(),
             backend: BackendIdentity {
