@@ -17,6 +17,7 @@
 pub mod engagement;
 pub mod inputs;
 pub mod markdown;
+pub mod mcp_receipt;
 pub mod record;
 pub mod text;
 pub mod verify;

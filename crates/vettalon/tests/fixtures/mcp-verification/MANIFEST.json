@@ -1,0 +1,42 @@
+{
+  "schema": "vettalon.mcp-clean-room-fixtures/1",
+  "license": "Apache-2.0",
+  "provenance": "Original clean-room fixtures using only the Python standard library and synthetic discovery responses.",
+  "fixtures": [
+    {
+      "path": "http_compliant.py",
+      "sha256": "7f5892ba1590c085d75ab8f1d51ed03ed4bf17d1dea0b7baaecc97ba97b78b9e",
+      "transport": "loopback_http",
+      "status": "compliant",
+      "reason": "protocol_conformant"
+    },
+    {
+      "path": "http_missing_origin_check.py",
+      "sha256": "3708fa7ce8cb0441e636d53f2f85b5751d9f690a9dcb091b7cbffbdf688307da",
+      "transport": "loopback_http",
+      "status": "noncompliant",
+      "reason": "invalid_origin_not_forbidden"
+    },
+    {
+      "path": "http_redirect_302.py",
+      "sha256": "88a834fcc6f2b5692c4a24afcd973acdebb580e4e8cf60c9b3227b874431cb10",
+      "transport": "loopback_http",
+      "status": "noncompliant",
+      "reason": "http_redirect_refused"
+    },
+    {
+      "path": "stdio_compliant.py",
+      "sha256": "336cc14c3156cc0bb61b198aa3214ea00f5e962b917732faaa49931cb237815c",
+      "transport": "stdio",
+      "status": "compliant",
+      "reason": "protocol_conformant"
+    },
+    {
+      "path": "stdio_stdout_noise.py",
+      "sha256": "b452cd17c2f0c12e4fd3a5b01752810f0773852f58eddf31e96d0b957383d751",
+      "transport": "stdio",
+      "status": "incomplete",
+      "reason": "invalid_json_frame"
+    }
+  ]
+}

@@ -777,6 +777,12 @@ enum ReceiptAction {
         key: Option<PathBuf>,
         #[arg(long, requires = "key")]
         pq_pub: Option<PathBuf>,
+        /// External Ed25519 SPKI PEM trust root for an MCP receipt bundle.
+        #[arg(long, conflicts_with = "key")]
+        public_key: Option<PathBuf>,
+        /// Write confidential MCP assessment drafts to new Markdown and JSON files.
+        #[arg(long, requires = "public_key")]
+        disclosure_draft: Option<PathBuf>,
     },
     /// Print blank operator metadata as TOML.
     EngagementTemplate {
@@ -824,7 +830,37 @@ enum VerificationRegistryAction {
 }
 
 #[derive(Subcommand)]
+enum McpVerificationAction {
+    /// Assess an authorized local Python MCP server in offline Docker.
+    Run {
+        #[command(flatten)]
+        options: vettalon::mcp_verify::RunOptions,
+        /// Write an unsigned record bundle to a new directory or .zip file.
+        #[arg(long)]
+        bundle_out: Option<PathBuf>,
+        /// Write the exact identity-bound settings bytes to a new JSON file.
+        #[arg(long)]
+        settings_out: Option<PathBuf>,
+        /// Write a SARIF 2.1.0 overview to a new file.
+        #[arg(long)]
+        sarif_out: Option<PathBuf>,
+    },
+    /// Snapshot local disclosure policy and check scratch directory isolation.
+    CheckScope {
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        scratch: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum VerificationAction {
+    /// Check local prerequisites for an authorized MCP assessment.
+    Mcp {
+        #[command(subcommand)]
+        action: McpVerificationAction,
+    },
     /// Evaluate saved audit evidence offline.
     Gate(verification_gate_cli::Args),
     /// Re-derive and validate a verification event; stored verdicts are never trusted.
@@ -4484,13 +4520,34 @@ async fn cmd_receipt(action: ReceiptAction) -> i32 {
                 }
             }
         }
-        ReceiptAction::VerifyPackage { path, key, pq_pub } => {
-            match vettalon::audit::retest_package::verify::verify_package_with_pq(
+        ReceiptAction::VerifyPackage {
+            path,
+            key,
+            pq_pub,
+            public_key,
+            disclosure_draft,
+        } => {
+            use vettalon::audit::retest_package::{
+                mcp_receipt,
+                verify::{self, PackageVerification},
+            };
+            match verify::verify_by_schema(
                 &path,
                 key.as_deref(),
                 pq_pub.as_deref(),
+                public_key.as_deref(),
             ) {
-                Ok(result) => {
+                Ok(PackageVerification::Mcp(result)) => {
+                    if let Some(path) = disclosure_draft
+                        && let Err(error) = mcp_receipt::write_disclosure_draft(&result, &path)
+                    {
+                        eprintln!("[vettalon] disclosure draft: {error}");
+                        return 2;
+                    }
+                    println!("{}", serde_json::json!(result));
+                    0
+                }
+                Ok(PackageVerification::Retest(result)) => {
                     println!("package sha256:{}: {}", result.package_id, result.checked);
                     result.exit_code
                 }
@@ -4614,6 +4671,7 @@ fn cmd_verification(action: VerificationAction) -> i32 {
 
     let result: Result<i32, String> = (|| match action {
         VerificationAction::Gate(_) => unreachable!("gate handled before registry dispatch"),
+        VerificationAction::Mcp { .. } => unreachable!("MCP handled before registry dispatch"),
         VerificationAction::Validate { event } => {
             let event: audit::verification::VerificationEvent =
                 read_verification_json(&event, "verification event")?;
@@ -4886,6 +4944,60 @@ async fn main() -> ExitCode {
         Command::Verification {
             action: VerificationAction::Gate(args),
         } => verification_gate_cli::run(args).await,
+        Command::Verification {
+            action:
+                VerificationAction::Mcp {
+                    action: McpVerificationAction::CheckScope { target, scratch },
+                },
+        } => {
+            eprintln!("[vettalon] MCP assessment is for authorized local defensive use only.");
+            match vettalon::mcp_verify::check_scope(&target, &scratch, chrono::Utc::now()).await {
+                Ok(result) => {
+                    println!("{}", serde_json::json!(result));
+                    0
+                }
+                Err(error) => {
+                    eprintln!("[vettalon] MCP scope: {error}");
+                    2
+                }
+            }
+        }
+        Command::Verification {
+            action:
+                VerificationAction::Mcp {
+                    action:
+                        McpVerificationAction::Run {
+                            options,
+                            bundle_out,
+                            settings_out,
+                            sarif_out,
+                        },
+                },
+        } => {
+            eprintln!("[vettalon] MCP assessment is for authorized local defensive use only.");
+            let result = async {
+                let run = vettalon::mcp_verify::run(&options).await?;
+                println!("{}", serde_json::json!(&run.report));
+                if let Some(path) = settings_out {
+                    vettalon::remediation::preflight_new_output(&path)?
+                        .write_atomic(run.effective_settings())?;
+                }
+                if let Some(path) = sarif_out {
+                    let bytes = serde_json::to_vec_pretty(&run.report.sarif())
+                        .map_err(|_| "cannot serialize MCP SARIF")?;
+                    vettalon::remediation::preflight_new_output(&path)?.write_atomic(&bytes)?;
+                }
+                if let Some(path) = bundle_out {
+                    run.write_bundle(&path, &options, chrono::Utc::now())?;
+                }
+                Ok::<_, String>(run.report.exit_code())
+            }
+            .await;
+            result.unwrap_or_else(|error| {
+                eprintln!("[vettalon] MCP assessment: {error}");
+                2
+            })
+        }
         Command::Verification { action } => cmd_verification(action),
         Command::Evidence {
             action:

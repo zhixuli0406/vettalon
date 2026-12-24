@@ -66,7 +66,7 @@ pub use fix_diff::SUGGESTED_FIX_MAX_BYTES;
 pub mod funnel;
 pub mod gate;
 pub(crate) mod injection;
-mod intake;
+pub(crate) mod intake;
 mod java_crypto;
 mod java_crypto_bc;
 mod java_lex;
@@ -102,7 +102,11 @@ pub mod sarif_input;
 mod scanners;
 mod since_last;
 mod src_io;
-pub(crate) use scanners::{AttestationEnv, TrustedExecutable, run_attestation_subprocess};
+#[cfg(test)]
+pub(crate) use scanners::git_test_command;
+pub(crate) use scanners::{
+    AttestationEnv, TrustedExecutable, run_attestation_subprocess, run_bounded_subprocess_bytes,
+};
 /// Bounded subprocess capture and owned-process cleanup, shared with local renderers.
 /// Unix owns a private process group with an unreaped leader; this does not contain
 /// processes that escape via setsid. Windows uses a kill-on-close Job Object, whose

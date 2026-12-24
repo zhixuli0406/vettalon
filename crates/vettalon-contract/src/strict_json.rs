@@ -67,14 +67,35 @@ pub fn parse_strict_with_limit<T: DeserializeOwned>(
     raw: &str,
     max_bytes: usize,
 ) -> Result<T, Violation> {
+    check_size(raw, max_bytes)?;
+    parse_value(strip_outer_fence(raw))
+}
+
+/// Parse a bounded wire or artifact JSON value without normalizing its bytes.
+/// The JSON decoder accepts only RFC JSON whitespace around the value.
+pub fn parse_raw_with_limit<T: DeserializeOwned>(
+    raw: &str,
+    max_bytes: usize,
+) -> Result<T, Violation> {
+    check_size(raw, max_bytes)?;
+    parse_value(raw)
+}
+
+fn check_size(raw: &str, max_bytes: usize) -> Result<(), Violation> {
     if raw.len() > max_bytes {
         return Err(Violation::TooLarge {
             bytes: raw.len(),
             limit: max_bytes,
         });
     }
-    let body = strip_outer_fence(raw);
-    if body.is_empty() {
+    Ok(())
+}
+
+fn parse_value<T: DeserializeOwned>(body: &str) -> Result<T, Violation> {
+    if body
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    {
         return Err(Violation::Empty);
     }
     let mut de = serde_json::Deserializer::from_str(body);
@@ -129,6 +150,25 @@ mod tests {
         Reply {
             verdict: "pass".into(),
             score: 3,
+        }
+    }
+
+    #[test]
+    fn raw_json_refuses_fences_non_json_whitespace_and_trailing_bytes() {
+        assert!(
+            parse_raw_with_limit::<Reply>(" \r\n\t{\"verdict\":\"pass\",\"score\":3}\n", 128)
+                .is_ok()
+        );
+        for input in [
+            " \u{00a0}{\"verdict\":\"pass\",\"score\":3}",
+            "{\"verdict\":\"pass\",\"score\":3}\u{00a0}",
+            "```json\n{\"verdict\":\"pass\",\"score\":3}\n```",
+            "{\"verdict\":\"pass\",\"score\":3}\0",
+        ] {
+            assert!(
+                parse_raw_with_limit::<Reply>(input, 128).is_err(),
+                "{input:?}"
+            );
         }
     }
 

@@ -309,6 +309,22 @@ Vettalon 的 `tc-rules-5` 共 35 條規則，涵蓋自動執行的 hook 與任�
 
 送出前須留下獨立人工覆核、對應目標與來源識別的沙盒重現紀錄，核對維護者／管道現行政策，再取得明確核准。可產生草稿不代表上述條件已成立。日期僅供協調檢查；保留的 90／60 天計算不是已核實的平台政策，也不授權公開。公開須另行核准，vettalon 不會替你送出任何東西。
 
+### 離線 MCP 評估紀錄
+
+Vettalon 0.14.0 可用 `vettalon verification mcp run` 在斷網 Docker 容器內，驗測已獲授權的本機 Python MCP 服務。啟動前會比對本機映像 ID 與 OCI 映像設定檔的摘要。
+
+```sh
+vettalon verification mcp run --target ./server.py --image-config ./image-config.json \
+  --repo-id example/server --transport stdio --bundle-out ./assessment.zip \
+  --settings-out ./assessment-settings.json --sarif-out ./assessment.sarif
+```
+
+`stdio` 檢查 UTF-8、換行分隔的 JSON-RPC 2.0 訊息及回應 ID。使用 `--transport loopback-http` 時，Python 服務須接受埠號參數並在容器內的 `127.0.0.1` 提供 `/mcp`。驗測會拒絕轉址，並檢查無效 Origin 是否收到 HTTP 403。CLI 僅執行初始化及 `tools/list`，容器清理獲確認後才寫出未簽章收據。
+
+`vettalon verification mcp check-scope --target <目錄> --scratch <目錄>` 可保存本機揭露政策摘要並檢查暫存隔離。使用 `vettalon receipt verify-package <收據包> --public-key <spki.pem>` 離線驗章。
+
+`vettalon verification mcp run` 在所有必檢防禦項目通過時回傳退出碼 0。遇到不合規、未完成或錯誤時回傳 2。`vettalon receipt verify-package` 回傳 0 表示指定的完整性或簽章驗證通過，評估結果仍須查閱收據的 `observations`。請遵循[授權使用政策](docs/DUAL-USE-POLICY.md)。
+
 ### 政策門檻（`--gate`）
 
 `--fail-on` 只看嚴重度。`--gate` 是條件式門檻，可以疊好幾條，任一條成立就算不通過，結果寫進報告的 `summary.policy`：
@@ -324,7 +340,7 @@ Vettalon 的 `tc-rules-5` 共 35 條規則，涵蓋自動執行的 hook 與任�
 
 用 `vettalon verification gate --report audit.json --receipts receipts --format json` 離線裁決已存證據。掃描可搭配 `--gate verified-only:high` 與 `--gate-receipts`。證據要求與退出碼見 [Verified-Only CI gate](docs/VERIFICATION-GATE.md)。
 
-Vettalon 0.13.0 支援透過 [vettalon.policy.toml](docs/POLICY.md) 設定有版本的儲存庫政策。
+Vettalon 支援透過 [vettalon.policy.toml](docs/POLICY.md) 設定有版本的儲存庫政策。
 
 ### 結束碼
 
