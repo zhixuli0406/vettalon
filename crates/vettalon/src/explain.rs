@@ -53,6 +53,7 @@ pub const PAGES: &[Page] = &[
     page!("injection_uncrosschecked"),
     page!("intake"),
     page!("interrupted"),
+    page!("legacy_incomplete_reason_unrecorded"),
     page!("llm_failed"),
     page!("maintainer_confirmed"),
     page!("max_modules"),

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 
-use tokio::process::Command;
+use crate::sandbox::docker_command;
 
 use super::{docker, docker_bin};
 use crate::audit::{
@@ -192,7 +192,7 @@ fn build_args(tag: &str, base: Option<&str>, dir: &Path) -> Vec<String> {
 
 /// A long-running docker command (build, pull) with its output shown.
 async fn docker_visible(docker_bin: &str, args: &[String]) -> Result<(), String> {
-    let status = Command::new(docker_bin)
+    let status = docker_command(docker_bin)
         .args(args)
         .stdin(Stdio::null())
         .status()

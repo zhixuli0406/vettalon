@@ -95,6 +95,7 @@ pub fn compile_ir(input: &CompileInput) -> Result<VerificationIr, &'static str> 
         ],
         capabilities,
         binding: BindingManifest {
+            repo_commit: None,
             runtime: input.runtime.clone(),
             finding_id: input.finding_id.clone(),
             source_sha256: input.source_sha256.clone(),
@@ -110,6 +111,7 @@ pub fn compile_ir(input: &CompileInput) -> Result<VerificationIr, &'static str> 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostObservations {
+    pub sandbox_limits: Option<vettalon_contract::verification::SandboxLimits>,
     pub backend_kind: BackendKind,
     pub backend_identity: String,
     pub platform: String,
@@ -128,6 +130,7 @@ pub struct HostObservations {
 impl HostObservations {
     pub fn into_envelope(self, ir: &VerificationIr) -> Result<ExecutionEnvelope, &'static str> {
         let envelope = ExecutionEnvelope {
+            sandbox_limits: self.sandbox_limits,
             schema: EXECUTION_ENVELOPE_SCHEMA.into(),
             verification_ir_sha256: ir
                 .identity_sha256()

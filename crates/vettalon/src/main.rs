@@ -79,9 +79,12 @@ struct ScanArgs {
     /// Policy gate condition (repeatable); exit 1 when any fails. Example:
     /// "severity>=critical status=confirmed,needs_human cross_family count>0".
     /// Tokens: severity>=LEVEL, status=candidate|confirmed|needs_human,...,
-    /// cross_family, count>N | count>=N.
+    /// cross_family, count>N | count>=N. Also accepts verified-only[:severity].
     #[arg(long = "gate", value_name = "CONDITION")]
     gates: Vec<String>,
+    /// Existing local evidence receipts for a verified-only gate.
+    #[arg(long = "gate-receipts", value_name = "PATH")]
+    gate_receipts: Vec<PathBuf>,
     /// Also count needs_human findings toward --fail-on.
     #[arg(long)]
     fail_on_needs_human: bool,
@@ -817,6 +820,8 @@ enum VerificationRegistryAction {
 
 #[derive(Subcommand)]
 enum VerificationAction {
+    /// Evaluate saved audit evidence offline.
+    Gate(verification_gate_cli::Args),
     /// Re-derive and validate a verification event; stored verdicts are never trusted.
     Validate {
         #[arg(long)]
@@ -1758,6 +1763,7 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
         cyclonedx,
         fail_on,
         gates,
+        gate_receipts,
         fail_on_needs_human,
         allow_incomplete,
         poc,
@@ -1822,14 +1828,43 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
             return 2;
         }
     };
-    let gates = match audit::gate::parse_all(&gates) {
+    let mut verified_severity = None;
+    let mut expressions = Vec::new();
+    for expression in gates {
+        match audit::verified_gate::scan_severity(&expression) {
+            Ok(Some(severity)) => {
+                verified_severity = Some(
+                    verified_severity.map_or(severity, |prior: audit::schema::Severity| {
+                        prior.min(severity)
+                    }),
+                );
+            }
+            Ok(None) => expressions.push(expression),
+            Err(error) => {
+                eprintln!("[vettalon] {error}");
+                return 2;
+            }
+        }
+    }
+    if verified_severity.is_none() && !gate_receipts.is_empty() {
+        eprintln!("[vettalon] --gate-receipts requires --gate verified-only");
+        return 2;
+    }
+    let gates = match audit::gate::parse_all(&expressions) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("[vettalon] {e}");
             return 2;
         }
     };
-    let fail_on = fail_on.unwrap_or_else(|| if gates.is_empty() { "high" } else { "none" }.into());
+    let fail_on = fail_on.unwrap_or_else(|| {
+        if gates.is_empty() && verified_severity.is_none() {
+            "high"
+        } else {
+            "none"
+        }
+        .into()
+    });
     // Same parser the pipeline uses (case-insensitive), so `--profile Deep`
     // loads the roster too; a bad value is reported by the pipeline (exit 2).
     let deep = profile.parse::<ProfileMode>() == Ok(ProfileMode::Deep);
@@ -2077,7 +2112,14 @@ async fn cmd_scan(args: ScanArgs) -> i32 {
         poc_models,
         roster,
     };
-    audit::cmd_scan_with(&home_dir(), opts, allow_incomplete).await
+    audit::cmd_scan_with_verified_gate(
+        &home_dir(),
+        opts,
+        allow_incomplete,
+        verified_severity,
+        &gate_receipts,
+    )
+    .await
 }
 
 struct DiscloseCmd {
@@ -3287,6 +3329,7 @@ mod verification_cli_tests {
         VerificationEvent::from_host_observations(
             ir,
             HostObservations {
+                sandbox_limits: None,
                 backend_kind: BackendKind::Docker,
                 backend_identity: format!("sha256:{}", hash('e')),
                 platform: "linux/arm64".into(),
@@ -4450,6 +4493,8 @@ fn verification_store(path: &Path) -> Result<audit::verification::RegistryStore,
         .map_err(|reason| format!("cannot open registry {}: {reason}", path.display()))
 }
 
+mod verification_gate_cli;
+
 fn cmd_verification(action: VerificationAction) -> i32 {
     use vettalon_contract::verification::{
         AccessPurpose, EvaluationCase, ExecutionEnvelope, ReplayComparison, VerificationIr,
@@ -4457,6 +4502,7 @@ fn cmd_verification(action: VerificationAction) -> i32 {
     };
 
     let result: Result<i32, String> = (|| match action {
+        VerificationAction::Gate(_) => unreachable!("gate handled before registry dispatch"),
         VerificationAction::Validate { event } => {
             let event: audit::verification::VerificationEvent =
                 read_verification_json(&event, "verification event")?;
@@ -4726,6 +4772,9 @@ async fn main() -> ExitCode {
             action: FixAction::Check(args),
         } => cmd_fix_check(args).await,
         Command::Receipt { action } => cmd_receipt(action).await,
+        Command::Verification {
+            action: VerificationAction::Gate(args),
+        } => verification_gate_cli::run(args).await,
         Command::Verification { action } => cmd_verification(action),
         Command::Evidence {
             action:

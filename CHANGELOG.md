@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
+### Added
+
+- Add the offline Verified-Only gate for saved reports and local receipts. Scan policies and SARIF exports can show verified findings, maintainer confirmations and the outstanding evidence denominator.
+
+### Security
+
+- Limit inherited Docker CLI environment variables and record configured target sandbox limits and cleanup status in new receipts.
+
 ## [0.11.0] - 2026-12-23
 
 ### Added

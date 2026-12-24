@@ -58,6 +58,7 @@ fn compiler_maps_supported_cwes_to_effects_and_stable_controls() {
 fn envelope_builder_derives_only_from_host_observations() {
     let ir = compile_ir(&input()).unwrap();
     let observations = HostObservations {
+        sandbox_limits: None,
         backend_kind: BackendKind::Docker,
         backend_identity: format!("sha256:{}", hash('e')),
         platform: "linux/arm64".into(),
@@ -267,6 +268,7 @@ fn foundry_promotes_only_stable_events_and_registry_round_trips_cells() {
     let event = VerificationEvent::from_host_observations(
         ir,
         HostObservations {
+            sandbox_limits: None,
             backend_kind: BackendKind::Docker,
             backend_identity: format!("sha256:{}", hash('e')),
             platform: "linux/arm64".into(),

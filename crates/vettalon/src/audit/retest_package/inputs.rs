@@ -1069,19 +1069,27 @@ pub(crate) fn check_inputs(raw: RawInputs) -> Result<PackageInputs, PackageRefus
 
     let mut sources: Vec<Source> = extracted
         .iter()
-        .map(|ex| Source {
-            kind: match ex.kind {
-                ReceiptKind::Retest => SourceKind::Retest,
-                ReceiptKind::Reproduce => SourceKind::Reproduce,
-                ReceiptKind::FixCheck => SourceKind::FixCheck,
-            },
-            name: ex.name.clone(),
-            path: ex.path.clone(),
-            sha256: ex.sha256.clone(),
-            bytes: ex.raw.as_bytes().to_vec(),
-            covers: None,
+        .map(|ex| {
+            Ok(Source {
+                kind: match ex.kind {
+                    ReceiptKind::Retest => SourceKind::Retest,
+                    ReceiptKind::Reproduce => SourceKind::Reproduce,
+                    ReceiptKind::FixCheck => SourceKind::FixCheck,
+                    ReceiptKind::VerificationEvent => {
+                        return Err(refuse(
+                            RECEIPT_KIND_MISMATCH,
+                            "verification events are not retest package inputs",
+                        ));
+                    }
+                },
+                name: ex.name.clone(),
+                path: ex.path.clone(),
+                sha256: ex.sha256.clone(),
+                bytes: ex.raw.as_bytes().to_vec(),
+                covers: None,
+            })
         })
-        .collect();
+        .collect::<Result<_, PackageRefusal>>()?;
 
     if let Some(targets) = &raw.targets {
         apply_plans(targets, &mut rows)?;

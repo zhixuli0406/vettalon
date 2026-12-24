@@ -47,6 +47,7 @@ pub enum ReceiptKind {
     Reproduce,
     FixCheck,
     Retest,
+    VerificationEvent,
 }
 
 impl ReceiptKind {
@@ -55,6 +56,7 @@ impl ReceiptKind {
             Self::Reproduce => "reproduce",
             Self::FixCheck => "fix_check",
             Self::Retest => "retest",
+            Self::VerificationEvent => "verification_event",
         }
     }
 
@@ -63,6 +65,9 @@ impl ReceiptKind {
             Self::Reproduce => PREDICATE_TYPE_REPRODUCE,
             Self::FixCheck => PREDICATE_TYPE_FIX_CHECK,
             Self::Retest => PREDICATE_TYPE_RETEST,
+            Self::VerificationEvent => {
+                "https://vettalon.dudustudio.monster/attestation/verification-event/v1"
+            }
         }
     }
 }
@@ -77,6 +82,22 @@ pub struct ExtractedReceipt {
 /// Detect the receipt kind and extract its predicate. Unknown or
 /// inconsistent receipts are refused.
 pub fn extract(raw: &str) -> Result<ExtractedReceipt, String> {
+    if let Ok(event) = serde_json::from_str::<crate::audit::verification::VerificationEvent>(raw) {
+        event.validate().map_err(str::to_owned)?;
+        let kind = ReceiptKind::VerificationEvent;
+        let mut predicate = header(kind);
+        put(
+            &mut predicate,
+            "verification_ir_sha256",
+            &event.envelope.verification_ir_sha256,
+        )?;
+        put(&mut predicate, "finding_id", &event.ir.binding.finding_id)?;
+        put(&mut predicate, "verdict", &event.decision.verdict)?;
+        return Ok(ExtractedReceipt {
+            kind,
+            predicate: Value::Object(predicate),
+        });
+    }
     let reproduce = serde_json::from_str::<TargetPocReceipt>(raw);
     let fix_check = parse_fix_check(raw);
     let retest = serde_json::from_str::<RetestReport>(raw);
@@ -94,7 +115,7 @@ pub fn extract(raw: &str) -> Result<ExtractedReceipt, String> {
             predicate: retest_predicate(&report)?,
         }),
         (Err(reproduce), Err(fix_check), Err(retest)) => Err(format!(
-            "not a Vettalon reproduce, fix check or retest receipt; only those are signed \
+            "not a Vettalon reproduce, fix check, retest or verification event receipt \
              (as reproduce: {reproduce}; as fix check: {fix_check}; as retest: {retest})"
         )),
         _ => Err("the receipt matches more than one receipt type".into()),

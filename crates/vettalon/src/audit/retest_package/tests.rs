@@ -96,6 +96,7 @@ fn add_event_for_finding(receipt: &mut Value, cwe: &str, finding_id: &str) {
     let event = VerificationEvent::from_host_observations(
         ir,
         HostObservations {
+            sandbox_limits: None,
             backend_kind: BackendKind::Docker,
             backend_identity: format!("sha256:{}", "e".repeat(64)),
             platform: "linux/arm64".into(),

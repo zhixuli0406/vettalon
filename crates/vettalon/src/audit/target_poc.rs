@@ -869,6 +869,8 @@ pub struct TargetPocPhase {
 #[serde(deny_unknown_fields)]
 pub struct TargetPocReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_limits: Option<vettalon_contract::verification::SandboxLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<NodeRuntime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_sha256: Option<String>,
@@ -1198,11 +1200,12 @@ impl TargetPocReceipt {
             class = Some(event_class);
             // Standalone receipts have no independent finding ID or source line.
             // Finding-aware callers additionally bind those fields below.
-            let canonical = self.canonical_ir(
+            let mut canonical = self.canonical_ir(
                 event_class,
                 &event.ir.binding.finding_id,
                 event.ir.subject.line,
             )?;
+            canonical.binding.repo_commit = event.ir.binding.repo_commit.clone();
             if event.ir != canonical {
                 return Err("receipt and verification event identities disagree".into());
             }
@@ -1389,6 +1392,7 @@ impl TargetPocReceipt {
 
     fn inconclusive(call: &TargetCall, reason: &str) -> Self {
         Self {
+            sandbox_limits: None,
             runtime: None,
             harness_sha256: None,
             version: if call.runtime() == Ok(Runtime::Node) {
@@ -1448,6 +1452,9 @@ impl TargetPocReceipt {
 #[async_trait::async_trait]
 pub trait TargetSandbox: Send + Sync {
     fn image_id(&self) -> &str;
+    fn limits(&self) -> Option<vettalon_contract::verification::SandboxLimits> {
+        None
+    }
     async fn prepare_node(&self, _tree: &Path) -> Result<Arc<NodeExecution>, &'static str> {
         Err("node_runtime_unavailable")
     }
@@ -1510,6 +1517,9 @@ pub(crate) async fn docker_target_sandbox(
 
 #[async_trait::async_trait]
 impl TargetSandbox for DockerTargetSandbox {
+    fn limits(&self) -> Option<vettalon_contract::verification::SandboxLimits> {
+        Some(crate::sandbox::target_limits(false, POC_TIMEOUT))
+    }
     async fn prepare_node(&self, tree: &Path) -> Result<Arc<NodeExecution>, &'static str> {
         self.node_session
             .prepare(tree, &self.sandbox, self.node_options.fixture.clone())
@@ -2080,6 +2090,7 @@ async fn phases<S: TargetSandbox>(
     node: &mut Option<Arc<NodeExecution>>,
 ) -> TargetPocReceipt {
     let mut receipt = TargetPocReceipt::inconclusive(call, "target_poc_incomplete");
+    receipt.sandbox_limits = sandbox.limits();
     if let Err(reason) = call.validate() {
         receipt.reason = Some(reason.into());
         return receipt;
@@ -2415,6 +2426,10 @@ fn attach_verification_event(
         CleanupState::Unknown
     };
     let observations = HostObservations {
+        sandbox_limits: receipt.sandbox_limits.as_mut().map(|limits| {
+            limits.cleanup_verified = cleanup == CleanupState::Confirmed;
+            limits.clone()
+        }),
         backend_kind: BackendKind::Docker,
         backend_identity: image_id,
         platform: "linux/container".into(),

@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::sandbox::{docker_command, docker_std_command};
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use super::cli::{CliSpec, OutputMode, PromptVia};
 use super::{LlmCaller, LlmError};
@@ -170,7 +170,7 @@ pub fn prepare_home(root: &Path, auth_files: &[(PathBuf, String)]) -> Result<Pat
 async fn docker(docker_bin: &str, args: &[&str]) -> Result<std::process::Output, String> {
     tokio::time::timeout(
         DOCKER_CALL_LIMIT,
-        Command::new(docker_bin)
+        docker_command(docker_bin)
             .args(args)
             .stdin(Stdio::null())
             .output(),
@@ -461,7 +461,7 @@ impl Drop for AgentContainerGuard {
         if !self.armed {
             return;
         }
-        let mut command = std::process::Command::new(&self.docker_bin);
+        let mut command = docker_std_command(&self.docker_bin);
         command
             .args(["rm", "-f", &self.name])
             .stdin(Stdio::null())
@@ -512,7 +512,7 @@ impl LlmCaller for ContainerCliCaller {
         let name = format!("vettalon-agent-{}", uuid::Uuid::new_v4().simple());
         let argv = docker_argv(&name, &self.container.image, &home, &self.spec);
 
-        let mut child = Command::new(&docker_bin)
+        let mut child = docker_command(&docker_bin)
             .args(&argv)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

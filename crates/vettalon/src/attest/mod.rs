@@ -274,6 +274,80 @@ pub async fn verify_receipt(
     verify_receipt_hybrid(receipt, key, bundle, None).await
 }
 
+pub(crate) fn prepare_gate_key(key: &Path) -> Result<tempfile::NamedTempFile, String> {
+    use std::io::Write;
+    let path = PathBuf::from(key_argument(key, "public key")?);
+    let pem = read_regular_capped(&path, 16 * 1024, "public key")?;
+    let mut lines = pem.trim().lines();
+    if lines.next() != Some("-----BEGIN PUBLIC KEY-----")
+        || lines.next_back() != Some("-----END PUBLIC KEY-----")
+    {
+        return Err("invalid public key: expected a PEM public key".into());
+    }
+    let encoded: String = lines.map(str::trim).collect();
+    let der = statement::decode_base64_strict(&encoded)
+        .ok_or("invalid public key: malformed PEM body")?;
+    let spki = spki::SubjectPublicKeyInfoRef::try_from(der.as_slice())
+        .map_err(|_| "invalid public key: malformed SubjectPublicKeyInfo")?;
+    if spki.subject_public_key.unused_bits() != 0 || spki.subject_public_key.raw_bytes().is_empty()
+    {
+        return Err("invalid public key: empty or unaligned SubjectPublicKeyInfo key".into());
+    }
+    let mut staged = tempfile::NamedTempFile::new()
+        .map_err(|error| format!("cannot stage public key: {error}"))?;
+    staged
+        .write_all(pem.as_bytes())
+        .map_err(|error| format!("cannot stage public key: {error}"))?;
+    Ok(staged)
+}
+
+pub(crate) async fn verify_gate_bytes(
+    original: &Path,
+    raw: &str,
+    key: &tempfile::NamedTempFile,
+    bundle: &str,
+) -> Result<bool, String> {
+    let Ok(extracted) = extract(raw) else {
+        return Ok(false);
+    };
+    if check_bundle(
+        bundle.as_bytes(),
+        raw.as_bytes(),
+        extracted.kind,
+        &extracted.predicate,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    let work = tempfile::tempdir().map_err(|error| format!("cannot stage receipt: {error}"))?;
+    let blob = work.path().join("receipt.json");
+    let bundle_path = work.path().join(BUNDLE_FILE);
+    write_private(&blob, raw.as_bytes())?;
+    write_private(&bundle_path, bundle.as_bytes())?;
+    let cosign = locate_cosign(None, work.path(), original, &[])
+        .await
+        .map_err(|error| AttestError::from(error).to_string())?;
+    let args = cosign::verify_args(
+        utf8(key.path(), "public key")?,
+        utf8(&bundle_path, "bundle")?,
+        extracted.kind.predicate_type(),
+        utf8(&blob, "receipt copy")?,
+    );
+    match cosign.run(&args, work.path()).await {
+        Ok(()) => Ok(true),
+        Err(CosignError::Rejected(error))
+            if error.contains("parsing public key")
+                || error.contains("loading public key")
+                || error.contains("invalid public key") =>
+        {
+            Err("invalid public key".into())
+        }
+        Err(CosignError::Rejected(_)) => Ok(false),
+        Err(CosignError::Unavailable(error)) => Err(error),
+    }
+}
+
 /// Require both cosign and ML-DSA when the caller supplies a public key and sidecar.
 /// There is deliberately no sidecar auto-discovery.
 pub async fn verify_receipt_hybrid(

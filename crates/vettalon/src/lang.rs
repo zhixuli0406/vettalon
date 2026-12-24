@@ -10,6 +10,7 @@
 //! at startup with [`detect`]; the Pro dashboard and desktop app call it
 //! whenever their UI language changes (Japanese maps to English).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,10 +34,8 @@ impl Lang {
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
-#[cfg(test)]
 thread_local! {
-    // Tests run in parallel; an override per thread keeps them independent.
-    static TEST_OVERRIDE: std::cell::Cell<Option<Lang>> = const { std::cell::Cell::new(None) };
+    static OVERRIDE: Cell<Option<Lang>> = const { Cell::new(None) };
 }
 
 /// Set the language for the rest of the process.
@@ -46,20 +45,26 @@ pub fn set(lang: Lang) {
 
 /// The language terminal text is rendered in.
 pub fn get() -> Lang {
-    #[cfg(test)]
-    if let Some(l) = TEST_OVERRIDE.with(|c| c.get()) {
+    if let Some(l) = OVERRIDE.with(Cell::get) {
         return l;
     }
     Lang::from_u8(CURRENT.load(Ordering::Relaxed))
 }
 
-/// Run `f` with `lang` on this thread only (tests).
-#[cfg(test)]
+/// Run a synchronous operation with a language override on the current thread.
 pub fn with<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
-    let prev = TEST_OVERRIDE.with(|c| c.replace(Some(lang)));
-    let out = f();
-    TEST_OVERRIDE.with(|c| c.set(prev));
-    out
+    struct Restore<'a>(&'a Cell<Option<Lang>>, Option<Lang>);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    OVERRIDE.with(|slot| {
+        let _restore = Restore(slot, slot.replace(Some(lang)));
+        f()
+    })
 }
 
 /// Parse a `--lang` value or a locale string (`en`, `zh-TW`, `zh_TW.UTF-8`).

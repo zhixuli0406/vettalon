@@ -87,3 +87,86 @@ version 4.20 (2026-04-30, https://cwe.mitre.org/data/xml/cwec_v4.20.xml.zip)
 by scripts/standards/gen_cwe_usage.py. CWE is a trademark of The MITRE
 Corporation; the CWE List is used under its Terms of Use
 (https://cwe.mitre.org/about/termsofuse.html).
+
+------------------------------------------------------------------------
+Data notice: npm popularity
+
+crates/vettalon/src/hunt/data/top-npm.txt is a package-name ranking derived
+from wooorm/npm-high-impact, lib/top-download.js, commit
+9e29478332833af97b0e96801a5187cfd3c28382
+(https://github.com/wooorm/npm-high-impact/tree/9e29478332833af97b0e96801a5187cfd3c28382).
+The upstream MIT License follows.
+
+(The MIT License)
+
+Copyright (c) Titus Wormer <tituswormer@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+'Software'), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------
+Data notice: PyPI and crates.io popularity
+
+crates/vettalon/src/hunt/data/top-pypi.txt ranks package names by aggregate
+downloads from ClickHouse ClickPy's pypi.pypi_downloads_per_day, covering
+2026-09-19 through 2026-10-18 and fetched 2026-10-20. ClickPy imports the
+PyPI public BigQuery download statistics. PyPI publishes those data under
+Creative Commons Attribution 4.0 International. The snapshot retains
+package names in rank order.
+Source and methodology: https://github.com/ClickHouse/clickpy
+PyPI dataset terms: https://docs.pypi.org/api/bigquery/
+License: https://creativecommons.org/licenses/by/4.0/
+
+crates/vettalon/src/hunt/data/top-crates.txt records names ranked by all-time
+downloads from the crates.io API (/api/v1/crates?sort=downloads, fetched
+2026-10-20). The crates.io Data Access Policy describes registry access.
+The snapshot contains package names and ranking only. Each published crate
+has its own license. The MIT and Apache-2.0 licenses of the registry
+software apply to that software.
+Data Access Policy: https://crates.io/data-access
+Registry software: https://github.com/rust-lang/crates.io#license
+
+------------------------------------------------------------------------
+Data notice: malicious package advisories
+
+The mal-index command builds a local index from MAL-* records in the OSV
+per-ecosystem exports at https://osv-vulnerabilities.storage.googleapis.com/.
+The MAL-* records and the derived replay fixture are sourced from
+ossf/malicious-packages, licensed under the Apache License, Version 2.0.
+Source: https://github.com/ossf/malicious-packages
+License: https://github.com/ossf/malicious-packages/blob/main/LICENSE
+
+------------------------------------------------------------------------
+Data notice: runtime module names
+
+crates/vettalon/src/deps_check/node-builtins.txt lists Node.js v24
+module.builtinModules names and historical unprefixed compatibility names.
+The primary Node.js license is MIT, copyright Node.js contributors, with
+additional notices listed in the upstream LICENSE. The file contains
+module names alone.
+Source API: https://nodejs.org/docs/latest-v24.x/api/module.html#modulebuiltinmodules
+License: https://github.com/nodejs/node/blob/v24.x/LICENSE
+
+crates/vettalon/src/deps_check/python-stdlib.txt combines CPython 3.10
+through 3.13 sys.stdlib_module_names with legacy 3.8 and 3.9 names. The
+Python Software Foundation License Version 2 and the accompanying
+historical notices govern the upstream Python distribution. The file
+contains module names alone.
+Source API: https://docs.python.org/3.13/library/sys.html#sys.stdlib_module_names
+License: https://docs.python.org/3.13/license.html

@@ -488,6 +488,7 @@ fn incomplete_reason(r: vettalon_contract::coverage::IncompleteReason) -> &'stat
             "單次掃描的修補檢查次數上限已到，後面的修補建議沒有檢查",
             "the per-scan fix-check cap was reached, so later suggested fixes were not checked",
         ),
+        R::LegacyIncompleteReasonUnrecorded => "the legacy report did not record the cause",
     }
 }
 

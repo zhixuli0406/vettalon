@@ -339,6 +339,8 @@ Before sending, document independent human review and sandbox reproduction tied 
 
 With `--gate` and no `--fail-on`, `--fail-on` is treated as `none`; with both, failing either one fails the run. Human verdicts added to the report later recompute the gate result. `summary.policy` only proves that the result is consistent with the conditions stored in the report, not that those conditions weren't changed; the exit code at scan time is what counts.
 
+Use `vettalon verification gate --report audit.json --receipts receipts --format json` to check saved evidence offline. For scans, use `--gate verified-only:high` with `--gate-receipts`. See the [Verified-Only CI gate](docs/VERIFICATION-GATE.md) for evidence requirements and exit codes.
+
 ### Exit codes
 
 `vettalon scan`:

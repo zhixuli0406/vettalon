@@ -38,6 +38,7 @@ SARIF result properties include `vettalon.explain_uri`, an object mapping each c
 | [injection_uncrosschecked](injection_uncrosschecked.md) | Text aimed at the AI reviewer was found and only one model family reviewed it |
 | [intake](intake.md) | One pasted vulnerability report checked as a single claim |
 | [interrupted](interrupted.md) | The run was recorded as interrupted |
+| [legacy_incomplete_reason_unrecorded](legacy_incomplete_reason_unrecorded.md) | A legacy report did not record why the run was incomplete |
 | [llm_failed](llm_failed.md) | The model call for this module failed |
 | [maintainer_confirmed](maintainer_confirmed.md) | A person confirmed this finding |
 | [max_modules](max_modules.md) | The module was ranked below the module limit |

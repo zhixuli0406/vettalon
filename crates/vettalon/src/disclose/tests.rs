@@ -1697,6 +1697,7 @@ fn receipt_for(
     outcome: crate::audit::target_poc::TargetPocOutcome,
 ) -> crate::audit::target_poc::TargetPocReceipt {
     crate::audit::target_poc::TargetPocReceipt {
+        sandbox_limits: None,
         runtime: None,
         harness_sha256: None,
         version: 1,
