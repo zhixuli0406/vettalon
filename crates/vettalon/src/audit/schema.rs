@@ -1756,6 +1756,8 @@ pub struct SinceLast {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ast_slice: Option<super::ast_slice::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_tree_clean: Option<bool>,
@@ -2420,6 +2422,7 @@ mod tests {
     #[test]
     fn audit_report_round_trips_through_json() {
         let report = AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,

@@ -1,0 +1,194 @@
+[
+  {
+    "case": "be323a00fcb9",
+    "entry": "labels.mjs",
+    "line": 3,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "feb6a6aadf26",
+    "entry": "artwork.cts",
+    "line": 5,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "f5c0a7dee3bf",
+    "entry": "preview-map.js",
+    "line": 3,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "4c90869dac93",
+    "entry": "caption-entry.cjs",
+    "line": 3,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "883a55e193aa",
+    "entry": "appendix.ts",
+    "line": 8,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "586c94ed536a",
+    "entry": "index.cts",
+    "line": 3,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "86018411d1f2",
+    "entry": "status.cjs",
+    "line": 4,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "bc50666ed742",
+    "entry": "palette.ts",
+    "line": 3,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "46be1ddaee5f",
+    "entry": "poster.tsx",
+    "line": 3,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "4e3cdd0140af",
+    "entry": "restore.jsx",
+    "line": 7,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "474f243f80bb",
+    "entry": "members.ts",
+    "line": 9,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "7b74f63b5eaf",
+    "entry": "chapter.mjs",
+    "line": 3,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "1bde5b6873fb",
+    "entry": "tile-maps.ts",
+    "line": 3,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "69627bc2fabc",
+    "entry": "ribbon.tsx",
+    "line": 3,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "954f0d22843e",
+    "entry": "daily.cjs",
+    "line": 3,
+    "cwe": 77,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "848e2e2ea066",
+    "entry": "trail.cjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "13886964756d",
+    "entry": "collection.ts",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "70a2e5d8677f",
+    "entry": "register.cjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "5a02c93ecde1",
+    "entry": "board.mjs",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "e61a83bc313a",
+    "entry": "menu.jsx",
+    "line": 3,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "b49f98037b04",
+    "entry": "schedule.cjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "0b4d2ac8a035",
+    "entry": "calendar.ts",
+    "line": 4,
+    "cwe": 77,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "e6c686d8a746",
+    "entry": "checklist.mjs",
+    "line": 2,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "ac9c6f7fbe4c",
+    "entry": "worksheet.mts",
+    "line": 3,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": false
+  }
+]

@@ -53,6 +53,8 @@ fn read_report_with_sha256(path: &Path) -> Result<(AuditReport, String), &'stati
         return Err("report exceeds size cap");
     }
     let report = serde_json::from_slice(&raw).map_err(|_| "cannot parse report")?;
+    super::ast_slice::validate_or_reconcile_ast_slice(&report)
+        .map_err(|_| "invalid AST slice inventory")?;
     Ok((report, super::schema::sha256_hex(&raw)))
 }
 

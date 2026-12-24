@@ -4,6 +4,13 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.15.0]
+
+### Added
+
+- Add opt-in, bounded JS/TS AST slicing for existing findings with JSON and SARIF evidence and strict incomplete exits.
+- Check dependency licensing and source policy in CI.
+
 ## [0.14.0]
 
 ### Added

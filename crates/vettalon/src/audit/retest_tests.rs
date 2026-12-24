@@ -94,6 +94,7 @@ fn finding(id: &str, pinned: &str, differential: bool) -> Finding {
 
 fn report(repo: &Path, findings: Vec<Finding>) -> AuditReport {
     AuditReport {
+        ast_slice: None,
         repo_commit: Some("a".repeat(40)),
         repo_tree_clean: Some(true),
         since_last: None,

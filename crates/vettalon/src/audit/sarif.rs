@@ -109,6 +109,7 @@ fn result(f: &Finding, taxa: &[String]) -> Value {
         "level": level(f.severity),
         "message": { "text": f.title },
         "locations": location.into_iter().collect::<Vec<_>>(),
+        "fingerprints": { "vettalonFindingId/v1": f.id },
         "partialFingerprints": { "vettalonRootCause/v1": f.root_fingerprint },
         "properties": {
             "vettalon.status": status_str(f.status),
@@ -427,6 +428,9 @@ pub fn to_sarif_with_gate(report: &AuditReport, gate: &super::verified_gate::Gat
                     evidence["evidence_rejection"] = json!(reason);
                 }
                 output["properties"]["vettalon"] = evidence;
+                if let Some(evidence) = report.ast_slice.as_ref().and_then(|slice| slice.by_finding.get(&f.id)) {
+                    output["properties"]["vettalon_ast_slice"] = json!(evidence);
+                }
                 if let Some(class) = result_attack_class(report, f) {
                     output["properties"]["vettalon.attack_class"] = json!(class);
                 }
@@ -454,6 +458,9 @@ pub fn to_sarif_with_gate(report: &AuditReport, gate: &super::verified_gate::Gat
             }
         }]
     });
+    if let Some(slice) = &report.ast_slice {
+        out["runs"][0]["properties"]["vettalon"]["ast_slice"] = json!(slice.summary);
+    }
     if let Some(scope) = &report.scope {
         out["runs"][0]["properties"]["vettalon.scope"] = json!(scope);
     }
@@ -485,6 +492,38 @@ mod tests {
         FindingKind, GatePolicy, ProfileMode, ScanProfile, Summary, VerifierInfo,
     };
 
+    #[test]
+    fn ast_slice_sarif_preserves_gate_denominator() {
+        use crate::audit::ast_slice::{AstSliceLimits, analyze};
+        let root = tempfile::tempdir().unwrap();
+        let mut f = finding(Severity::High, FindingStatus::Candidate, Some(1));
+        f.file = "missing.js".into();
+        f.cwe = Some("CWE-78".into());
+        let mut report = report(vec![f]);
+        let before = to_sarif(&report);
+        report.ast_slice = Some(analyze(
+            root.path(),
+            &report.findings,
+            AstSliceLimits::default(),
+        ));
+        let after = to_sarif(&report);
+        let before = &before["runs"][0];
+        let after = &after["runs"][0];
+        let gate = &after["properties"]["vettalon"]["verification_gate"];
+        assert_eq!(&before["properties"]["vettalon"]["verification_gate"], gate);
+        let n = gate["total_active_findings"].as_u64().unwrap();
+        let v = gate["verified_backed_count"].as_u64().unwrap();
+        let u = gate["unverified_denominator"].as_u64().unwrap();
+        assert_eq!(n, v + u);
+        let counts = &after["properties"]["vettalon"]["ast_slice"];
+        assert_eq!(counts["total_units"], 1);
+        assert_eq!(counts["incomplete"], 1);
+        let item = &after["results"][0]["properties"]["vettalon_ast_slice"];
+        assert_eq!(item["evidence_kind"], "static_ast_evidence");
+        assert_eq!(item["status"], "incomplete");
+        assert_eq!(item["reason"], "io_error");
+    }
+
     fn finding(sev: Severity, status: FindingStatus, line: Option<u32>) -> Finding {
         let mut f = Finding::candidate(
             "semgrep",
@@ -503,6 +542,7 @@ mod tests {
 
     fn report(findings: Vec<Finding>) -> AuditReport {
         AuditReport {
+            ast_slice: None,
             repo_commit: None,
             repo_tree_clean: None,
             since_last: None,

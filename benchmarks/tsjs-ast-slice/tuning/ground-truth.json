@@ -1,0 +1,170 @@
+[
+  {
+    "case": "command-local-01",
+    "entry": "entry.js",
+    "line": 3,
+    "cwe": 78,
+    "positive": true
+  },
+  {
+    "case": "command-local-02",
+    "entry": "entry.mjs",
+    "line": 3,
+    "cwe": 78,
+    "positive": false
+  },
+  {
+    "case": "command-local-03",
+    "entry": "entry.ts",
+    "line": 3,
+    "cwe": 78,
+    "positive": true
+  },
+  {
+    "case": "command-local-04",
+    "entry": "entry.cjs",
+    "line": 3,
+    "cwe": 78,
+    "positive": false
+  },
+  {
+    "case": "command-local-05",
+    "entry": "entry.cts",
+    "line": 3,
+    "cwe": 78,
+    "positive": true
+  },
+  {
+    "case": "command-local-06",
+    "entry": "entry.tsx",
+    "line": 3,
+    "cwe": 78,
+    "positive": false
+  },
+  {
+    "case": "command-reference-01",
+    "entry": "entry.js",
+    "line": 3,
+    "cwe": 78,
+    "positive": true
+  },
+  {
+    "case": "command-reference-02",
+    "entry": "entry.mjs",
+    "line": 3,
+    "cwe": 78,
+    "positive": false
+  },
+  {
+    "case": "command-reference-03",
+    "entry": "entry.ts",
+    "line": 3,
+    "cwe": 78,
+    "positive": true
+  },
+  {
+    "case": "command-reference-04",
+    "entry": "entry.cjs",
+    "line": 3,
+    "cwe": 78,
+    "positive": false
+  },
+  {
+    "case": "command-reference-05",
+    "entry": "entry.cts",
+    "line": 3,
+    "cwe": 78,
+    "positive": true
+  },
+  {
+    "case": "command-reference-06",
+    "entry": "entry.tsx",
+    "line": 3,
+    "cwe": 78,
+    "positive": false
+  },
+  {
+    "case": "path-local-01",
+    "entry": "entry.js",
+    "line": 3,
+    "cwe": 22,
+    "positive": true
+  },
+  {
+    "case": "path-local-02",
+    "entry": "entry.mjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": false
+  },
+  {
+    "case": "path-local-03",
+    "entry": "entry.ts",
+    "line": 4,
+    "cwe": 22,
+    "positive": true
+  },
+  {
+    "case": "path-local-04",
+    "entry": "entry.cjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": false
+  },
+  {
+    "case": "path-local-05",
+    "entry": "entry.cts",
+    "line": 4,
+    "cwe": 22,
+    "positive": true
+  },
+  {
+    "case": "path-local-06",
+    "entry": "entry.tsx",
+    "line": 3,
+    "cwe": 22,
+    "positive": false
+  },
+  {
+    "case": "path-reference-01",
+    "entry": "entry.js",
+    "line": 3,
+    "cwe": 22,
+    "positive": true
+  },
+  {
+    "case": "path-reference-02",
+    "entry": "entry.mjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": false
+  },
+  {
+    "case": "path-reference-03",
+    "entry": "entry.ts",
+    "line": 3,
+    "cwe": 22,
+    "positive": true
+  },
+  {
+    "case": "path-reference-04",
+    "entry": "entry.cjs",
+    "line": 3,
+    "cwe": 22,
+    "positive": false
+  },
+  {
+    "case": "path-reference-05",
+    "entry": "entry.cts",
+    "line": 3,
+    "cwe": 22,
+    "positive": true
+  },
+  {
+    "case": "path-reference-06",
+    "entry": "entry.tsx",
+    "line": 3,
+    "cwe": 22,
+    "positive": false
+  }
+]
