@@ -295,9 +295,9 @@ pub fn preflight_new_output(path: &Path) -> Result<NewOutput, String> {
     {
         // Windows retains path-based checks and create_new. Parent replacement
         // between preflight and creation/cleanup is not prevented on Windows.
-        let mut cursor = PathBuf::new();
-        for component in _parent.components() {
-            cursor.push(component.as_os_str());
+        for cursor in
+            parent_inspection_ancestors(_parent.components().map(ParentPart::from), _parent)?
+        {
             let metadata = std::fs::symlink_metadata(&cursor)
                 .map_err(|e| format!("cannot inspect output parent {}: {e}", cursor.display()))?;
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -321,6 +321,75 @@ pub fn preflight_new_output(path: &Path) -> Result<NewOutput, String> {
             )),
         }
     }
+}
+
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentPart<'a> {
+    Prefix(&'a std::ffi::OsStr),
+    RootDir(&'a std::ffi::OsStr),
+    Other(&'a std::ffi::OsStr),
+}
+
+#[cfg(any(not(unix), test))]
+impl<'a> From<std::path::Component<'a>> for ParentPart<'a> {
+    fn from(component: std::path::Component<'a>) -> Self {
+        match component {
+            std::path::Component::Prefix(prefix) => Self::Prefix(prefix.as_os_str()),
+            std::path::Component::RootDir => Self::RootDir(component.as_os_str()),
+            other => Self::Other(other.as_os_str()),
+        }
+    }
+}
+
+/// Accumulate every inspectable ancestor directory for non-Unix preflight
+/// checks without inspecting a standalone Windows `Component::Prefix` (such as
+/// `\\?\D:`) before `Component::RootDir` (`\`) is joined. Any prefix not
+/// immediately followed by `Component::RootDir` (such as drive-relative
+/// `D:dir\file` or bare `\\?\D:`) is rejected fail-closed.
+#[cfg(any(not(unix), test))]
+pub(crate) fn parent_inspection_ancestors<'a, I>(
+    parts: I,
+    parent_display: &Path,
+) -> Result<Vec<PathBuf>, String>
+where
+    I: IntoIterator<Item = ParentPart<'a>>,
+{
+    let mut cursor = PathBuf::new();
+    let mut ancestors = Vec::new();
+    let mut parts = parts.into_iter();
+    while let Some(part) = parts.next() {
+        match part {
+            ParentPart::Prefix(prefix) => {
+                // On Windows, canonicalize() returns verbatim paths whose first
+                // component is Component::Prefix (e.g. `\\?\D:`). Inspecting
+                // that bare volume prefix before RootDir (`\`) fails with
+                // ERROR_INVALID_FUNCTION (os error 1). Require an immediate
+                // RootDir so drive-relative paths (e.g. `D:dir\file`) and bare
+                // prefixes (`\\?\D:`) fail closed without skipping ancestors.
+                let Some(ParentPart::RootDir(root)) = parts.next() else {
+                    return Err(format!(
+                        "unsafe drive-relative or rootless output path {}: prefix must be followed by a root separator",
+                        parent_display.display()
+                    ));
+                };
+                cursor.push(prefix);
+                cursor.push(root);
+                ancestors.push(cursor.clone());
+            }
+            ParentPart::RootDir(component) | ParentPart::Other(component) => {
+                cursor.push(component);
+                ancestors.push(cursor.clone());
+            }
+        }
+    }
+    if ancestors.is_empty() {
+        return Err(format!(
+            "output parent has no inspectable directory: {}",
+            parent_display.display()
+        ));
+    }
+    Ok(ancestors)
 }
 
 /// A preflighted destination. Keep this handle across model/container calls;
@@ -835,5 +904,111 @@ mod pinned_output_tests {
             std::fs::read_to_string(root.join("second")).unwrap(),
             "preserve"
         );
+    }
+}
+
+#[cfg(test)]
+mod parent_walk_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn parent_inspection_requires_root_after_prefix_and_refuses_drive_relative_paths() {
+        for (prefix_str, display) in [
+            (r"\\?\D:", r"\\?\D:\work\out"),
+            ("D:", r"D:\work\out"),
+            (r"\\server\share", r"\\server\share\work\out"),
+        ] {
+            let prefix = OsStr::new(prefix_str);
+            let parts = [
+                ParentPart::Prefix(prefix),
+                ParentPart::RootDir(OsStr::new(r"\")),
+                ParentPart::Other(OsStr::new("work")),
+                ParentPart::Other(OsStr::new("out")),
+            ];
+            let ancestors = parent_inspection_ancestors(parts, Path::new(display)).unwrap();
+            assert_eq!(ancestors.len(), 3);
+            assert!(!ancestors.iter().any(|p| p.as_os_str() == prefix));
+            assert!(
+                ancestors[0]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .starts_with(prefix_str)
+            );
+            assert_eq!(ancestors[1].file_name(), Some(OsStr::new("work")));
+            assert_eq!(ancestors[2].file_name(), Some(OsStr::new("out")));
+        }
+
+        // Bare prefixes and drive-relative paths (Prefix without RootDir) must fail closed.
+        let bare = [ParentPart::Prefix(OsStr::new(r"\\?\D:"))];
+        assert!(parent_inspection_ancestors(bare, Path::new(r"\\?\D:")).is_err());
+
+        let drive_rel_dir = [
+            ParentPart::Prefix(OsStr::new("D:")),
+            ParentPart::Other(OsStr::new("dir")),
+        ];
+        assert!(parent_inspection_ancestors(drive_rel_dir, Path::new(r"D:dir")).is_err());
+
+        let drive_rel_nested = [
+            ParentPart::Prefix(OsStr::new("D:")),
+            ParentPart::Other(OsStr::new("dir")),
+            ParentPart::Other(OsStr::new("sub")),
+        ];
+        assert!(parent_inspection_ancestors(drive_rel_nested, Path::new(r"D:dir\sub")).is_err());
+
+        // Real parent components always yield every ancestor down to the leaf directory.
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("alpha")
+            .join("beta");
+        std::fs::create_dir_all(&nested).unwrap();
+        let real = parent_inspection_ancestors(nested.components().map(ParentPart::from), &nested)
+            .unwrap();
+        assert_eq!(real.last().map(PathBuf::as_path), Some(nested.as_path()));
+        for ancestor in &real {
+            let meta = std::fs::symlink_metadata(ancestor).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preflight_new_output_accepts_canonical_windows_verbatim_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let ancestors =
+            parent_inspection_ancestors(canonical.components().map(ParentPart::from), &canonical)
+                .unwrap();
+        assert!(!ancestors.is_empty());
+        assert!(
+            ancestors[0].as_os_str().to_string_lossy().ends_with('\\'),
+            "first inspected Windows ancestor must include root separator: {:?}",
+            ancestors[0]
+        );
+        let output = preflight_new_output(&canonical.join("org-rollup.pdf")).unwrap();
+        output.write_atomic(b"%PDF-1.7\n").unwrap();
+        assert!(canonical.join("org-rollup.pdf").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preflight_new_output_refuses_windows_drive_relative_paths() {
+        for raw in [r"D:file.json", r"D:dir\file.json", r"D:dir\sub\file.json"] {
+            let err = preflight_new_output(Path::new(raw)).unwrap_err();
+            assert!(
+                err.contains("drive-relative") || err.contains("rootless"),
+                "expected fail-closed drive-relative error for {raw}, got: {err}"
+            );
+        }
+        for parent in [r"D:dir", r"D:dir\sub", r"\\?\D:"] {
+            let p = Path::new(parent);
+            assert!(
+                parent_inspection_ancestors(p.components().map(ParentPart::from), p).is_err(),
+                "expected drive-relative/bare prefix rejection for {parent}"
+            );
+        }
     }
 }

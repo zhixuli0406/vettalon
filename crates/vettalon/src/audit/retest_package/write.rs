@@ -888,12 +888,18 @@ pub(crate) mod io {
                 .map_err(|_| refusal("package_path_unsafe"))?
                 .join(path)
         };
-        let mut cursor = PathBuf::new();
-        for component in path.components() {
-            if matches!(component, std::path::Component::ParentDir) {
-                return Err(refusal("package_path_unsafe"));
-            }
-            cursor.push(component);
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(refusal("package_path_unsafe"));
+        }
+        let ancestors = crate::remediation::parent_inspection_ancestors(
+            path.components().map(crate::remediation::ParentPart::from),
+            &path,
+        )
+        .map_err(|_| refusal("package_path_unsafe"))?;
+        for cursor in ancestors {
             let meta = fs::symlink_metadata(&cursor).map_err(|_| refusal("package_unreadable"))?;
             if !ordinary(&meta) {
                 return Err(refusal("package_path_unsafe"));
@@ -1149,4 +1155,33 @@ pub(crate) fn verify_pq_signatures(
             .join()
             .map_err(|_| refusal("signature_staging_failed"))?
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_io_checked_tests {
+    use super::*;
+
+    #[test]
+    fn checked_accepts_canonical_verbatim_path_and_refuses_drive_relative_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let file = canonical.join("receipt.zip");
+        std::fs::write(&file, b"ok").unwrap();
+        assert_eq!(io::checked(&canonical).unwrap(), canonical);
+        assert_eq!(io::checked(&file).unwrap(), file);
+
+        for bad in [
+            r"D:receipt.zip",
+            r"D:dir\receipt.zip",
+            r"D:dir\sub\receipt.zip",
+            r"\\?\D:",
+            r"D:\dir\..\receipt.zip",
+        ] {
+            let err = io::checked(Path::new(bad)).unwrap_err();
+            assert_eq!(
+                err.token, "package_path_unsafe",
+                "expected fail-closed package_path_unsafe for {bad}"
+            );
+        }
+    }
 }

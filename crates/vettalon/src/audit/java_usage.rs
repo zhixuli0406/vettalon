@@ -1998,6 +1998,139 @@ fn is_ident_part(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
+fn is_ident_or_non_ascii(c: u8) -> bool {
+    is_ident_part(c) || c >= 0x80
+}
+
+/// Skip a JLS 3.10.1 / 3.10.2 numeric literal starting at `start`
+/// (`b[start].is_ascii_digit()`). Returns the byte index immediately after
+/// the literal without consuming a trailing `.identifier` (such as
+/// `1.forName`, `0.invoke()`, or `6...Unsafe`).
+fn skip_numeric_literal(b: &[u8], start: usize) -> usize {
+    fn skip_exponent(b: &[u8], mut i: usize, marker_lo: u8, marker_hi: u8) -> Option<usize> {
+        if !b.get(i).is_some_and(|&d| d == marker_lo || d == marker_hi) {
+            return None;
+        }
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        i += 1;
+        while b.get(i).is_some_and(|&d| d.is_ascii_digit() || d == b'_') {
+            i += 1;
+        }
+        Some(i)
+    }
+
+    fn skip_float_suffix(b: &[u8], i: usize) -> Option<usize> {
+        if matches!(b.get(i), Some(b'f' | b'F' | b'd' | b'D'))
+            && !b.get(i + 1).is_some_and(|&d| is_ident_or_non_ascii(d))
+        {
+            Some(i + 1)
+        } else {
+            None
+        }
+    }
+
+    fn skip_int_suffix(b: &[u8], i: usize) -> usize {
+        if matches!(b.get(i), Some(b'l' | b'L'))
+            && !b.get(i + 1).is_some_and(|&d| is_ident_or_non_ascii(d))
+        {
+            i + 1
+        } else {
+            i
+        }
+    }
+
+    let mut i = start;
+    // Hexadecimal integer (`0x1A_FFL`) or hexadecimal floating-point (`0x1.fp3f`).
+    if b.get(i) == Some(&b'0') && matches!(b.get(i + 1), Some(b'x' | b'X')) {
+        i += 2;
+        let hex_start = i;
+        while b
+            .get(i)
+            .is_some_and(|&d| d.is_ascii_hexdigit() || d == b'_')
+        {
+            i += 1;
+        }
+        let mut f = i;
+        if b.get(f) == Some(&b'.') {
+            f += 1;
+            let frac_start = f;
+            while b
+                .get(f)
+                .is_some_and(|&d| d.is_ascii_hexdigit() || d == b'_')
+            {
+                f += 1;
+            }
+            // JLS 3.10.2 requires at least one hex digit before or after `.`.
+            if i == hex_start && f == frac_start {
+                return i;
+            }
+        }
+        if let Some(exp_end) = skip_exponent(b, f, b'p', b'P') {
+            let end = skip_float_suffix(b, exp_end).unwrap_or(exp_end);
+            if !b.get(end).is_some_and(|&d| is_ident_or_non_ascii(d)) {
+                return end;
+            }
+        }
+        return skip_int_suffix(b, i);
+    }
+
+    // Binary integer (`0b1010_0101L`).
+    if b.get(i) == Some(&b'0') && matches!(b.get(i + 1), Some(b'b' | b'B')) {
+        i += 2;
+        while b.get(i).is_some_and(|&d| matches!(d, b'0' | b'1' | b'_')) {
+            i += 1;
+        }
+        return skip_int_suffix(b, i);
+    }
+
+    // Decimal or octal digits/underscores.
+    i += 1;
+    while b.get(i).is_some_and(|&d| d.is_ascii_digit() || d == b'_') {
+        i += 1;
+    }
+
+    // Fractional part `.` only when part of a valid JLS 3.10.2 float literal:
+    // followed by `[0-9]`, `[eE][+-]?[0-9]`, or a standalone `[fFdD]` suffix.
+    if b.get(i) == Some(&b'.') {
+        let mut f = i + 1;
+        if b.get(f).is_some_and(u8::is_ascii_digit) {
+            f += 1;
+            while b.get(f).is_some_and(|&d| d.is_ascii_digit() || d == b'_') {
+                f += 1;
+            }
+            let after_exp = skip_exponent(b, f, b'e', b'E').unwrap_or(f);
+            return skip_float_suffix(b, after_exp).unwrap_or(after_exp);
+        }
+        if let Some(exp_end) = skip_exponent(b, f, b'e', b'E') {
+            let end = skip_float_suffix(b, exp_end).unwrap_or(exp_end);
+            if !b.get(end).is_some_and(|&d| is_ident_or_non_ascii(d)) {
+                return end;
+            }
+        }
+        if let Some(end) = skip_float_suffix(b, f) {
+            return end;
+        }
+        return i;
+    }
+
+    if let Some(exp_end) = skip_exponent(b, i, b'e', b'E') {
+        let end = skip_float_suffix(b, exp_end).unwrap_or(exp_end);
+        if !b.get(end).is_some_and(|&d| is_ident_or_non_ascii(d)) {
+            return end;
+        }
+    }
+    if let Some(end) = skip_float_suffix(b, i) {
+        return end;
+    }
+    skip_int_suffix(b, i)
+}
+
 /// Identifier and single-character punctuation tokens of the blanked code,
 /// with byte offsets (the parser's offsets: both read the same `code`).
 /// Numbers, quotes and whitespace are dropped.
@@ -2018,13 +2151,7 @@ fn tokenize(code: &str) -> Vec<Tok> {
             }
             true
         } else if c.is_ascii_digit() {
-            i += 1;
-            while b
-                .get(i)
-                .is_some_and(|&d| d.is_ascii_alphanumeric() || d == b'_' || d == b'.')
-            {
-                i += 1;
-            }
+            i = skip_numeric_literal(b, i);
             continue;
         } else {
             i += code

@@ -388,7 +388,7 @@ vettalon intake . --input report.md --out intake.json --verifier <id>
 vettalon intake . --input report.md --out intake.json --claims-only --claims-out claims.json
 ```
 
-抽取用固定規則，不經過模型。回報全文不會進 prompt，refuter 只拿到 CWE、通過檢查的 `file:line` 和中性標題（或你給的 `--title`）。回報裡的位置必須是 git index 追蹤中的一般檔案；`.git` 路徑、秘密檔、超過 4 MiB 的檔案、FIFO 和其他 repo 的 GitHub 網址都會被拒絕。在 linked git worktree 或讀不到 index 時，回報裡的位置全部拒絕（`tracked_check: git_unavailable`），請用 `--location FILE:LINE` 自己指定。`intake.json`（`vettalon.intake/1`）只存回報的 SHA-256，不存全文，另有遮罩後最多 300 字的 `report_summary`。`--target TARGET.json --receipt-out R.json` 用你自己寫的 TargetCall 重現（限 Python 的命令注入、路徑穿越、SQL 注入），回報附的 PoC 從不執行。`--check-duplicates` 另做唯讀的 OSV 與 GitHub 查詢。不會送出或提交任何東西。結束碼：0 跑完（不論判決）、1 沒有通過檢查的位置或 `incomplete`、2 輸入被拒或發生錯誤。`refuted` 不代表回報是假的，`effect_absent` 或 `inconclusive` 不代表不可利用，`possibly_out_of_scope` 只是提示，查無重複也不代表是新漏洞。說明見 [`docs/explain/intake.md`](../docs/explain/intake.md)（英文）。
+抽取用固定規則，不經過模型。回報全文不會進 prompt，refuter 只拿到 CWE、通過檢查的 `file:line` 和中性標題（或你給的 `--title`）。回報裡的位置必須是 git index 追蹤中的一般檔案；`.git` 路徑、秘密檔、超過 4 MiB 的檔案、FIFO 和其他 repo 的 GitHub 網址都會被拒絕。在 linked git worktree 或讀不到 index 時，回報裡的位置全部拒絕（`tracked_check: git_unavailable`），請用 `--location FILE:LINE` 自己指定。`intake.json`（`vettalon.intake/1`）只存回報的 SHA-256，不存全文，另有遮罩後最多 300 字的 `report_summary`。`--target TARGET.json --receipt-out R.json` 用你自己寫的 TargetCall 重現（限 Python 的命令注入、路徑穿越、SQL 注入），回報附的 PoC 從不執行。`--check-duplicates` 另做唯讀的 OSV 與 GitHub 查詢。不會送出或提交任何東西。結束碼：0 跑完（不論判決）、1 沒有通過檢查的位置或 `incomplete`、2 輸入被拒或發生錯誤。`refuted` 不代表回報是假的，`effect_absent` 或 `inconclusive` 不代表不可利用，`possibly_out_of_scope` 只是提示，查無重複也不代表是新漏洞。說明見 [`docs/explain/intake.md`](docs/explain/intake.md)（英文）。
 
 ### 依 CWE 的信任政策
 
@@ -491,7 +491,7 @@ api_key_env = "DEEPSEEK_API_KEY"   # 金鑰只放在環境變數，設定檔不�
 - CLI 模型也吃 `max_tokens`：回覆超過 `max_tokens` × 4 位元組就算錯誤，不會截斷後拿來用；`claude` 另外在每次請求帶上限（`CLAUDE_CODE_MAX_OUTPUT_TOKENS`）。其他 CLI 看不到的推理 token 不受限。
 - `preset = "agy"` 必須設 `allow_agent_tools = true`。只有 Gemini 模型會自動帶 `google` 家族；agy 也提供其他廠商的模型（例如 `gpt-oss-120b-medium`），這時要自己填 `family`。
 - `api_key_env` 只接受 `_API_KEY`、`_KEY`、`_TOKEN` 結尾的名稱，`AWS_*` 不接受。
-- 每個 HTTP 模型可設 `token_limit_param = "max_tokens"`（預設）或 `"max_completion_tokens"`、`omit_temperature = true|false`（預設 false），以及選填的 `reasoning_effort = "low"|"medium"|"high"`。選填整數 `max_output_tokens_worst >= max_tokens` 用於費用預留及輸出超限檢查（含推理 token），不改變請求上限。見[設定細節](../docs/OFFLINE-DEPLOYMENT.md)。
+- 每個 HTTP 模型可設 `token_limit_param = "max_tokens"`（預設）或 `"max_completion_tokens"`、`omit_temperature = true|false`（預設 false），以及選填的 `reasoning_effort = "low"|"medium"|"high"`。選填整數 `max_output_tokens_worst >= max_tokens` 用於費用預留及輸出超限檢查（含推理 token），不改變請求上限。見[設定細節](docs/OFFLINE-DEPLOYMENT.md)。
 - 自訂 CLI 的 `program` 必須是絕對路徑。
 
 ## 安全邊界
@@ -598,7 +598,7 @@ vettalon receipt verify reproduce-receipt.json --key cosign.pub \
 
 `--key` 必須是本機金鑰檔；遠端、KMS 與 token 參照（`https://`、`env://`、`pkcs11:`、`awskms://` 等）在執行 cosign 前就被拒絕。使用本機金鑰檔時，簽署與驗證已用 cosign v3.1.3 在封鎖網路下（proxy 指向無人監聽的埠、HOME 與 TUF 快取為空）實測，不需要網路；因為 Vettalon 拒絕遠端／KMS 金鑰，就 Vettalon 這端而言這點由設計成立。不使用公開透明日誌，需要 cosign v3。由 Vettalon 執行時 cosign 無法提示輸入密碼，加密金鑰請設定 `COSIGN_PASSWORD`。結束碼：0 已簽署或已驗證、1 驗證失敗、2 拒絕（輸入錯誤、金鑰缺少或無效、cosign 不存在或版本不符）。說明見 `vettalon explain receipt_signing`。
 
-可選用 ML-DSA-65 混合簽章：簽署加上 `--pq-key`，驗證同時指定 `--pq-pub` 與 `--pq-sig`，兩層都通過才算驗證成功；需要 OpenSSL 3.5 以上、未滿 5。cosign／OpenSSL 與上層路徑須由 root 或自己擁有，且群組與其他使用者不可寫入（root 擁有的 sticky 上層目錄除外）；Homebrew 預設路徑會被拒絕，請複製到私人目錄並設定 `VETTALON_COSIGN`／`VETTALON_OPENSSL`。詳見 [收據簽章說明](../docs/explain/receipt_signing.md)（`vettalon explain receipt_signing`）。
+可選用 ML-DSA-65 混合簽章：簽署加上 `--pq-key`，驗證同時指定 `--pq-pub` 與 `--pq-sig`，兩層都通過才算驗證成功；需要 OpenSSL 3.5 以上、未滿 5。cosign／OpenSSL 與上層路徑須由 root 或自己擁有，且群組與其他使用者不可寫入（root 擁有的 sticky 上層目錄除外）；Homebrew 預設路徑會被拒絕，請複製到私人目錄並設定 `VETTALON_COSIGN`／`VETTALON_OPENSSL`。詳見 [收據簽章說明](docs/explain/receipt_signing.md)（`vettalon explain receipt_signing`）。
 
 **複測交付封包。** `vettalon receipt package` 將重新驗證過的 `retest` 報告、`reproduce` 與 `fix check` 收據整理成目錄或 zip，附上繁中／英文 Markdown 紀錄、證據索引及 SHA-256 manifest；任一輸入不合規則就拒絕整包。`vettalon receipt verify-package <dir|zip>` 重新檢查檔案集合、雜湊與收據，並重繪紀錄比對位元組；`vettalon receipt engagement-template` 產生委託資料 TOML 範本，空白欄位保留為未記錄。這是工具重跑紀錄，不是人工滲透複測；PCI DSS v4.0.1 11.4.4 與共契的欄位對照不構成合規聲明，且尚未核對標準原文。付費的 Vettalon Pro 另可把通過驗證的封包產成 DOCX／PDF。見 `vettalon explain retest_package`。
 
@@ -620,9 +620,9 @@ vettalon bisect . --report report.json --finding FINDING_ID \
   [--max-steps 20] --out bisect-receipt.json
 ```
 
-你的 repo 只會被讀取：每個 commit 的樹用 `git ls-tree` 列出、以 `git cat-file` 讀原始 blob 寫到新的私有暫存目錄，不做 checkout，不套用任何 attributes（含 repo 自己的 `.gitattributes`）或 filter，符號連結與子模組略過。每個受測 commit 在一個與 `reproduce` 相同的沙箱容器中執行；`--max-steps`（1 到 40，預設 20）限制執行次數，含最多兩次一致性檢查，沙箱另外拒絕超過 `--max-steps` + 3 個容器。finding 的檔案在某個 commit 不存在時，視為「尚未出現」。結果是這支測試第一個失敗的 commit，不一定是漏洞被引入的地方；receipt 的 `non_monotonic` 標出失敗後又通過的歷史。結束碼：0 找到（`introduced_in`、`present_since_oldest`），1 測試在 `--bad` 沒有失敗，2 無法判定、達步數上限、範圍為空或輸入被拒。說明見 [`docs/explain/bisect.md`](../docs/explain/bisect.md)。
+你的 repo 只會被讀取：每個 commit 的樹用 `git ls-tree` 列出、以 `git cat-file` 讀原始 blob 寫到新的私有暫存目錄，不做 checkout，不套用任何 attributes（含 repo 自己的 `.gitattributes`）或 filter，符號連結與子模組略過。每個受測 commit 在一個與 `reproduce` 相同的沙箱容器中執行；`--max-steps`（1 到 40，預設 20）限制執行次數，含最多兩次一致性檢查，沙箱另外拒絕超過 `--max-steps` + 3 個容器。finding 的檔案在某個 commit 不存在時，視為「尚未出現」。結果是這支測試第一個失敗的 commit，不一定是漏洞被引入的地方；receipt 的 `non_monotonic` 標出失敗後又通過的歷史。結束碼：0 找到（`introduced_in`、`present_since_oldest`），1 測試在 `--bad` 沒有失敗，2 無法判定、達步數上限、範圍為空或輸入被拒。說明見 [`docs/explain/bisect.md`](docs/explain/bisect.md)。
 
-`reproduce` 收據另可攜帶 language-neutral VerificationEvent：VIR 綁定來源、target、plan、實際 runner／adapter harness 與 policy；ExecutionEnvelope 記 capture、cleanup、tamper、effect、controls 與 replay grade；stored verdict 每次讀回都會重新推導。可用 `vettalon verification validate` 驗證 event、`verification compare` 比較兩次 execution envelope、`verification registry` 管理反例與 sealed holdout lineage、`verification scorecard` 重算包含 unsupported／inconclusive 分母的工程量尺。反例升格需要至少兩份不同 fresh challenge 的一致完整事件；holdout 污染沿 parent lineage 傳遞，registry 也會核對內容位址。完整格式、命令與限制見 [`docs/VERIFICATION-ENGINE.md`](../docs/VERIFICATION-ENGINE.md)。目前只支援 Python 與 Node 的 command／path／SQL target 與 Docker reference backend，不代表跨語言或工程護城河已成立。
+`reproduce` 收據另可攜帶 language-neutral VerificationEvent：VIR 綁定來源、target、plan、實際 runner／adapter harness 與 policy；ExecutionEnvelope 記 capture、cleanup、tamper、effect、controls 與 replay grade；stored verdict 每次讀回都會重新推導。可用 `vettalon verification validate` 驗證 event、`verification compare` 比較兩次 execution envelope、`verification registry` 管理反例與 sealed holdout lineage、`verification scorecard` 重算包含 unsupported／inconclusive 分母的工程量尺。反例升格需要至少兩份不同 fresh challenge 的一致完整事件；holdout 污染沿 parent lineage 傳遞，registry 也會核對內容位址。完整格式、命令與限制見 [`docs/VERIFICATION-ENGINE.md`](docs/VERIFICATION-ENGINE.md)。目前只支援 Python 與 Node 的 command／path／SQL target 與 Docker reference backend，不代表跨語言或工程護城河已成立。
 
 **證據等級。** JSON 報告與 SARIF 的每筆發現都帶 `evidence_level`，由弱到強是 `static_only`、`refuter_survived`、`refuter_consistent`、`poc_effect_no_control`、`poc_differential`、`maintainer_confirmed`（只有人能給）。旁邊的 `proof_gaps` 列出還缺什麼（`no_refuter`、`refuter_inconsistent`、`no_poc`、`poc_not_harness_judged`、`no_control`、`no_fresh_rerun`、`reachability_unknown`、`no_maintainer_confirmation`），`strongest_counterevidence` 引用最不利的推翻理由或失敗的對照組，已遮罩、上限 300 位元組。三者都在寫報告時從證據鏈算出來，模型設定不了，報告檔裡存的值讀回時一律忽略，舊報告則依它本來有的證據推導。有 `verify_error` 時最高只到 `static_only`，有 `verify_uncertain` 時最高只到 `refuter_survived`。沙箱的 pattern PoC 不會提高等級，只有 harness 判定的 oracle 紀錄（`poc_oracle`）可以。
 

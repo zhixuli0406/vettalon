@@ -96,6 +96,7 @@ mod prompts;
 pub mod py_usage;
 pub mod rank_snapshot;
 pub(crate) mod report;
+pub use report::{AI_UNAVAILABLE_EXIT, ai_audit_unavailable, scan_exit_code};
 mod report_evidence;
 mod report_verdict;
 pub mod sarif;

@@ -399,9 +399,13 @@ fn resolve_state_dir(home: &Path, repo: &Path, create: bool) -> Result<PathBuf, 
         }
     }
     let mut component_count = 0;
-    for component in home.components() {
+    let mut components = home.components();
+    while let Some(component) = components.next() {
         match component {
             std::path::Component::Prefix(prefix) => {
+                if missing {
+                    return Err("unsafe home directory component".into());
+                }
                 // UNC and verbatim prefixes occupy multiple lexical segments.
                 component_count += prefix
                     .as_os_str()
@@ -409,18 +413,33 @@ fn resolve_state_dir(home: &Path, repo: &Path, create: bool) -> Result<PathBuf, 
                     .split(|b| *b == b'/' || *b == b'\\')
                     .filter(|part| !part.is_empty())
                     .count();
+                // Require an immediate RootDir so bare verbatim prefixes (such
+                // as `\\?\D:`) are never inspected standalone (Windows os error
+                // 1) and drive-relative paths (`D:dir`) fail closed.
+                let Some(root @ std::path::Component::RootDir) = components.next() else {
+                    return Err("unsafe home directory component".into());
+                };
+                resolved.push(prefix.as_os_str());
+                resolved.push(root.as_os_str());
             }
-            std::path::Component::RootDir | std::path::Component::CurDir => {}
-            _ => component_count += 1,
+            std::path::Component::RootDir | std::path::Component::CurDir => {
+                if missing {
+                    return Err("unsafe home directory component".into());
+                }
+                resolved.push(component);
+            }
+            _ => {
+                component_count += 1;
+                if missing {
+                    let std::path::Component::Normal(name) = component else {
+                        return Err("unsafe home directory component".into());
+                    };
+                    resolved.push(name);
+                    continue;
+                }
+                resolved.push(component);
+            }
         }
-        if missing {
-            let std::path::Component::Normal(name) = component else {
-                return Err("unsafe home directory component".into());
-            };
-            resolved.push(name);
-            continue;
-        }
-        resolved.push(component);
         match std::fs::symlink_metadata(&resolved) {
             Ok(_) => {
                 resolved =
