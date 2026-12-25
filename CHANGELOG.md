@@ -4,6 +4,12 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.16.0]
+
+### Changed
+
+- Synchronize open-source workspace, CLI crates (`vettalon`, `vettalon-contract`), and npm distribution manifests to `0.16.0` with MSRV `1.88.0` lockfile parity.
+
 ## [0.15.0]
 
 ### Added

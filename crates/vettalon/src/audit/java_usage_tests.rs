@@ -1632,3 +1632,99 @@ fn fuzz_guard_reflection_words_only() {
         );
     }
 }
+
+#[test]
+fn fuzz_regression_reflection_word_after_digit_and_dots_triggers_reflection_guard() {
+    // Exact minimized/repro libFuzzer input where `6...Unsafe` previously got
+    // swallowed by the numeric literal loop in `tokenize`, allowing a
+    // `not_observed` verdict even though `code_guard_triggered` fired.
+    let fuzz_input: &[u8] = &[
+        112, 97, 99, 33, 107, 97, 103, 101, 32, 99, 111, 109, 46, 101, 120, 112, 97, 99, 107, 97,
+        103, 101, 32, 99, 111, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 126, 46, 46, 46, 46, 46,
+        46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 54, 46, 46, 46, 46, 46, 46, 46,
+        46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 85, 110, 115, 97, 102, 101, 46, 46, 46, 46,
+        46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 109, 46, 101, 120, 59, 10, 10, 112, 117,
+        98, 108, 105, 103, 32, 64, 116, 101, 99, 107, 97, 103, 101, 32, 99, 111, 109, 46, 101, 120,
+        59, 10, 10, 112, 117, 98, 58, 106, 97, 118, 97, 46, 115, 101, 99, 117, 114, 105, 116, 121,
+        46, 77, 101, 115, 115, 97, 103, 101, 68, 105, 103, 101, 115, 116, 59, 10, 10, 112, 117, 98,
+        108, 105, 99, 32, 99, 108, 97, 115, 115, 32, 77, 100, 49, 96, 115, 84, 109, 101, 110, 116,
+        115, 32, 82, 113, 97, 98, 108, 101, 32, 123, 36, 10, 32, 32, 32, 32, 112, 126, 98, 108,
+        105, 99, 32, 118, 111, 110, 105, 100, 32, 114, 117, 40, 41, 32, 123, 10, 32, 32, 32, 32,
+        32, 32, 32, 53, 84, 97, 115, 103, 107, 10, 112, 117, 98, 108, 105, 99, 32, 64, 105, 110,
+        116, 101, 99, 107, 97, 103, 101, 32, 99, 111, 109, 46, 101, 120, 59, 10, 10, 112, 117, 98,
+        58, 106, 97, 118, 97, 46, 115, 101, 99, 117, 114, 105, 116, 121, 46, 77, 101, 115, 115, 97,
+        103, 101, 68, 105, 103, 101, 115, 116, 59, 10, 10, 112, 117, 98, 108, 105, 99, 32, 99, 32,
+        105, 109, 32, 32, 125, 10, 125, 10,
+    ];
+    let text = std::str::from_utf8(fuzz_input).unwrap();
+    assert!(code_guard_triggered(&lex(text).code));
+    let rel = "src/main/java/com/ex/Main.java";
+    let p = project(&[(rel, text)]);
+    assert!(p.has_reflection());
+    let r = p.reach(&[]);
+    let lines = count_lines(text);
+    for line in 1..=lines.saturating_add(1) {
+        let v = p.classify(&r, rel, line);
+        assert_ne!(
+            v.label,
+            Label::NotObserved,
+            "line {line} must not be not_observed when reflection guard triggered: {:?}",
+            v.reasons
+        );
+    }
+
+    // Minimized dotted-number cases must also surface reflection identifiers.
+    for sample in [
+        "class C { void zz() { 6...Unsafe; } }\n",
+        "class C { void zz() { 1.forName(); } }\n",
+        "class C { void zz() { 0.invoke(); } }\n",
+        "class C { void zz() { 0x1.forName(); } }\n",
+    ] {
+        assert!(code_guard_triggered(&lex(sample).code), "{sample}");
+        let p = project(&[(rel, sample)]);
+        assert!(p.has_reflection(), "{sample}");
+        let r = p.reach(&[]);
+        assert_ne!(p.classify(&r, rel, 1).label, Label::NotObserved, "{sample}");
+    }
+}
+
+#[test]
+fn jls_numeric_literals_do_not_emit_bogus_identifiers_or_break_chaining() {
+    let code = src(&[
+        "package com.ex;",
+        "public class App {",
+        "    public static void main(String[] args) {",
+        "        double a = 1.f + 1.d + 1.e3 + 1.5e-3 + 1.0d + 0x1.fp3 + 0x1.0p-2f + 1_000L + 0b1010L;",
+        "        helper().step();",
+        "    }",
+        "    static App helper() { return new App(); }",
+        "    void step() {",
+        CRYPTO,
+        "    }",
+        "    static void f() {",
+        CRYPTO,
+        "    }",
+        "    static void e3() {",
+        CRYPTO,
+        "    }",
+        "    static void fp3() {",
+        CRYPTO,
+        "    }",
+        "}",
+    ]);
+    let p = project(&[(APP, &code)]);
+    assert!(!p.has_reflection());
+    let r = p.reach(&[]);
+    // Chained call from main reaches step().
+    assert_eq!(p.classify(&r, APP, 9).label, Label::Reachable);
+    // Unused methods sharing names with float suffixes / hex-float fractions stay not_observed.
+    for (line, name) in [(12, "f"), (15, "e3"), (18, "fp3")] {
+        let v = p.classify(&r, APP, line);
+        assert_eq!(
+            v.label,
+            Label::NotObserved,
+            "method {name} (line {line}) should stay not_observed, got {:?}",
+            v.reasons
+        );
+    }
+}

@@ -740,3 +740,22 @@ fn mcp_check_fix_success_sanitizes_touched_paths() {
     assert!(!paths[0].as_str().unwrap().contains("AKIAIOSFODNN7EXAMPLE"));
     assert_eq!(backend.executor.calls, vec!["fix"]);
 }
+
+#[cfg(windows)]
+#[test]
+fn mcp_state_dir_accepts_verbatim_home_and_refuses_drive_relative_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let canonical_home = home.canonicalize().unwrap();
+    let state = state_dir(&canonical_home, &repo).unwrap();
+    assert!(state.starts_with(&canonical_home));
+    for bad in [r"D:home", r"D:dir\home", r"\\?\D:"] {
+        assert!(
+            state_dir(Path::new(bad), &repo).is_err(),
+            "expected drive-relative or rootless home rejection for {bad}"
+        );
+    }
+}
