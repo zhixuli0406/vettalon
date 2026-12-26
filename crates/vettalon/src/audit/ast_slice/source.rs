@@ -7,9 +7,16 @@ use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 use super::{AstSliceLimits, Deadline, IncompleteReason as Reason};
 
-const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"];
+const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Language {
+    JsTs,
+    Python,
+}
 
 pub(super) struct Module {
+    pub language: Language,
     pub text: String,
     pub tree: Tree,
 }
@@ -21,15 +28,22 @@ impl Module {
 }
 
 pub(super) struct Slice {
+    pub language: Language,
     pub entry: PathBuf,
     pub files: BTreeMap<PathBuf, Module>,
     pub imports: BTreeMap<(PathBuf, String), PathBuf>,
 }
 
+pub(super) fn language_for(path: &Path) -> Option<Language> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if JS_EXTENSIONS.contains(&ext) => Some(Language::JsTs),
+        Some("py") => Some(Language::Python),
+        _ => None,
+    }
+}
+
 pub(super) fn supported(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| EXTENSIONS.contains(&ext))
+    language_for(path).is_some()
 }
 
 // Refuse escaped literal specifiers even when their decoded value would be safe.
@@ -96,7 +110,7 @@ fn canonical(root: &Path, relative: &Path, deadline: Deadline) -> Result<Option<
     Ok(Some(relative.to_owned()))
 }
 
-fn resolve(
+fn resolve_js(
     root: &Path,
     importer: &Path,
     spec: &str,
@@ -108,9 +122,12 @@ fn resolve(
             .unwrap_or_else(|| Path::new(""))
             .join(spec),
     )?;
-    if supported(&base)
+    if language_for(&base) == Some(Language::JsTs)
         && let Some(path) = canonical(root, &base, deadline)?
     {
+        if language_for(&path) != Some(Language::JsTs) {
+            return Err(Reason::IoError);
+        }
         return Ok(path);
     }
     let mut variants = Vec::new();
@@ -118,7 +135,7 @@ fn resolve(
         Some("js") => variants.extend([base.with_extension("ts"), base.with_extension("tsx")]),
         Some(_) => {}
         None => {
-            for ext in EXTENSIONS {
+            for ext in JS_EXTENSIONS {
                 variants.push(base.with_extension(ext));
             }
             for ext in ["ts", "tsx", "js", "mjs", "cjs"] {
@@ -129,6 +146,9 @@ fn resolve(
     let mut found = BTreeSet::new();
     for candidate in variants {
         if let Some(path) = canonical(root, &candidate, deadline)? {
+            if language_for(&path) != Some(Language::JsTs) {
+                return Err(Reason::IoError);
+            }
             found.insert(path);
         }
     }
@@ -136,6 +156,126 @@ fn resolve(
         0 => Err(Reason::IoError),
         1 => Ok(found.pop_first().expect("one candidate")),
         _ => Err(Reason::AmbiguousImport),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PyImportRef<'a> {
+    module: &'a str,
+    member: Option<&'a str>,
+    bare_dots: bool,
+    required: bool,
+}
+
+// Count expanded reference bytes before constructing any owned specifiers.
+const MAX_PY_REFERENCE_BYTES: usize = 512 * 1024;
+
+fn py_candidates(
+    root: &Path,
+    base: &Path,
+    name: &str,
+    deadline: Deadline,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), Reason> {
+    let module = canonical(root, &base.join(format!("{name}.py")), deadline)?;
+    let package = canonical(root, &base.join(name).join("__init__.py"), deadline)?;
+    if module.is_some() && package.is_some() {
+        return Err(Reason::AmbiguousImport);
+    }
+    if module
+        .iter()
+        .chain(&package)
+        .any(|path| language_for(path) != Some(Language::Python))
+    {
+        return Err(Reason::IoError);
+    }
+    Ok((module, package))
+}
+
+fn resolve_py_module(
+    root: &Path,
+    importer: &Path,
+    spec: &str,
+    deadline: Deadline,
+    mut enqueue_package: impl FnMut(PathBuf) -> Result<(), Reason>,
+) -> Result<Option<PathBuf>, Reason> {
+    deadline.check()?;
+    let dots = spec.bytes().take_while(|&b| b == b'.').count();
+    let tail = &spec[dots..];
+    let mut base = PathBuf::new();
+    let mut base_init = None;
+    if dots > 0 {
+        let parent = importer.parent().unwrap_or_else(|| Path::new(""));
+        let package_depth = parent.components().count();
+        if dots > package_depth {
+            return Err(Reason::PathOutsideRoot);
+        }
+        for (index, component) in parent.iter().enumerate() {
+            deadline.check()?;
+            let name = component.to_str().ok_or(Reason::IoError)?;
+            let (_, package) = py_candidates(root, &base, name, deadline)?;
+            let Some(init) = package else {
+                return Ok(None);
+            };
+            if index == package_depth - dots {
+                base_init = Some(init.clone());
+            }
+            enqueue_package(init)?;
+            base.push(component);
+        }
+        for _ in 1..dots {
+            base.pop();
+        }
+    }
+
+    if tail.is_empty() {
+        return Ok(base_init);
+    }
+
+    let mut segments = tail.split('.').peekable();
+    while let Some(segment) = segments.next() {
+        deadline.check()?;
+        if segment.is_empty() || segment.contains(['/', '\\', '\0']) {
+            return Err(Reason::PathOutsideRoot);
+        }
+        let (module, package) = py_candidates(root, &base, segment, deadline)?;
+        if segments.peek().is_none() {
+            return Ok(module.or(package));
+        }
+        let Some(init) = package else {
+            return Ok(None);
+        };
+        enqueue_package(init)?;
+        base.push(segment);
+    }
+    Ok(None)
+}
+
+fn resolve_py_ref(
+    root: &Path,
+    importer: &Path,
+    reference: PyImportRef<'_>,
+    deadline: Deadline,
+    mut enqueue: impl FnMut(PathBuf) -> Result<(), Reason>,
+) -> Result<Option<(String, PathBuf)>, Reason> {
+    let prefix = reference.module;
+    let spec = match reference.member {
+        Some(member) if reference.bare_dots => format!("{prefix}{member}"),
+        Some(member) => format!("{prefix}.{member}"),
+        None => prefix.to_owned(),
+    };
+    if let Some(path) = resolve_py_module(root, importer, &spec, deadline, &mut enqueue)? {
+        return Ok(Some((spec, path)));
+    }
+    if reference.bare_dots
+        && reference.member.is_some()
+        && let Some(path) = resolve_py_module(root, importer, prefix, deadline, &mut enqueue)?
+    {
+        return Ok(Some((prefix.to_owned(), path)));
+    }
+    if reference.required {
+        Err(Reason::IoError)
+    } else {
+        Ok(None)
     }
 }
 
@@ -182,10 +322,13 @@ fn parse(
     check_input: impl Fn() -> Result<(), Reason>,
     check_progress: impl Fn() -> Result<(), Reason>,
 ) -> Result<Module, Reason> {
+    let lang = language_for(path).ok_or(Reason::ParseError)?;
     let language = match path.extension().and_then(|ext| ext.to_str()) {
         Some("ts" | "cts" | "mts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
         Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX,
-        _ => tree_sitter_javascript::LANGUAGE,
+        Some("py") => tree_sitter_python::LANGUAGE,
+        Some("js" | "mjs" | "cjs" | "jsx") => tree_sitter_javascript::LANGUAGE,
+        _ => return Err(Reason::ParseError),
     };
     let mut parser = Parser::new();
     parser
@@ -219,10 +362,14 @@ fn parse(
     let tree = tree
         .filter(|tree| !tree.root_node().has_error())
         .ok_or(Reason::ParseError)?;
-    Ok(Module { text, tree })
+    Ok(Module {
+        language: lang,
+        text,
+        tree,
+    })
 }
 
-fn references(
+fn references_js(
     module: &Module,
     max_depth: usize,
     deadline: Deadline,
@@ -284,6 +431,133 @@ fn references(
     }
 }
 
+fn py_import_item_name<'a>(module: &'a Module, node: Node<'a>) -> Option<&'a str> {
+    match node.kind() {
+        "dotted_name" | "identifier" => Some(module.text(node)),
+        "aliased_import" => node
+            .child_by_field_name("name")
+            .map(|name| module.text(name)),
+        _ => None,
+    }
+}
+
+fn references_py<'a>(
+    module: &'a Module,
+    max_depth: usize,
+    deadline: Deadline,
+) -> Result<BTreeSet<PyImportRef<'a>>, Reason> {
+    let mut result = BTreeSet::new();
+    let mut remaining = MAX_PY_REFERENCE_BYTES;
+    let mut add = |reference: PyImportRef<'a>| {
+        let bytes = reference.module.len() + reference.member.map_or(0, |name| 1 + name.len());
+        remaining = remaining
+            .checked_sub(bytes)
+            .ok_or(Reason::ImportReferenceLimitExceeded)?;
+        result.insert(reference);
+        Ok(())
+    };
+    let mut dynamic_import_aliases = BTreeSet::new();
+    let mut direct_calls = BTreeSet::new();
+    let mut cursor = module.tree.walk();
+    let mut depth = 0;
+    loop {
+        deadline.check()?;
+        if depth > max_depth {
+            return Err(Reason::DepthLimitExceeded);
+        }
+        let node = cursor.node();
+        match node.kind() {
+            "import_statement" => {
+                for child in children(node) {
+                    deadline.check()?;
+                    if let Some(name) = py_import_item_name(module, child) {
+                        add(PyImportRef {
+                            module: name,
+                            member: None,
+                            bare_dots: false,
+                            required: false,
+                        })?;
+                    }
+                }
+            }
+            "import_from_statement" => {
+                if let Some(mod_node) = node.child_by_field_name("module_name") {
+                    let mod_text = module.text(mod_node);
+                    let is_relative = mod_node.kind() == "relative_import";
+                    let has_wildcard = children(node).any(|c| c.kind() == "wildcard_import");
+                    if mod_text == "importlib" {
+                        for child in children(node) {
+                            if child != mod_node
+                                && py_import_item_name(module, child) == Some("import_module")
+                            {
+                                let alias = child
+                                    .child_by_field_name("alias")
+                                    .map_or("import_module", |alias| module.text(alias));
+                                dynamic_import_aliases.insert(alias);
+                            }
+                        }
+                    }
+                    let bare_dots = is_relative && mod_text.bytes().all(|b| b == b'.');
+                    if (!bare_dots || has_wildcard) && (!has_wildcard || is_relative) {
+                        add(PyImportRef {
+                            module: mod_text,
+                            member: None,
+                            bare_dots,
+                            required: is_relative && !has_wildcard,
+                        })?;
+                    }
+                    if !has_wildcard {
+                        for child in children(node).filter(|child| *child != mod_node) {
+                            deadline.check()?;
+                            if let Some(member) = py_import_item_name(module, child) {
+                                add(PyImportRef {
+                                    module: mod_text,
+                                    member: Some(member),
+                                    bare_dots,
+                                    required: bare_dots,
+                                })?;
+                            }
+                        }
+                    }
+                }
+            }
+            "call" => {
+                if let Some(function) = node.child_by_field_name("function") {
+                    let fn_text = module.text(function);
+                    if fn_text == "__import__"
+                        || (function.kind() == "attribute"
+                            && function
+                                .child_by_field_name("attribute")
+                                .is_some_and(|attr| module.text(attr) == "import_module"))
+                    {
+                        return Err(Reason::DynamicImportUnresolved);
+                    }
+                    if function.kind() == "identifier" {
+                        direct_calls.insert(fn_text);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            deadline.check()?;
+            if !cursor.goto_parent() {
+                return if dynamic_import_aliases.is_disjoint(&direct_calls) {
+                    Ok(result)
+                } else {
+                    Err(Reason::DynamicImportUnresolved)
+                };
+            }
+            depth -= 1;
+        }
+    }
+}
+
 pub(super) fn load(
     root: &Path,
     entry: &Path,
@@ -291,8 +565,13 @@ pub(super) fn load(
     deadline: Deadline,
     remaining: &mut usize,
 ) -> Result<Slice, Reason> {
+    let expected_lang = language_for(entry).ok_or(Reason::IoError)?;
     let entry = canonical(root, &relative(entry)?, deadline)?.ok_or(Reason::IoError)?;
+    if language_for(&entry) != Some(expected_lang) {
+        return Err(Reason::IoError);
+    }
     let mut slice = Slice {
+        language: expected_lang,
         entry: entry.clone(),
         files: BTreeMap::new(),
         imports: BTreeMap::new(),
@@ -309,19 +588,49 @@ pub(super) fn load(
         }
         let text = read(&root.join(&path), limits, deadline, remaining)?;
         let module = parse(&path, text, || deadline.check(), || deadline.check())?;
-        let references = references(&module, limits.max_ast_depth, deadline)?;
-        for spec in references {
-            let target = resolve(root, &path, &spec, deadline)?;
-            if discovered.insert(target.clone()) {
-                if hop == limits.max_import_hops {
-                    return Err(Reason::HopLimitExceeded);
+        if module.language != expected_lang {
+            return Err(Reason::IoError);
+        }
+        match expected_lang {
+            Language::JsTs => {
+                let refs = references_js(&module, limits.max_ast_depth, deadline)?;
+                for spec in refs {
+                    let target = resolve_js(root, &path, &spec, deadline)?;
+                    if discovered.insert(target.clone()) {
+                        if hop == limits.max_import_hops {
+                            return Err(Reason::HopLimitExceeded);
+                        }
+                        if discovered.len() > limits.max_files_per_slice {
+                            return Err(Reason::FileLimitExceeded);
+                        }
+                        queue.insert((hop + 1, target.clone()));
+                    }
+                    slice.imports.insert((path.clone(), spec), target);
                 }
-                if discovered.len() > limits.max_files_per_slice {
-                    return Err(Reason::FileLimitExceeded);
-                }
-                queue.insert((hop + 1, target.clone()));
             }
-            slice.imports.insert((path.clone(), spec), target);
+            Language::Python => {
+                let refs = references_py(&module, limits.max_ast_depth, deadline)?;
+                let mut enqueue = |target: PathBuf| {
+                    if discovered.insert(target.clone()) {
+                        if hop == limits.max_import_hops {
+                            return Err(Reason::HopLimitExceeded);
+                        }
+                        if discovered.len() > limits.max_files_per_slice {
+                            return Err(Reason::FileLimitExceeded);
+                        }
+                        queue.insert((hop + 1, target));
+                    }
+                    Ok(())
+                };
+                for reference in refs {
+                    if let Some((spec, target)) =
+                        resolve_py_ref(root, &path, reference, deadline, &mut enqueue)?
+                    {
+                        enqueue(target.clone())?;
+                        slice.imports.insert((path.clone(), spec), target);
+                    }
+                }
+            }
         }
         slice.files.insert(path, module);
     }
@@ -396,7 +705,7 @@ mod tests {
 
         std::fs::write(root.join("helper.ts"), "export const x = 1;").unwrap();
         assert_eq!(
-            cancel_after(2, Reason::SliceTimeout, || resolve(
+            cancel_after(2, Reason::SliceTimeout, || resolve_js(
                 &root,
                 Path::new("input.js"),
                 "./helper.js",

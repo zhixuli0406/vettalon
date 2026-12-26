@@ -1,6 +1,7 @@
 //! Bounded static evidence attached to existing findings in shadow mode.
 
 mod flow;
+mod flow_py;
 mod source;
 
 use std::collections::BTreeMap;
@@ -71,6 +72,7 @@ pub enum IncompleteReason {
     DuplicateFindingId,
     DynamicImportUnresolved,
     AmbiguousImport,
+    ImportReferenceLimitExceeded,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -142,7 +144,7 @@ pub struct Report {
     pub by_finding: BTreeMap<String, Evidence>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     Command,
     Path,
@@ -248,14 +250,21 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
                             &mut remaining,
                         )
                     })
-                    .and_then(|slice| {
-                        flow::classify(
+                    .and_then(|slice| match slice.language {
+                        source::Language::JsTs => flow::classify(
                             &slice,
                             family,
                             line as usize,
                             limits.max_import_hops,
                             deadline,
-                        )
+                        ),
+                        source::Language::Python => flow_py::classify(
+                            &slice,
+                            family,
+                            line as usize,
+                            limits.max_import_hops,
+                            deadline,
+                        ),
                     });
                 match result {
                     Ok((classification, chain)) => Outcome::Evaluated {

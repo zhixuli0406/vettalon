@@ -1,0 +1,194 @@
+[
+  {
+    "case": "case_01",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "case_02",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "case_03",
+    "entry": "entry.py",
+    "line": 5,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "case_04",
+    "entry": "entry.py",
+    "line": 5,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "case_05",
+    "entry": "entry.py",
+    "line": 9,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "case_06",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "case_07",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "case_08",
+    "entry": "entry.py",
+    "line": 5,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "case_09",
+    "entry": "entry.py",
+    "line": 7,
+    "cwe": 77,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "case_10",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "case_11",
+    "entry": "entry.py",
+    "line": 5,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "case_12",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "case_13",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "case_14",
+    "entry": "entry.py",
+    "line": 3,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "case_15",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "case_16",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "case_17",
+    "entry": "entry.py",
+    "line": 10,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "case_18",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "case_19",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "case_20",
+    "entry": "entry.py",
+    "line": 8,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "case_21",
+    "entry": "entry.py",
+    "line": 5,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "case_22",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "case_23",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "case_24",
+    "entry": "entry.py",
+    "line": 6,
+    "cwe": 77,
+    "positive": true,
+    "cross_file": true
+  }
+]

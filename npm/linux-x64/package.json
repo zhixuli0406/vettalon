@@ -1,6 +1,6 @@
 {
   "name": "@vettalon/linux-x64",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "author": "Dudu Technology Ltd.",
   "description": "vettalon binary for Linux x64",
   "license": "Apache-2.0",

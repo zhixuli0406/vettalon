@@ -4,6 +4,19 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.17.0]
+
+### Added
+
+- Bounded deterministic Python (`.py`) AST slicing for `CWE-77`/`CWE-78` command flow and `CWE-22` path flow using `tree-sitter-python@0.25.0` (MIT), with explicit `.pyi` stub exclusion, strict per-language import isolation, and preservation of all 7 resource limits and shadow zero-suppression invariants.
+- Original Clean-Room Python static evidence benchmark (`benchmarks/py-ast-slice/`) with balanced 24-case tuning and frozen 24-case holdout suites plus boundary fixtures.
+- Zero-source historical MCP advisory index (`docs/HISTORICAL-MCP-ADVISORY-INDEX.md`) documenting primary-source verified fixed `CWE-78`/`CWE-22` advisories, out-of-scope boundaries, and abstract defensive fix pattern cards.
+
+### Changed
+
+- Synchronize open-source workspace, CLI crates (`vettalon`, `vettalon-contract`), and npm distribution manifests to `0.17.0` with MSRV `1.88.0` lockfile parity.
+- Refresh `npm/vettalon` metadata, bilingual README quick-start and editions pointers, and release-notes footer.
+
 ## [0.16.0]
 
 ### Changed
