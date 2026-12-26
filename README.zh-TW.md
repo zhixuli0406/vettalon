@@ -16,6 +16,16 @@
 
 Vettalon 替安全 finding 提供第二意見，並留下可以重跑的紀錄，來源可以是它自己的掃描，也可以是別的工具：多家 AI 模型分工審查，再由另一家模型試著推翻每一個發現；留下來的每一筆都帶著證據等級、還缺的證明與最強反證。沒做完的就標成沒做完，最後由人判定。換一家廠商的模型來覆核，只是多一個不同的審查者，兩個模型仍可能犯同樣的錯；能實際執行的 finding，以執行結果為準。`refuted` 只是模型的判斷，不能當成誤報的證明：C2 校準實測（SastBench 120 題，Anthropic、OpenAI、xAI 三家 verifier）中，每家都推翻了一半以上的真漏洞，59 個真漏洞有 28 個被三家一致推翻。見 [C2 結果](benchmarks/c2/reports/README.md)。
 
+## 快速開始
+
+```bash
+npm install -g vettalon
+vettalon scan . --ast-slice
+```
+
+若要啟用深度審查，請先[設定模型](#安裝)，再加上 `--profile deep`。
+[比較開源與商用版本](https://vettalon.dudustudio.monster/#editions)。
+
 ![Vettalon demo](docs/assets/demo.gif)
 
 開源掃描器（semgrep、gitleaks、cargo-audit）先跑一輪確定性檢查，`--profile deep` 再加上 AI 審查。現有的 AI 安全審查工具大多綁定單一模型；Vettalon 可以混用 Claude、Codex、Grok 這類訂閱制 CLI，也能接任何 OpenAI 相容 API 和本機 Ollama。每個模型的回覆都要通過嚴格的格式合約和零 LLM 的位置檢查，捏造了檔名或行號的發現在交給 verifier 之前就會被攔下，維持未覆核的 `candidate`。
@@ -272,7 +282,7 @@ jobs:
 
 `--variant-seeds` 會多連 `api.github.com`；`--malicious-signals` 會向同一批套件登錄處多查 metadata；`mal-index update` 連 `osv-vulnerabilities.storage.googleapis.com`。詳見[資料流](docs/DATA-FLOW.md)。
 
-付費的 Vettalon Pro 另可把獵捕報告產成企業供應鏈報告（Word／PDF／HTML）。
+付費的 Vettalon Pro 另可把獵捕報告產成企業供應鏈報告（PDF／HTML／JSON）。
 
 ### 程式代理工具鏈稽核（`vettalon toolchain`）
 
@@ -325,7 +335,7 @@ vettalon verification mcp run --target ./server.py --image-config ./image-config
 
 `vettalon verification mcp run` 在所有必檢防禦項目通過時回傳退出碼 0。遇到不合規、未完成或錯誤時回傳 2。`vettalon receipt verify-package` 回傳 0 表示指定的完整性或簽章驗證通過，評估結果仍須查閱收據的 `observations`。請遵循[授權使用政策](docs/DUAL-USE-POLICY.md)。
 
-Vettalon 0.15.0 可用 `vettalon scan --ast-slice` 為既有發現附上有資源上限的 JS/TS 靜態證據。使用 `--ast-slice-strict` 時，未完成的切片會觸發退出碼 2，優先順序詳見 [JS/TS 靜態證據](docs/AST-SLICING.md)。
+Vettalon 0.17.0 可用 `vettalon scan --ast-slice` 為既有發現附上有資源上限的 JS/TS 與 Python 靜態證據。使用 `--ast-slice-strict` 時，未完成的切片會觸發退出碼 2，優先順序詳見 [靜態 AST 證據](docs/AST-SLICING.md)。
 
 ### 政策門檻（`--gate`）
 
@@ -600,7 +610,7 @@ vettalon receipt verify reproduce-receipt.json --key cosign.pub \
 
 可選用 ML-DSA-65 混合簽章：簽署加上 `--pq-key`，驗證同時指定 `--pq-pub` 與 `--pq-sig`，兩層都通過才算驗證成功；需要 OpenSSL 3.5 以上、未滿 5。cosign／OpenSSL 與上層路徑須由 root 或自己擁有，且群組與其他使用者不可寫入（root 擁有的 sticky 上層目錄除外）；Homebrew 預設路徑會被拒絕，請複製到私人目錄並設定 `VETTALON_COSIGN`／`VETTALON_OPENSSL`。詳見 [收據簽章說明](docs/explain/receipt_signing.md)（`vettalon explain receipt_signing`）。
 
-**複測交付封包。** `vettalon receipt package` 將重新驗證過的 `retest` 報告、`reproduce` 與 `fix check` 收據整理成目錄或 zip，附上繁中／英文 Markdown 紀錄、證據索引及 SHA-256 manifest；任一輸入不合規則就拒絕整包。`vettalon receipt verify-package <dir|zip>` 重新檢查檔案集合、雜湊與收據，並重繪紀錄比對位元組；`vettalon receipt engagement-template` 產生委託資料 TOML 範本，空白欄位保留為未記錄。這是工具重跑紀錄，不是人工滲透複測；PCI DSS v4.0.1 11.4.4 與共契的欄位對照不構成合規聲明，且尚未核對標準原文。付費的 Vettalon Pro 另可把通過驗證的封包產成 DOCX／PDF。見 `vettalon explain retest_package`。
+**複測交付封包。** `vettalon receipt package` 將重新驗證過的 `retest` 報告、`reproduce` 與 `fix check` 收據整理成目錄或 zip，附上繁中／英文 Markdown 紀錄、證據索引及 SHA-256 manifest；任一輸入不合規則就拒絕整包。`vettalon receipt verify-package <dir|zip>` 重新檢查檔案集合、雜湊與收據，並重繪紀錄比對位元組；`vettalon receipt engagement-template` 產生委託資料 TOML 範本，空白欄位保留為未記錄。這是工具重跑紀錄，不是人工滲透複測；PCI DSS v4.0.1 11.4.4 與共契的欄位對照不構成合規聲明，且尚未核對標準原文。付費的 Vettalon Pro 另可把通過驗證的封包產成 PDF／HTML／JSON。見 `vettalon explain retest_package`。
 
 ```sh
 vettalon receipt engagement-template --lang zh-TW > engagement.toml
@@ -672,7 +682,7 @@ cargo clippy --all-targets
 
 這個 repo 是 Vettalon 的開源核心：上面列的掃描、多模型分工與跨家族覆核、PoC 沙箱、SARIF、提交草稿全部免費，沒有功能鎖或次數限制。
 
-另有付費的 Vettalon Pro，提供桌面 App、本機 dashboard（可設時間預算、隨時取消掃描，並有檢視供應鏈獵捕結果、產生上游揭露草稿的「供應鏈」分頁），以及對齊台灣資安檢測報告慣例的企業報告產生器（PDF／Word／HTML）。Pro 讀的是同一份 `scan --report` JSON，核心不依賴 Pro。
+另有付費的 Vettalon Pro，提供桌面 App、本機 dashboard（可設時間預算、隨時取消掃描，並有檢視供應鏈獵捕結果、產生上游揭露草稿的「供應鏈」分頁），以及對齊台灣資安檢測報告慣例的企業報告產生器（PDF／HTML／JSON）。Pro 讀的是同一份 `scan --report` JSON，核心不依賴 Pro。
 
 Pro 需要授權金鑰，詳見 [官網](https://vettalon.dudustudio.monster/#editions)。桌面 App 支援 Apple Silicon Mac、Windows 10／11（x64）與 Linux（x86_64），不支援 Intel Mac，安裝檔在[下載頁](https://vettalon.dudustudio.monster/download/)。開源核心不需要授權，也不會檢查授權；上面的 CLI 在 Intel Mac 上照常可用。
 

@@ -6,7 +6,7 @@
 
 <div align="center">
 
-**English** · [繁體中文](README.zh-TW.md)
+**English** · [Traditional Chinese](README.zh-TW.md)
 
 </div>
 
@@ -15,6 +15,16 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15717/badge)](https://www.bestpractices.dev/projects/15717)
 
 Vettalon gives you a second opinion on security findings, backed by records you can rerun, whether they come from its own scan or from another tool: AI models from several vendors split up the review, a model from a different vendor tries to refute each finding, and every finding that survives carries its evidence level, the proof still missing and the strongest counterevidence. Anything unfinished stays marked unfinished, and a human makes the final call. A verifier from another vendor is a different reviewer; it does not make the two models' errors independent, so where Vettalon can run a finding, the run decides. Treat `refuted` as a model's opinion, not proof of a false positive: in our C2 calibration run (120 SastBench items, verifiers from Anthropic, OpenAI and xAI) each verifier refuted more than half of the real vulnerabilities, and all three refuted 28 of the 59 real ones. See [the C2 results](benchmarks/c2/reports/README.md).
+
+## Quick start
+
+```bash
+npm install -g vettalon
+vettalon scan . --ast-slice
+```
+
+Add `--profile deep` after [configuring a model](#install).
+Compare [open-source and commercial editions](https://vettalon.dudustudio.monster/#editions).
 
 ![Vettalon demo](docs/assets/demo.gif)
 
@@ -43,16 +53,6 @@ You can use both: findings from another tool can go into `vettalon verify` as a 
 Scan summaries show `candidates → refuted → needs_human → poc_differential → fix_verified → human_confirmed`, with scanner findings counted separately. The same derived counts appear in the SARIF run property `vettalon.funnel`. Counts describe retained AI findings and can overlap. Target reproduction is not counted because reproduce receipts are not stored in reports. See [layer definitions](docs/explain/evidence_funnel.md) or `vettalon explain evidence_funnel`.
 
 When a failed CLI invocation or HTTP error explicitly reports exhausted allowance, a scan-local breaker stops later calls for that model id. Successful replies and transient 429 rate limits do not trip it. Affected modules are `deferred` with reason `provider_usage_limit`; the run remains `incomplete` / `units_failed`. Verifier exhaustion leaves findings unverified. Save with `--save`, restore allowance, then rerun the same command to prioritize those saved gaps within the existing module and scope limits. Prior loading must remain enabled. See [provider_usage_limit](docs/explain/provider_usage_limit.md).
-
-## Quick start
-
-```bash
-npm install -g vettalon                # macOS / Linux; or build from source, see "Install"
-vettalon scan .                        # open-source scanners only (free; local scanners, see network prerequisites)
-vettalon scan . --profile deep --report report.json --sarif report.sarif   # add the AI audit
-```
-
-Deep mode needs at least one model; see [Install](#install) for the options.
 
 ## Sample output
 
@@ -289,7 +289,7 @@ Three opt-in additions, all off by default:
 
 `--variant-seeds` adds requests to `api.github.com`; `--malicious-signals` adds metadata requests to the same registries; `mal-index update` reaches `osv-vulnerabilities.storage.googleapis.com`. See [data flow](docs/DATA-FLOW.md).
 
-The paid Vettalon Pro can also turn a hunt report into an enterprise supply-chain report (Word/PDF/HTML).
+The paid Vettalon Pro can also turn a hunt report into an enterprise supply-chain report (PDF / HTML / JSON).
 
 ### Agent toolchain audit (`vettalon toolchain`)
 
@@ -342,7 +342,7 @@ Run `vettalon verification mcp check-scope --target <directory> --scratch <direc
 
 An MCP receipt bundle is a ZIP or directory containing `manifest.json`, `record.json`, and an optional detached `signature.ed25519`. The manifest uses `vettalon.mcp-receipt-bundle/1` and declares the record's byte length and SHA-256. The record uses `vettalon.mcp-receipt/1` and binds the repository, transport, candidate digest, verifier and sandbox profile, expiry, and typed observations. An external Ed25519 SPKI PEM key verifies the signature over the UTF-8 domain `vettalon.mcp-receipt/1`, a zero byte, and the exact manifest bytes. The result is `record_verifiable` with `integrity_only` or `signature_verified` assurance.
 
-Vettalon 0.15.0 can attach bounded JS/TS static evidence to existing findings with `vettalon scan --ast-slice`. Use `--ast-slice-strict` to fail on incomplete slices. See [Static JS/TS evidence](docs/AST-SLICING.md).
+Vettalon 0.17.0 can attach bounded JS/TS and Python static evidence to existing findings with `vettalon scan --ast-slice`. Use `--ast-slice-strict` to fail on incomplete slices. See [Static AST evidence](docs/AST-SLICING.md).
 
 ### Policy gates (`--gate`)
 
@@ -617,7 +617,7 @@ The receipt becomes the subject (by SHA-256) of an in-toto Statement v1 and the 
 
 Optional ML-DSA-65 hybrid signing uses `--pq-key` to sign and `--pq-pub` with `--pq-sig` to verify; both layers must pass. It requires OpenSSL >= 3.5 and < 5. cosign/OpenSSL and their ancestors must be owned by root or you and not group- or world-writable (root-owned sticky ancestors excepted). Homebrew’s default layout is refused: copy tools into a private directory and set `VETTALON_COSIGN` / `VETTALON_OPENSSL`. See [receipt signing](docs/explain/receipt_signing.md) (`vettalon explain receipt_signing`).
 
-**Retest delivery package.** `vettalon receipt package` builds a directory or zip from revalidated `retest` reports, `reproduce` and `fix check` receipts, with Chinese/English Markdown records, evidence references and a SHA-256 manifest; any invalid input refuses the whole package. `vettalon receipt verify-package <dir|zip>` checks the file set, hashes and receipts again and re-renders the records for a byte comparison. `vettalon receipt engagement-template` prints an engagement TOML template; blank fields stay "not recorded". This is a tool re-run record, not a manual penetration retest. The PCI DSS v4.0.1 11.4.4 and 共契 field mapping makes no compliance claim and has not yet been checked against the source standards. The paid Vettalon Pro can also turn a verified package into DOCX/PDF. See `vettalon explain retest_package`.
+**Retest delivery package.** `vettalon receipt package` builds a directory or zip from revalidated `retest` reports, `reproduce` and `fix check` receipts, with Chinese/English Markdown records, evidence references and a SHA-256 manifest; any invalid input refuses the whole package. `vettalon receipt verify-package <dir|zip>` checks the file set, hashes and receipts again and re-renders the records for a byte comparison. `vettalon receipt engagement-template` prints an engagement TOML template; blank fields stay "not recorded". This is a tool re-run record, not a manual penetration retest. The PCI DSS v4.0.1 11.4.4 and enterprise procurement field mapping makes no compliance claim and has not yet been checked against the source standards. The paid Vettalon Pro can also turn a verified package into PDF / HTML / JSON. See `vettalon explain retest_package`.
 
 ```sh
 vettalon receipt engagement-template --lang zh-TW > engagement.toml
@@ -691,7 +691,7 @@ cargo clippy --all-targets
 
 This repo is the open-source core of Vettalon. Everything listed above (scanning, multi-model splitting and cross-family verification, the PoC sandbox, SARIF, disclosure drafts) is free, with no feature locks or usage limits.
 
-There is also a paid Vettalon Pro. It provides a desktop app, a local dashboard (set a time budget, cancel a scan at any time, plus a "Supply chain" tab for viewing hunt results and generating upstream disclosure drafts), and an enterprise report generator that follows the conventions of Taiwanese security assessment reports (PDF/Word/HTML). Pro reads the same `scan --report` JSON, and the core does not depend on Pro.
+There is also a paid Vettalon Pro. It provides a desktop app, a local dashboard (set a time budget, cancel a scan at any time, plus a "Supply chain" tab for viewing hunt results and generating upstream disclosure drafts), and an enterprise report generator that follows the conventions of Taiwanese security assessment reports (PDF / HTML / JSON). Pro reads the same `scan --report` JSON, and the core does not depend on Pro.
 
 Pro needs a license key; see the [website](https://vettalon.dudustudio.monster/#editions). The desktop app runs on Apple Silicon Macs, Windows 10/11 (x64) and Linux (x86_64); Intel Macs are not supported. Installers are on the [download page](https://vettalon.dudustudio.monster/en/download/). The open-source core needs no license and never checks for one; the CLI above still runs on Intel Macs.
 

@@ -1,6 +1,6 @@
 # Repository audit policy
 
-Vettalon 0.13.0 reads `vettalon.policy.toml` from the resolved project root when present. The policy applies to `scan`, `toolchain audit`, `deps-check`, and `verification gate`. For a saved report, the original project root recorded in the report is used for discovery. `--policy PATH` selects a file inside that root. `--no-policy` opts out of repository policy discovery.
+Vettalon 0.17.0 reads `vettalon.policy.toml` from the resolved project root when present. The policy applies to `scan`, `toolchain audit`, `deps-check`, and `verification gate`. For a saved report, the original project root recorded in the report is used for discovery. `--policy PATH` selects a file inside that root. `--no-policy` opts out of repository policy discovery.
 
 Vettalon starts with the command defaults, applies `[defaults]`, applies the command section, and then applies explicitly specified CLI values. An absent automatic policy preserves the existing command defaults. An invalid policy or an unreadable explicitly selected policy returns exit 2. The policy file must be a regular UTF-8 file at most 256 KiB, with an in-root resolved path.
 

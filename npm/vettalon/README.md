@@ -9,35 +9,21 @@ This npm package installs the prebuilt Vettalon CLI for supported macOS and
 Linux platforms. The platform binary is delivered by an optional
 `@vettalon/*` package with the same version.
 
-## Install
+## 30-second quick start
+
+On macOS or Linux (arm64 or x64), open a terminal in a repository you are
+authorized to review.
 
 ```bash
 npm install --global vettalon
-vettalon --version
+vettalon scan . --ast-slice
 ```
 
-Supported targets:
-
-- macOS arm64 and x64
-- Linux arm64 and x64
-
-Windows is not currently supported. Building from source requires Rust 1.88 or
-later; see the [repository README](https://github.com/zhixuli0406/vettalon#install).
-
-## Quick start
-
-```bash
-# Deterministic scanner pass. Optional local scanners run when installed.
-vettalon scan .
-
-# Add the multi-model audit and write machine-readable reports.
-vettalon scan . --profile deep --report report.json --sarif report.sarif
-```
-
-Deep mode requires at least one configured model. Sandboxed proof-of-concept
-execution additionally requires Docker and a pre-pulled image. Installation,
-model setup, exit codes, and security boundaries are documented in the
-[full README](https://github.com/zhixuli0406/vettalon#readme).
+The scan can attach bounded static evidence to command and path findings in
+JavaScript, TypeScript, and Python. See the [repository](https://github.com/zhixuli0406/vettalon)
+and the [AST slicing guide](https://github.com/zhixuli0406/vettalon/blob/main/docs/AST-SLICING.md).
+Compare the open-source CLI and commercial editions on the
+[editions page](https://vettalon.dudustudio.monster/#editions).
 
 ## Data and trust boundaries
 

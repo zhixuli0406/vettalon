@@ -41,7 +41,7 @@ JSON uses `vettalon.gate/1` and `vg-rules-1`. It includes counts, per-finding tr
 
 ## Legal disclosure
 
-Disclosure version 1 applies to Vettalon v0.12.0. Evidence is scoped to the time and conditions recorded in the report.
+Disclosure version 1 applies to Vettalon v0.17.0. Evidence is scoped to the time and conditions recorded in the report.
 
 - Verified-backed findings reflect point-in-time reproduction under bounded sandbox conditions only. No warranty or guarantee covers zero false positives, zero false negatives, or the absence of unknown vulnerabilities.
 - The unverified denominator includes items without automatic reproduction under the applicable environment, scope, and sandbox limits. It does not imply safety or low risk. Manual review remains required.

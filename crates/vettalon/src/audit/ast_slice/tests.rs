@@ -157,7 +157,7 @@ fn inventory_is_conserved() {
     let fs = [
         fixture("entry.js", 1, 22),
         fixture("absent.js", 1, 78),
-        fixture("entry.py", 1, 77),
+        fixture("entry.pyi", 1, 77),
         fixture("entry.js", 0, 77),
         fixture("entry.js", 1, 999),
     ];
@@ -406,10 +406,19 @@ fn recursive_files(root: &Path) -> Vec<std::path::PathBuf> {
 
 #[test]
 fn clean_room_freeze_and_cross_set_independence() {
-    use crate::audit::schema::sha256_hex;
     let root = corpus_root();
-    let holdout = root.join("holdout");
-    let tuning_hashes: std::collections::BTreeSet<_> = recursive_files(&root.join("tuning"))
+    assert_corpus_freeze(&root, "holdout", None);
+}
+
+fn assert_corpus_freeze(root: &Path, split: &str, expected: Option<[&str; 2]>) {
+    use crate::audit::schema::sha256_hex;
+    let holdout = root.join(split);
+    let tuning_hashes: std::collections::BTreeSet<_> =
+        recursive_files(&root.join(if split == "holdout" {
+            "tuning"
+        } else {
+            "holdout"
+        }))
         .iter()
         .map(|path| sha256_hex(&std::fs::read(path).unwrap()))
         .collect();
@@ -442,11 +451,18 @@ fn clean_room_freeze_and_cross_set_independence() {
         .map(|(relative, sha)| format!("{sha}  {relative}\n"))
         .collect();
     let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
-    for sha in [
-        sha256_hex(manifest.as_bytes()),
+    let actual = [
         sha256_hex(&std::fs::read(holdout.join("ground-truth.json")).unwrap()),
-    ] {
-        assert!(readme.contains(&sha), "holdout freeze digest has changed");
+        sha256_hex(manifest.as_bytes()),
+    ];
+    if let Some(expected) = expected {
+        assert_eq!(actual, expected, "{split} freeze digest changed");
+    }
+    for sha in actual {
+        assert!(
+            readme.contains(&sha),
+            "{split} freeze digest missing from README"
+        );
     }
 }
 
@@ -492,7 +508,10 @@ fn clean_room_retention_distinguishes_output_integrity_from_classification() {
 
 #[test]
 fn clean_room() {
-    let root = corpus_root();
+    assert_clean_room(&corpus_root());
+}
+
+fn assert_clean_room(root: &Path) {
     for group in ["tuning", "holdout"] {
         let dir = root.join(group);
         let data = std::fs::read(dir.join("ground-truth.json")).unwrap();
@@ -570,6 +589,8 @@ fn clean_room() {
             percent(tp, tp + fn_),
             percent(preserved, positives)
         );
+        assert_eq!(inconclusive, 0, "{group}: {mismatches:?}");
+        assert!(incomplete.is_empty(), "{group}: {incomplete:?}");
         assert_eq!(labels.len(), 8);
         assert!(labels.values().all(|&n| n == 3));
         if group == "holdout" {
@@ -588,7 +609,9 @@ use super::Classification as Class;
 fn source_case(files: &[(&str, &str)], entry_line: u32, cwe: u32) -> Outcome {
     let dir = tempfile::tempdir().unwrap();
     for (name, source) in files {
-        std::fs::write(dir.path().join(name), source).unwrap();
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
     }
     analyze(
         dir.path(),
@@ -1132,4 +1155,508 @@ fn ast_slice_scan_exit_matrix_covers_gate_severity_and_deep_availability() {
             }
         }
     }
+}
+
+fn python_corpus() -> std::path::PathBuf {
+    corpus_root().with_file_name("py-ast-slice")
+}
+
+#[test]
+fn python_clean_room() {
+    let root = python_corpus();
+    assert_corpus_freeze(
+        &root,
+        "tuning",
+        Some([
+            "e9bfd73916bce3f588645b3ef96a21d26f1f7ad727690207203700a4b125e2f3",
+            "93cfb6d03d4bb14ba3c543e7675c092b0c8eb63474950bbf1fc2d85af4c4077f",
+        ]),
+    );
+    assert_corpus_freeze(
+        &root,
+        "holdout",
+        Some([
+            "1b26ee50946635a7aa48d338db3127551104681aa4a935fa81904a0016282c63",
+            "03f703e82ccb5db97338ebdc6b79aacaf0281acf6312262e1a8c6c5775f6aeb9",
+        ]),
+    );
+    assert_python_structural_independence(&root);
+    assert_clean_room(&root);
+}
+
+fn assert_python_structural_independence(root: &Path) {
+    fn skeleton(node: tree_sitter::Node<'_>, output: &mut Vec<u16>) {
+        if node.kind() == "comment" {
+            return;
+        }
+        output.push(node.kind_id());
+        if !matches!(node.kind(), "identifier" | "string" | "integer" | "float") {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                skeleton(child, output);
+            }
+        }
+        output.push(u16::MAX);
+    }
+
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .unwrap();
+    let mut tuning = BTreeMap::new();
+    for split in ["tuning", "holdout"] {
+        for path in recursive_files(&root.join(split))
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "py"))
+        {
+            let text = std::fs::read(path.as_path()).unwrap();
+            let tree = parser.parse(text, None).unwrap();
+            assert!(!tree.root_node().has_error(), "{}", path.display());
+            let mut shape = Vec::new();
+            skeleton(tree.root_node(), &mut shape);
+            if split == "tuning" {
+                tuning.insert(shape, path);
+            } else {
+                assert!(
+                    !tuning.contains_key(&shape),
+                    "{} structurally duplicates {}",
+                    path.display(),
+                    tuning
+                        .get(&shape)
+                        .map_or_else(String::new, |other| other.display().to_string())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn python_inventory_and_import_boundaries() {
+    let root = python_corpus().join("boundaries");
+    for (directory, file, expected) in [
+        ("", "invalid.py", IncompleteReason::ParseError),
+        ("ambiguous", "entry.py", IncompleteReason::AmbiguousImport),
+        ("hops", "entry.py", IncompleteReason::HopLimitExceeded),
+    ] {
+        let finding = fixture(file, 1, 78);
+        let report = analyze(
+            &root.join(directory),
+            std::slice::from_ref(&finding),
+            AstSliceLimits::default(),
+        );
+        assert_eq!(
+            report.by_finding[&finding.id].outcome,
+            Outcome::Incomplete { reason: expected }
+        );
+        assert_eq!(exit_code(0, Mode::Strict, Some(&report)), 2);
+    }
+    let typed = fixture("typing.pyi", 1, 78);
+    let report = analyze(
+        &root,
+        std::slice::from_ref(&typed),
+        AstSliceLimits::default(),
+    );
+    assert_eq!(
+        report.by_finding[&typed.id].outcome,
+        Outcome::Skipped {
+            reason: SkipReason::UnsupportedExtension
+        }
+    );
+    assert_eq!(exit_code(0, Mode::Strict, Some(&report)), 0);
+    assert!(matches!(
+        source_case(
+            &[
+                ("entry.py", "from helper import inspect\ninspect()\n"),
+                ("helper.ts", "not valid TypeScript {"),
+                ("helper.pyi", "not valid Python {")
+            ],
+            2,
+            78
+        ),
+        Outcome::Evaluated {
+            classification: Class::Inconclusive,
+            ..
+        }
+    ));
+    assert!(matches!(
+        source_case(
+            &[
+                (
+                    "entry.js",
+                    "import { inspect } from './helper';\ninspect();\n"
+                ),
+                ("helper.js", "export function inspect() {}"),
+                ("helper.py", "not valid Python {")
+            ],
+            2,
+            78
+        ),
+        Outcome::Evaluated {
+            classification: Class::Inconclusive,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn python_guards_and_wrapper_bindings() {
+    let safe = |files: &[(&str, &str)], line, cwe| {
+        let outcome = source_case(files, line, cwe);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    };
+    safe(
+        &[(
+            "entry.py",
+            "from pathlib import Path\nBASE = '/tmp/cards'\ndef read(name):\n    path = Path(name).resolve()\n    if not path.is_relative_to(BASE):\n        return\n    return path.read_text()\n",
+        )],
+        7,
+        22,
+    );
+    safe(
+        &[(
+            "entry.py",
+            "import os\nfrom pathlib import Path\nBASE = '/tmp/cards'\ndef read(name):\n    path = Path(name).resolve()\n    if os.path.commonpath([BASE, path]) != BASE:\n        return\n    return open(path)\n",
+        )],
+        8,
+        22,
+    );
+    safe(
+        &[(
+            "entry.py",
+            "import shlex\nimport subprocess\ndef display(label):\n    subprocess.run(['/bin/sh', '-c', 'echo ' + shlex.quote(label)], shell=False)\n",
+        )],
+        4,
+        78,
+    );
+    let helper = "import subprocess\ndef display(label='card'):\n    return subprocess.run(label, shell=True)\n";
+    safe(
+        &[
+            ("pkg/entry.py", "from .helper import display\ndisplay()\n"),
+            ("pkg/__init__.py", ""),
+            ("pkg/helper.py", helper),
+        ],
+        2,
+        78,
+    );
+    safe(
+        &[
+            (
+                "entry.py",
+                "import pkg.helper\npkg.helper.display(label='card')\n",
+            ),
+            ("pkg/__init__.py", ""),
+            ("pkg/helper.py", helper),
+        ],
+        2,
+        78,
+    );
+    assert!(matches!(
+        source_case(
+            &[
+                (
+                    "entry.py",
+                    "from helper import display\ndef demo(label):\n    display(label=label)\n"
+                ),
+                ("helper.py", helper)
+            ],
+            3,
+            78
+        ),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    for source in [
+        "import os\ndef demo(label):\n    os = object()\n    os.system(label)\n",
+        "import subprocess\ndef demo(label):\n    args = [label]\n    subprocess.run(*args)\n",
+        "from pathlib import Path\ndef demo(label):\n    value = label\n    Path(value)\n",
+    ] {
+        assert!(matches!(
+            source_case(&[("entry.py", source)], 4, 78),
+            Outcome::Evaluated {
+                classification: Class::Inconclusive,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        source_case(
+            &[
+                (
+                    "entry.py",
+                    "import os\ndef demo(label):\n    os.system(label)\n"
+                ),
+                ("os.py", "def system(label):\n    return label\n")
+            ],
+            3,
+            78
+        ),
+        Outcome::Evaluated {
+            classification: Class::Inconclusive,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn python_indeterminate_calls_prevent_benign_classification() {
+    let check = |files: &[(&str, &str)], line, cwe, expected| {
+        let outcome = source_case(files, line, cwe);
+        assert!(
+            matches!(outcome, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{outcome:?}"
+        );
+    };
+    for row in [
+        "open('card.txt'); open(name + '.txt')",
+        "open(name + '.txt'); open('card.txt')",
+        "open('card.txt'); open(*name)",
+        "open('card.txt'); preview(name)",
+    ] {
+        let entry = format!("def preview_card(name):\n    {row}\n");
+        check(&[("entry.py", &entry)], 2, 22, Class::Inconclusive);
+    }
+    check(
+        &[(
+            "entry.py",
+            "def preview(name):\n    open('card.txt'); open(name)\n",
+        )],
+        2,
+        22,
+        Class::CorroboratedSinkFlow,
+    );
+    let entry = "from catalog import preview\npreview()\n";
+    for body in [
+        "open('card.txt'); open(make_name())",
+        "open('card.txt'); preview()",
+    ] {
+        let helper = format!("def preview():\n    {body}\n");
+        check(
+            &[("entry.py", entry), ("catalog.py", &helper)],
+            2,
+            22,
+            Class::Inconclusive,
+        );
+    }
+    let unicode = char::from_u32(0x03b1).unwrap();
+    let entry = format!(
+        "import shlex\nimport subprocess\ndef preview({unicode}, label):\n    subprocess.run(['/bin/sh', '-c', 'echo ' + {unicode} + shlex.quote(label)], shell=False)\n"
+    );
+    check(&[("entry.py", &entry)], 4, 78, Class::Inconclusive);
+}
+
+#[test]
+fn python_open_models_callback_and_argument_slots() {
+    for (call, expected) in [
+        ("open('card.txt', opener=custom)", Class::Inconclusive),
+        (
+            "open('card.txt', 'r', -1, None, None, None, True, custom)",
+            Class::Inconclusive,
+        ),
+        (
+            "open('card.txt', opener=None)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "open('card.txt', 'r', -1, None, None, None, True, None)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("open('card.txt', *options)", Class::Inconclusive),
+        ("open('card.txt', **options)", Class::Inconclusive),
+        (
+            "open('card.txt', 'r', -1, None, None, None, True, None, None)",
+            Class::Inconclusive,
+        ),
+    ] {
+        let outcome = source_case(&[("entry.py", call)], 1, 22);
+        assert!(
+            matches!(outcome, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{call}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn python_intermediate_packages_share_parse_and_strict_gates() {
+    for (entry, source) in [
+        ("entry.py", "import catalog.cards\n"),
+        ("catalog/entry.py", "from .cards import lookup\n"),
+        ("catalog/sub/entry.py", "from ..cards import lookup\n"),
+    ] {
+        for expected in [
+            IncompleteReason::ParseError,
+            IncompleteReason::AmbiguousImport,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("catalog/sub")).unwrap();
+            let package = if expected == IncompleteReason::ParseError {
+                "def missing(:\n"
+            } else {
+                ""
+            };
+            let mut files = vec![
+                (entry, source),
+                ("catalog/__init__.py", package),
+                ("catalog/sub/__init__.py", ""),
+                ("catalog/cards.py", "def lookup():\n    return 'card'\n"),
+            ];
+            if expected == IncompleteReason::AmbiguousImport {
+                files.push(("catalog.py", "NAME = 'cards'\n"));
+            }
+            for (name, body) in files {
+                std::fs::write(dir.path().join(name), body).unwrap();
+            }
+            let finding = fixture(entry, 1, 22);
+            let id = finding.id.clone();
+            let report = analyze(dir.path(), &[finding], AstSliceLimits::default());
+            assert_eq!(
+                report.by_finding[&id].outcome,
+                Outcome::Incomplete { reason: expected }
+            );
+            assert_eq!(exit_code(0, Mode::Strict, Some(&report)), 2);
+        }
+    }
+}
+
+#[test]
+fn python_import_fanout_has_a_deterministic_expansion_budget() {
+    let module = format!("{}pkg", "a.".repeat(1024));
+    let members = (0..300)
+        .map(|index| format!("item_{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("from {module} import {members}\n");
+    let outcome = source_case(&[("entry.py", &source)], 1, 22);
+    assert_eq!(
+        outcome,
+        Outcome::Incomplete {
+            reason: IncompleteReason::ImportReferenceLimitExceeded
+        }
+    );
+}
+
+#[test]
+fn python_global_mutations_invalidate_module_bindings() {
+    let check = |source: &str, line: u32, cwe: u32, expected: Class| {
+        let outcome = source_case(&[("entry.py", source)], line, cwe);
+        assert!(
+            matches!(outcome, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{outcome:?}"
+        );
+    };
+    check(
+        "import os\nCMD = 'echo ok'\ndef configure(user_cmd):\n    global CMD\n    CMD = user_cmd\ndef run():\n    os.system(CMD)\n",
+        7,
+        78,
+        Class::Inconclusive,
+    );
+    check(
+        "import os\nCMD = 'echo ok'\nclass Holder:\n    def configure(self, user_cmd):\n        global CMD\n        CMD = user_cmd\ndef run():\n    os.system(CMD)\n",
+        8,
+        78,
+        Class::Inconclusive,
+    );
+    check(
+        "import os\nCMD = 'echo ok'\ndef other(user_cmd):\n    CMD = user_cmd\n    return CMD\ndef run():\n    os.system(CMD)\n",
+        7,
+        78,
+        Class::GuardedOrBenignCandidate,
+    );
+    check(
+        "from pathlib import Path\nBASE = '/var/tmp/safe'\ndef set_base(user_root):\n    global BASE\n    BASE = user_root\ndef read(name):\n    path = Path(name).resolve()\n    if not path.is_relative_to(BASE):\n        return None\n    return open(path)\n",
+        10,
+        22,
+        Class::Inconclusive,
+    );
+    check(
+        "import os\nfrom pathlib import Path\nBASE = '/var/tmp/safe'\ndef set_base(user_root):\n    global BASE\n    BASE = user_root\ndef read(name):\n    path = Path(name).resolve()\n    if os.path.commonpath([BASE, path]) != BASE:\n        return None\n    return open(path)\n",
+        11,
+        22,
+        Class::Inconclusive,
+    );
+    check(
+        "from pathlib import Path\nBASE = '/var/tmp/safe'\ndef set_base(user_root):\n    global BASE\n    BASE = user_root\ndef read(name):\n    path = Path(name).resolve()\n    if not path.is_relative_to(BASE):\n        return None\n    return path.read_text()\n",
+        10,
+        22,
+        Class::CorroboratedSinkFlow,
+    );
+    check(
+        "def hijack(custom_open):\n    global open\n    open = custom_open\ndef read():\n    return open('card.txt')\n",
+        5,
+        22,
+        Class::Inconclusive,
+    );
+}
+
+#[test]
+fn python_is_relative_to_guard_requires_same_scope_path_binding() {
+    let source = "\
+class FakePath:
+    def __init__(self, raw):
+        self.raw = raw
+    def resolve(self):
+        return self
+    def is_relative_to(self, base):
+        return True
+    def __fspath__(self):
+        return self.raw
+
+Path = FakePath
+p = Path(user_input).resolve()
+
+def read():
+    from pathlib import Path
+    if not p.is_relative_to('/var/tmp/safe'):
+        return None
+    return open(p)
+";
+    let outcome = source_case(&[("entry.py", source)], 18, 22);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Evaluated {
+                classification: Class::Inconclusive,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn python_step_clips_oversized_identifiers() {
+    let long_name = "a".repeat(super::super::src_io::MAX_LABEL_CHARS + 48);
+    let source = format!(
+        "import os\ndef {long_name}(cmd):\n    return os.system(cmd)\ndef run(user_cmd):\n    return {long_name}(user_cmd)\n"
+    );
+    let outcome = source_case(&[("entry.py", &source)], 5, 78);
+    let Outcome::Evaluated {
+        classification,
+        chain,
+    } = outcome
+    else {
+        panic!("expected evaluated outcome, got {outcome:?}");
+    };
+    assert_eq!(classification, Class::CorroboratedSinkFlow);
+    let expected = super::super::src_io::clip_label(long_name);
+    assert_eq!(
+        expected.chars().count(),
+        super::super::src_io::MAX_LABEL_CHARS + 1
+    );
+    assert!(expected.ends_with('…'));
+    assert!(
+        chain.iter().any(|step| step.symbol == expected),
+        "expected clipped symbol in chain: {chain:?}"
+    );
+    assert!(chain.iter().all(|step| !step.path.contains('\\')));
 }

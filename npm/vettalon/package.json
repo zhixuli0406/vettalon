@@ -1,32 +1,23 @@
 {
   "name": "vettalon",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Multi-model security audit for your own code: AI models from different vendors find bugs and a different-vendor model refutes each one. Local-first, bring your own model.",
   "license": "Apache-2.0",
-  "author": {
-    "name": "Dudu Technology Ltd.",
-    "url": "https://vettalon.dudustudio.monster/"
-  },
+  "author": "Dudu Technology Ltd.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/zhixuli0406/vettalon.git",
     "directory": "npm/vettalon"
   },
-  "homepage": "https://github.com/zhixuli0406/vettalon#readme",
+  "homepage": "https://vettalon.dudustudio.monster/",
   "bugs": {
     "url": "https://github.com/zhixuli0406/vettalon/issues"
   },
   "keywords": [
     "security",
-    "sast",
+    "static-analysis",
     "code-audit",
-    "vulnerability-scanner",
-    "llm",
-    "ai-security",
-    "cross-check",
-    "rust",
-    "cli",
-    "vettalon"
+    "cli"
   ],
   "bin": {
     "vettalon": "bin/vettalon"
@@ -34,15 +25,17 @@
   "files": [
     "README.md",
     "bin",
-    "scripts"
+    "scripts",
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
     "postinstall": "node scripts/install.js"
   },
   "optionalDependencies": {
-    "@vettalon/darwin-arm64": "0.16.0",
-    "@vettalon/darwin-x64": "0.16.0",
-    "@vettalon/linux-x64": "0.16.0",
-    "@vettalon/linux-arm64": "0.16.0"
+    "@vettalon/darwin-arm64": "0.17.0",
+    "@vettalon/darwin-x64": "0.17.0",
+    "@vettalon/linux-x64": "0.17.0",
+    "@vettalon/linux-arm64": "0.17.0"
   }
 }

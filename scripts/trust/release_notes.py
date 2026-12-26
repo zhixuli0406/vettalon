@@ -3,7 +3,7 @@
 
 The release workflow passes the output as `body_path`; softprops/action-gh-release
 puts it in front of GitHub's generated notes (PR list). The body carries the
-version's "升級須知 / Upgrade notes" subsection, when it has one, and a link to
+version's bilingual upgrade notes subsection, when it has one, and a link to
 the full CHANGELOG entry. A tag whose version has no `## [X.Y.Z]` section fails:
 the CHANGELOG must be cut before tagging, or upgrade steps would never reach the
 release page.
@@ -17,7 +17,7 @@ import re
 import sys
 from pathlib import Path
 
-UPGRADE_HEADING = '### 升級須知 / Upgrade notes'
+UPGRADE_HEADING = '### \u5347\u7d1a\u9808\u77e5 / Upgrade notes'
 TAG = re.compile(r'v(\d+\.\d+\.\d+)')
 DEFAULT_REPO = 'zhixuli0406/vettalon'
 
@@ -83,8 +83,17 @@ def release_body(changelog: str, tag: str, repo: str = DEFAULT_REPO) -> str:
     parts = []
     notes = upgrade_notes(section)
     if notes:
-        parts.append(f'## 升級須知 / Upgrade notes\n\n{notes}')
-    parts.append(f'完整變更 / Full changes: [CHANGELOG.md]({link})')
+        parts.append(f'## \u5347\u7d1a\u9808\u77e5 / Upgrade notes\n\n{notes}')
+    parts.append(f'\u5b8c\u6574\u8b8a\u66f4 / Full changes: [CHANGELOG.md]({link})')
+    parts.append(
+        '## Get started\n\n'
+        '- Install the CLI with `npm install -g vettalon`.\n'
+        '- Set up CI with [vettalon-action](https://github.com/zhixuli0406/vettalon-action).\n'
+        f'- Read the [documentation](https://github.com/{repo}/tree/{tag}/docs).\n'
+        '- Compare [editions](https://vettalon.dudustudio.monster/'
+        '?utm_source=github&utm_medium=release&utm_campaign=vettalon-release#editions).\n\n'
+        'Use Vettalon for authorized defensive review. Evidence requires human assessment.'
+    )
     return '\n\n'.join(parts) + '\n'
 
 

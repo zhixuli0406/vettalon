@@ -1,0 +1,194 @@
+[
+  {
+    "case": "command-local-constant-1",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "path-local-constant-1",
+    "entry": "entry.py",
+    "line": 3,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "command-reference-constant-1",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "path-reference-constant-1",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "command-local-input-1",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "path-local-input-1",
+    "entry": "entry.py",
+    "line": 3,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "command-reference-input-1",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "path-reference-input-1",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "command-local-constant-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "path-local-constant-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "command-reference-constant-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 77,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "path-reference-constant-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "command-local-input-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 77,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "path-local-input-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "command-reference-input-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 77,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "path-reference-input-2",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "command-local-constant-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "path-local-constant-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": false
+  },
+  {
+    "case": "command-reference-constant-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "path-reference-constant-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": false,
+    "cross_file": true
+  },
+  {
+    "case": "command-local-input-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "path-local-input-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": false
+  },
+  {
+    "case": "command-reference-input-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 78,
+    "positive": true,
+    "cross_file": true
+  },
+  {
+    "case": "path-reference-input-3",
+    "entry": "entry.py",
+    "line": 4,
+    "cwe": 22,
+    "positive": true,
+    "cross_file": true
+  }
+]
