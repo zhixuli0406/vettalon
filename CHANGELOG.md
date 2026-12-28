@@ -4,6 +4,14 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.17.1]
+
+### Security
+
+- Updated the locked versions of `serde_json`, `url`, `rustix`, and fuzz TLS and runtime dependencies to address RustSec advisories. Replaced yanked `serde` and `pin-project-lite` releases.
+- Upgraded to `ed25519-dalek` 3.0, `curve25519-dalek` 5.1, and SPKI 0.8. Tests using frozen Dalek 2.2 MCP receipts verify both legacy signatures and byte-identical re-encoding under Dalek 3.0.
+- Enabled Cargo advisory checks for the CLI and fuzz workspaces. The `chrono` unmaintained advisory is tracked through 2027-06-30 while maintainers plan the timestamp dependency migration.
+
 ## [0.17.0]
 
 ### Added
