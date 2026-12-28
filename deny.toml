@@ -1,5 +1,10 @@
 [advisories]
 yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Vettalon maintainers track a dedicated migration from chrono while preserving timestamp formats. This advisory concerns maintenance status.", expiry = "2027-06-30" },
+]
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]

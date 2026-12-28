@@ -381,6 +381,67 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn mcp_receipt_v2_golden() {
+        // Synthetic receipt and key captured with ed25519-dalek 2.2.0.
+        const RECORD_V2: &[u8] = br#"{"schema":"vettalon.mcp-receipt/1","repo_id":"example/project","transport":"stdio","affected_version":"1.2.3","cwe":[345],"verifier_version":"1","target_immutable_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandbox_isolation_profile":"offline-container/1","network_mode":"none","reverify_trigger":"image_artifact_configuration_or_policy_change","expires_at":"2026-01-02T00:00:00Z","observations":[{"class":"protocol_conformance","outcome":"observed"}]}"#;
+        const MANIFEST_V2: &[u8] = br#"{"schema":"vettalon.mcp-receipt-bundle/1","files":[{"path":"record.json","bytes":491,"sha256":"17b3314480362f78ccde67bcb7cb3e9976b51f8879cfcde3b8e1ed5fbffc71bb"}]}"#;
+        const SIGNATURE_V2: [u8; 64] = [
+            0x0a, 0xb8, 0x2a, 0xe0, 0xc3, 0x22, 0xed, 0x3e, 0x17, 0x0f, 0xa9, 0x22, 0xb0, 0x20,
+            0x02, 0x70, 0xe8, 0x55, 0x85, 0x97, 0x80, 0xce, 0xd0, 0xb7, 0x98, 0xb4, 0x46, 0xac,
+            0xfc, 0x67, 0x34, 0xb6, 0xbf, 0x42, 0x39, 0x0d, 0x39, 0x96, 0xec, 0x34, 0xd7, 0x95,
+            0xc3, 0x99, 0xa5, 0xf6, 0x9e, 0xda, 0x42, 0x55, 0xd8, 0x83, 0xd9, 0xe2, 0x57, 0xa6,
+            0x80, 0x23, 0x66, 0xdd, 0x51, 0xe5, 0x27, 0x0e,
+        ];
+        const PUBLIC_V2: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA4oqJcHUzMr1y/vQT5rCy7xtKrdp6osFB8jNxKmh2s1E=\n-----END PUBLIC KEY-----\n";
+
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let package = root.join("receipt.zip");
+        let public = root.join("public.pem");
+        fs::write(&public, PUBLIC_V2).unwrap();
+
+        let mut frozen = write::Files::from([
+            (MANIFEST.into(), MANIFEST_V2.to_vec()),
+            (RECORD.into(), RECORD_V2.to_vec()),
+        ]);
+        fs::write(&package, write::zip_bytes(&frozen).unwrap()).unwrap();
+        assert_eq!(
+            verify_package(&package, None, now).unwrap().assurance,
+            Assurance::IntegrityOnly
+        );
+
+        frozen.insert(SIGNATURE.into(), SIGNATURE_V2.to_vec());
+        fs::write(&package, write::zip_bytes(&frozen).unwrap()).unwrap();
+        assert_eq!(
+            verify_package(&package, Some(&public), now)
+                .unwrap()
+                .assurance,
+            Assurance::SignatureVerified
+        );
+
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let actual =
+            encode_signed_package(RECORD_V2, now, |bytes| Ok(key.sign(bytes).to_bytes())).unwrap();
+        assert_eq!(verify::read_zip(&actual).unwrap(), frozen);
+        assert_eq!(
+            key.verifying_key()
+                .to_public_key_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+                .unwrap(),
+            PUBLIC_V2
+        );
+
+        frozen.get_mut(SIGNATURE).unwrap()[0] ^= 1;
+        fs::write(&package, write::zip_bytes(&frozen).unwrap()).unwrap();
+        assert_eq!(
+            verify_package(&package, Some(&public), now).unwrap_err(),
+            "mcp_receipt_invalid_signature"
+        );
+    }
+
+    #[test]
     fn receipt_schema_integrity_signature_expiry_and_drafts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
