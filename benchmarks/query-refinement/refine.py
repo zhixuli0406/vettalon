@@ -15,6 +15,22 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 RULE_ID = "python-eval-exec-usage"
+BUNDLED_RULE_IDS = frozenset({
+    RULE_ID,
+    "python-subprocess-shell-true",
+    "python-yaml-load-unsafe",
+    "javascript-eval-usage",
+    "javascript-child-process-exec",
+    "generic-hardcoded-private-key",
+    "javascript-imported-process-command",
+    "python-subprocess-dynamic-command",
+    "python-os-command",
+    "javascript-filesystem-path",
+    "python-open-path",
+    "python-pathlib-io",
+    "python-shutil-path",
+    "python-git-repo-path",
+})
 CONTRACT = "finite-input-to-dynamic-evaluation-v1"
 RULE_SOURCE = ROOT / "crates/vettalon/src/audit/scanners/semgrep.rs"
 INSTALL = ROOT / "reports/evidence-acceptance/semgrep-live-20261016/installation-v1/venv"
@@ -77,7 +93,7 @@ def extract_rules(source):
     full = match.group(1)
     blocks = list(re.finditer(rb"(?m)^  - id: ([^\r\n]+)", full))
     ids = [item.group(1).decode("ascii") for item in blocks]
-    if len(ids) != 6 or len(set(ids)) != 6 or ids.count(RULE_ID) != 1:
+    if len(ids) != len(BUNDLED_RULE_IDS) or set(ids) != BUNDLED_RULE_IDS:
         raise ValueError("unexpected-bundled-rule-scope")
     position = ids.index(RULE_ID)
     end = blocks[position + 1].start() if position + 1 < len(blocks) else len(full)
@@ -488,7 +504,7 @@ class Experiment:
 
     def run(self):
         full, baseline = extract_rules(ordinary(RULE_SOURCE).read_bytes())
-        self.store.put("queries/bundled-six.yml", full)
+        self.store.put("queries/bundled-rules.yml", full)
         self.store.put("queries/baseline.yml", baseline)
         original = self.scan("dev-baseline", baseline, self.dev, "dev")
         selected, selected_obs, used, revisions = baseline, original, set(), []

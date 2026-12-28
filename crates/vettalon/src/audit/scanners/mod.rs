@@ -32,8 +32,13 @@ pub use exec::{
 pub(crate) use exec::{git_for_security_test, git_test_command};
 pub mod gitleaks;
 pub mod semgrep;
+pub(super) mod tree_sitter_static;
 
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use exec::{RunLimits, run_capped};
 
@@ -71,7 +76,133 @@ pub async fn run_all(repo_root: &Path) -> (Vec<EngineRun>, Vec<EngineMissing>, V
     )
     .await;
 
+    let cancellation = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let token = Arc::clone(&cancellation.0);
+    let root = repo_root.to_path_buf();
+    match tokio::task::spawn_blocking(move || tree_sitter_static::run(&root, &token)).await {
+        Ok((run, candidates)) => {
+            engines_run.push(run);
+            findings.extend(candidates);
+        }
+        Err(error) => engines_run.push(EngineRun {
+            engine: tree_sitter_static::ENGINE_NAME.into(),
+            findings_count: 0,
+            duration_ms: 0,
+            parse_error: Some(format!("static worker failed: {error}")),
+            timed_out: false,
+        }),
+    }
+
     (engines_run, engines_missing, findings)
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Consolidate fresh scanner candidates before diff, triage and slice processing.
+pub(super) fn merge_static_candidates(findings: &mut Vec<Finding>) {
+    use std::collections::{HashMap, HashSet};
+
+    use crate::audit::schema::{
+        EvidenceItem, EvidenceKind, FindingKind, FindingStatus, compute_finding_id,
+    };
+    use tree_sitter_static::call_span;
+
+    let key = |finding: &Finding| {
+        if finding.status != FindingStatus::Candidate || finding.kind != FindingKind::StaticAnalysis
+        {
+            return None;
+        }
+        let line = finding.line.filter(|line| *line > 0)?;
+        let (span, unique) = call_span(finding)?;
+        let family = match finding.cwe.as_deref()? {
+            "CWE-77" | "CWE-78" => "CWE-78",
+            "CWE-22" => "CWE-22",
+            _ => return None,
+        };
+        if span.api.cwe() != family {
+            return None;
+        }
+        Some(((finding.file.clone(), line, span), unique))
+    };
+
+    let mut builtin = HashMap::new();
+    for (index, finding) in findings.iter().enumerate() {
+        if finding.source_engine == tree_sitter_static::ENGINE_NAME
+            && let Some((key, true)) = key(finding)
+        {
+            builtin
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
+    }
+
+    let mut merged = HashSet::new();
+    let mut semgrep_ids = HashMap::new();
+    for index in 0..findings.len() {
+        if findings[index].source_engine != semgrep::ENGINE_NAME {
+            continue;
+        }
+        let target =
+            key(&findings[index]).and_then(|(key, _)| builtin.get(&key).copied().flatten());
+        if let Some(target) = target {
+            let source = &findings[index];
+            let evidence = source
+                .evidence
+                .iter()
+                .filter(|item| item.source != tree_sitter_static::CALL_SPAN_SOURCE)
+                .cloned()
+                .chain(std::iter::once(EvidenceItem {
+                    kind: EvidenceKind::StaticHit,
+                    source: semgrep::ENGINE_NAME.into(),
+                    detail: format!(
+                        "Matched rule {} (original finding {})",
+                        source.rule_id, source.id
+                    ),
+                    recorded_at: chrono::Utc::now().to_rfc3339(),
+                }))
+                .collect::<Vec<_>>();
+            let severity = source.severity;
+            findings[target].severity = findings[target].severity.max(severity);
+            findings[target].evidence.extend(evidence);
+            merged.insert(index);
+        } else {
+            // Older Semgrep IDs used full source lines. Preserve the first ID
+            // and distinguish further calls when a line contains identical hits.
+            let finding = &mut findings[index];
+            let Some((span, _)) = call_span(finding) else {
+                continue;
+            };
+            let signature = (span, finding.cwe.clone());
+            let first = semgrep_ids
+                .entry(finding.id.clone())
+                .or_insert_with(|| signature.clone());
+            if *first != signature {
+                finding.id = compute_finding_id(
+                    &finding.source_engine,
+                    &finding.rule_id,
+                    &finding.file,
+                    finding.line,
+                    &format!(
+                        "{}:{}:{:?}:{:?}:{}",
+                        span.start_byte, span.end_byte, span.api, finding.cwe, finding.snippet
+                    ),
+                );
+            }
+        }
+    }
+    let mut index = 0;
+    findings.retain(|_| {
+        let keep = !merged.contains(&index);
+        index += 1;
+        keep
+    });
 }
 
 /// Executed engines with failed or partial output cannot prove a complete scan.

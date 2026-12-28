@@ -4,6 +4,19 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.18.0]
+
+### Added
+
+- Built-in offline Tree-sitter discovery of command execution and path candidates in JavaScript, TypeScript, and Python.
+- Apache-2.0 bundled Semgrep command and path rules with explicit CWE metadata. Exact, unambiguous cross-engine matches use the built-in candidate ID and retain each engine's provenance and original run count.
+- Offline four-column historical MCP Dev benchmark with pinned snapshot metadata and a source-free AST Oracle output.
+
+### Changed
+
+- AST evidence follows Python lexical functions under decorators, tracks input through supported containers and strings, distinguishes executable selection from data arguments, and covers more bound command and path APIs.
+- AST path evidence recognizes supported one-hop imported containment predicates. JavaScript and TypeScript data imports remain opaque, and Python package initializers expand selected re-exports within existing budgets.
+
 ## [0.17.1]
 
 ### Security

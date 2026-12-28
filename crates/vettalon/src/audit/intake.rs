@@ -46,7 +46,7 @@ const SKIP_DIR_NAMES: &[&str] = &[
 /// basename; macOS AppleDouble files (`._name`) are matched by prefix.
 const SKIP_FILE_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "ehthumbs.db", "desktop.ini"];
 
-fn is_os_metadata_file(name: &str) -> bool {
+pub(super) fn is_os_metadata_file(name: &str) -> bool {
     SKIP_FILE_NAMES.contains(&name) || name.starts_with("._")
 }
 
@@ -129,7 +129,7 @@ impl RootIgnoredDirs {
         out
     }
 
-    fn reads_dir(&self, root: &Path, rel: &str) -> bool {
+    pub(super) fn reads_dir(&self, root: &Path, rel: &str) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         !SKIP_DIR_NAMES.contains(&name)
             && !root.join(rel).join(".git").is_dir()
