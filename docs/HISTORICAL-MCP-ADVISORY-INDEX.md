@@ -2,7 +2,7 @@
 
 Editorial selection and commentary © 2026 Dudu Technology Ltd.
 
-- This index uses advisory metadata only. The clean-room benchmarks use independently authored synthetic stubs. No third-party source, exploit payloads, live upstream reproduction, or upstream scanning was used.
+- This index uses advisory metadata only. The clean-room benchmarks use independently authored synthetic stubs. A separate offline Dev benchmark uses pinned read-only historical snapshots for static scoring.
 - Fixed versions are historical records verified on 2026-12-25. The index provides context for defensive review. It assigns no security rating, score, or accusation and excludes advisories without a recorded fix.
 - The index uses plain names and includes no logos. Vettalon claims no endorsement or affiliation. Discovery and disclosure credit belongs to the third-party researchers.
 - Synthetic results carry no detection-rate or accuracy guarantee. Known boundaries include Windows `.cmd` argument reparsing, runtime symlink TOCTOU, and CWE-88, CWE-59 and CWE-918.
@@ -20,7 +20,7 @@ Editorial selection and commentary © 2026 Dudu Technology Ltd.
 | `CVE-2025-53110` | [GHSA-hc55-p739-j48w](https://github.com/advisories/GHSA-hc55-p739-j48w) | `2025-07-01` | `npm:@modelcontextprotocol/server-filesystem` (TS/JS) | `>= 2025.1.14, < 2025.7.1` → `2025.7.1` | `CWE-22` |
 | `CVE-2025-6514` | [GHSA-6xpm-ggf7-wc3p](https://github.com/advisories/GHSA-6xpm-ggf7-wc3p) | `2025-07-09` | `npm:mcp-remote` (TS/JS) | `>= 0.0.5, < 0.1.16` → `0.1.16` | `CWE-78` |
 
-The CWE categories correspond to the independent Python and JS/TS benchmark families. The table does not associate benchmark cases with any upstream code.
+The CWE categories correspond to the independent Python and JS/TS benchmark families. The clean-room cases remain independent of upstream code. The historical Dev benchmark records advisory attribution, revision pairs and source locators without redistributing code. See [Historical MCP static benchmark](../benchmarks/historical-mcp/README.md).
 
 ## Known boundaries
 

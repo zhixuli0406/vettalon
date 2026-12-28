@@ -103,6 +103,7 @@ pub mod sarif;
 pub mod sarif_input;
 mod scanners;
 mod since_last;
+mod sink_catalog;
 mod src_io;
 #[cfg(test)]
 pub(crate) use scanners::git_test_command;
@@ -518,8 +519,14 @@ pub async fn run_scan_with_progress(
     let mut since_last_base = None;
     let mut since_last_supplements = Vec::new();
     if opts.since_last {
-        if let Some(selected) =
-            since_last::select(home_dir, &repo_root, mode, opts.attack_classes).await
+        if let Some(selected) = since_last::select(home_dir, &repo_root, mode, opts.attack_classes)
+            .await
+            .filter(|selection| {
+                selection.base.engines_run.iter().any(|run| {
+                    run.engine == scanners::tree_sitter_static::ENGINE_NAME
+                        && !scanners::runs_failed(std::slice::from_ref(run))
+                })
+            })
         {
             let since_last::Selection {
                 name,
@@ -612,6 +619,7 @@ pub async fn run_scan_with_progress(
     progress.phase(Phase::Scanners, "running OSS scanners");
     let (mut engines_run, mut engines_missing, mut findings) = scanners::run_all(&repo_root).await;
     normalize_scanner_paths(&repo_root, &mut findings);
+    scanners::merge_static_candidates(&mut findings);
     if let Some(diff) = &diff {
         diff.annotate_findings(&mut findings);
     }
@@ -1025,7 +1033,15 @@ pub async fn cmd_scan(home_dir: &Path, opts: ScanOptions) -> i32 {
     cmd_scan_with(home_dir, opts, false).await
 }
 
-fn final_scan_exit(
+pub(crate) fn static_engine_failed(evaluated: &AuditReport) -> bool {
+    evaluated.engines_run.iter().any(|run| {
+        run.engine == scanners::tree_sitter_static::ENGINE_NAME
+            && scanners::runs_failed(std::slice::from_ref(run))
+    })
+}
+
+/// Apply the CLI verdict to an already evaluated scan report.
+pub fn final_scan_exit(
     evaluated: &AuditReport,
     fail_on: Option<Severity>,
     allow_incomplete: bool,
@@ -1041,7 +1057,11 @@ fn final_scan_exit(
     {
         return report::AI_UNAVAILABLE_EXIT;
     }
-    ast_slice::exit_code(ordinary, mode, slice)
+    let exit = ast_slice::exit_code(ordinary, mode, slice);
+    if mode == ast_slice::Mode::Strict && !allow_incomplete && static_engine_failed(evaluated) {
+        return exit.max(ast_slice::STRICT_INCOMPLETE_EXIT);
+    }
+    exit
 }
 
 fn finalize_scan_findings(report: &mut AuditReport, opts: &ScanOptions, repo_root: &Path) {
@@ -1224,7 +1244,9 @@ pub async fn cmd_scan_with_policy(
         println!(
             "Static AST Evidence: {total_units} units, {evaluated} evaluated, {skipped} skipped, {incomplete} incomplete"
         );
-        if opts.ast_slice == ast_slice::Mode::Strict && incomplete > 0 {
+        if opts.ast_slice == ast_slice::Mode::Strict
+            && (incomplete > 0 || !allow_incomplete && static_engine_failed(&audit_report))
+        {
             println!("AST strict decision: incomplete");
         }
     }
@@ -2577,10 +2599,17 @@ pub async fn cmd_validate(report_path: &Path) -> i32 {
 /// prefix so they become repo-relative (the report validator requires a
 /// safe repo-relative path), then recompute the id and root fingerprint.
 fn normalize_scanner_paths(repo_root: &Path, findings: &mut [schema::Finding]) {
-    let root = repo_root.to_string_lossy().to_string();
+    let root = repo_root.to_string_lossy();
+    #[cfg(windows)]
+    let root = root.replace('\\', "/");
     for f in findings.iter_mut() {
+        #[cfg(windows)]
+        let normalized_file = f.file.replace('\\', "/");
+        #[cfg(windows)]
+        let mut p = normalized_file.as_str();
+        #[cfg(not(windows))]
         let mut p = f.file.as_str();
-        if let Some(rest) = p.strip_prefix(root.as_str())
+        if let Some(rest) = p.strip_prefix(&*root)
             && let Some(rest) = rest.strip_prefix('/')
         {
             p = rest;
@@ -3105,6 +3134,132 @@ mod tests {
             run_scan(home.path(), &opts(file)).await,
             Err(ScanError::NotADirectory(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn builtin_static_candidates_are_unverified_in_shadow_and_off() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("io.py"), "open(path)\n").unwrap();
+        let mut options = opts(dir.path().to_path_buf());
+        let off = run_scan(home.path(), &options).await.unwrap();
+        options.ast_slice = ast_slice::Mode::Shadow;
+        let mut shadow = run_scan(home.path(), &options).await.unwrap();
+        assert!(validator::validate_report(&shadow).is_empty());
+        let engine = shadow
+            .engines_run
+            .iter()
+            .find(|run| run.engine == scanners::tree_sitter_static::ENGINE_NAME)
+            .unwrap();
+        assert_eq!(engine.findings_count, 1);
+        assert_eq!(off.findings.len(), 1);
+        assert_eq!(shadow.findings.len(), off.findings.len());
+        assert_eq!(shadow.findings[0].id, off.findings[0].id);
+        let id = shadow.findings[0].id.clone();
+        assert!(
+            shadow
+                .ast_slice
+                .as_ref()
+                .unwrap()
+                .by_finding
+                .contains_key(&id)
+        );
+        for report in [&off, &shadow] {
+            let gate = verified_gate::evaluate_report(report, &verified_gate::Policy::default());
+            assert_eq!(gate.total_active_findings, 1);
+            assert_eq!(gate.verified_backed_count, 0);
+            assert_eq!(gate.unverified_denominator, gate.total_active_findings);
+        }
+        triage::apply(
+            &mut shadow,
+            &id,
+            triage::Decision::Suppressed,
+            "Fixture operator decision",
+        )
+        .unwrap();
+        assert_eq!(shadow.findings[0].status, schema::FindingStatus::Suppressed);
+    }
+
+    #[tokio::test]
+    async fn builtin_parse_failure_propagates_to_incomplete_run_and_gate() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.py"), "open(").unwrap();
+        let mut options = opts(dir.path().to_path_buf());
+        options.ast_slice = ast_slice::Mode::Strict;
+        let report = run_scan(home.path(), &options).await.unwrap();
+        assert_eq!(report.run_status, RunStatus::Incomplete);
+        assert_eq!(
+            report.incomplete_reason,
+            Some(IncompleteReason::UnitsFailed)
+        );
+        assert!(validator::validate_report(&report).is_empty());
+        let gate = verified_gate::evaluate_report(&report, &verified_gate::Policy::default());
+        assert_eq!(gate.exit_code(), 2);
+        assert_eq!(report.ast_slice.as_ref().unwrap().summary.total_units, 0);
+        assert_eq!(gate.total_active_findings, 0);
+        assert_eq!(
+            gate.total_active_findings,
+            gate.verified_backed_count + gate.unverified_denominator
+        );
+        let verdict = |report, allow_incomplete| {
+            final_scan_exit(
+                report,
+                Some(Severity::High),
+                allow_incomplete,
+                None,
+                options.ast_slice,
+                None,
+            )
+        };
+        assert_eq!(verdict(&report, false), ast_slice::STRICT_INCOMPLETE_EXIT);
+        assert_eq!(verdict(&report, true), 0);
+
+        let mut deep = report.clone();
+        deep.profile.mode = schema::ProfileMode::Deep;
+        deep.incomplete_reason = Some(IncompleteReason::EngineUnavailable);
+        assert_eq!(verdict(&deep, false), super::report::AI_UNAVAILABLE_EXIT);
+
+        assert_eq!(
+            final_scan_exit(
+                &report,
+                Some(Severity::High),
+                false,
+                Some(gate.exit_code()),
+                options.ast_slice,
+                report.ast_slice.as_ref()
+            ),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_finding_reaches_strict_slice_with_an_unresolved_import() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("io.js"),
+            "const fs = require('fs');\nrequire(name);\nfs.readFile(path);\n",
+        )
+        .unwrap();
+        let mut options = opts(dir.path().to_path_buf());
+        options.ast_slice = ast_slice::Mode::Strict;
+        let report = run_scan(home.path(), &options).await.unwrap();
+        assert_eq!(report.run_status, RunStatus::Complete);
+        let slice = report.ast_slice.as_ref().unwrap();
+        assert_eq!(slice.summary.total_units, 1);
+        assert_eq!(slice.summary.incomplete, 1);
+        assert_eq!(
+            final_scan_exit(
+                &report,
+                Some(Severity::High),
+                false,
+                None,
+                options.ast_slice,
+                Some(slice)
+            ),
+            2
+        );
     }
 
     #[tokio::test]

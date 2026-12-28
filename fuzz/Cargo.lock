@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "vettalon"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "vettalon-contract"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "percent-encoding",
  "serde",

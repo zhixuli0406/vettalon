@@ -1,0 +1,220 @@
+{
+  "schema": 1,
+  "split": "dev",
+  "attribution": {
+    "publisher": "GitHub Advisory Database",
+    "license": "CC-BY-4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "source": "https://github.com/advisories",
+    "adaptation": "Selected advisory identifiers, CWEs, revision pairs, and independently recorded evaluation locators."
+  },
+  "cases": [
+    {
+      "cve": "CVE-2025-68143",
+      "advisory": "https://github.com/advisories/GHSA-5cgr-j3jf-jw3v",
+      "repo": "modelcontextprotocol/servers",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/git",
+        "full": "."
+      },
+      "pre": {
+        "sha": "f1f6f3473de4569ce6ff2bd1c0200e92785524b0",
+        "locations": [
+          {
+            "file": "src/git/src/mcp_server_git/server.py",
+            "line": 188
+          }
+        ]
+      },
+      "post": {
+        "sha": "eac56e7bcde48fb64d5a973924d05d69a7d876e6",
+        "locations": []
+      },
+      "post_fix_removed": true,
+      "post_fix_removed_symbol": {
+        "file": "src/git/src/mcp_server_git/server.py",
+        "symbol": "git_init",
+        "absent_calls": [
+          "Repo.init"
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-68145",
+      "advisory": "https://github.com/advisories/GHSA-j22h-9j4x-23w5",
+      "repo": "modelcontextprotocol/servers",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/git",
+        "full": "."
+      },
+      "pre": {
+        "sha": "9e5d5b8e4b5dd6fa4fc84cad5eb291568024aad4",
+        "locations": [
+          {
+            "file": "src/git/src/mcp_server_git/server.py",
+            "line": 363
+          }
+        ]
+      },
+      "post": {
+        "sha": "a37158bc1555ce0b1121ea98a3e740119d7fc8c7",
+        "locations": [
+          {
+            "file": "src/git/src/mcp_server_git/server.py",
+            "line": 387
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-27735",
+      "advisory": "https://github.com/advisories/GHSA-vjqx-cfc4-9h6v",
+      "repo": "modelcontextprotocol/servers",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/git",
+        "full": "."
+      },
+      "pre": {
+        "sha": "dcb47d2d94a3a33340053d2df550ae68d2795a3f",
+        "locations": [
+          {
+            "file": "src/git/src/mcp_server_git/server.py",
+            "line": 135
+          }
+        ]
+      },
+      "post": {
+        "sha": "862e717ff714987bd5577318df09858e14883863",
+        "locations": [
+          {
+            "file": "src/git/src/mcp_server_git/server.py",
+            "line": 136
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-62801",
+      "advisory": "https://github.com/advisories/GHSA-rj5c-58rq-j5g5",
+      "repo": "PrefectHQ/fastmcp",
+      "cwe": "CWE-78",
+      "scopes": {
+        "subpackage": "src/fastmcp/cli",
+        "full": "."
+      },
+      "pre": {
+        "sha": "2a20f54617a37213ed83894a8c2f0ac38a2e83a3",
+        "locations": [
+          {
+            "file": "src/fastmcp/cli/install/cursor.py",
+            "line": 58
+          }
+        ]
+      },
+      "post": {
+        "sha": "5f8461b7f0eec7c6af7d7d6d8b52db909b411244",
+        "locations": [
+          {
+            "file": "src/fastmcp/cli/install/cursor.py",
+            "line": 58
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-64340",
+      "advisory": "https://github.com/advisories/GHSA-m8x7-r2rg-vh5g",
+      "repo": "PrefectHQ/fastmcp",
+      "cwe": "CWE-78",
+      "scopes": {
+        "subpackage": "src/fastmcp/cli",
+        "full": "."
+      },
+      "pre": {
+        "sha": "8fdb3cc27c92a0a29aaa3edd0577054b15e3eb52",
+        "locations": [
+          {
+            "file": "src/fastmcp/cli/install/claude_code.py",
+            "line": 141
+          }
+        ]
+      },
+      "post": {
+        "sha": "b2d4cc90e5b7cecdd49dbe3329982deaf2a19245",
+        "locations": [
+          {
+            "file": "src/fastmcp/cli/install/claude_code.py",
+            "line": 143
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-53110",
+      "advisory": "https://github.com/advisories/GHSA-hc55-p739-j48w",
+      "repo": "modelcontextprotocol/servers",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/filesystem",
+        "full": "."
+      },
+      "pre": {
+        "sha": "1088c30f05e505335cf381c0032ada2608b7983c",
+        "locations": [
+          {
+            "file": "src/filesystem/index.ts",
+            "line": 73
+          },
+          {
+            "file": "src/filesystem/index.ts",
+            "line": 594
+          }
+        ]
+      },
+      "post": {
+        "sha": "cc99bdabdcad93a58877c5f3ab20e21d4394423d",
+        "locations": [
+          {
+            "file": "src/filesystem/index.ts",
+            "line": 87
+          },
+          {
+            "file": "src/filesystem/index.ts",
+            "line": 621
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-6514",
+      "advisory": "https://github.com/advisories/GHSA-6xpm-ggf7-wc3p",
+      "repo": "punkpeye/mcp-remote",
+      "cwe": "CWE-78",
+      "scopes": {
+        "subpackage": "src",
+        "full": "."
+      },
+      "pre": {
+        "sha": "3ad0fc047653e15b29b01d122848a729feb4ec78",
+        "locations": [
+          {
+            "file": "src/lib/node-oauth-client-provider.ts",
+            "line": 175
+          }
+        ]
+      },
+      "post": {
+        "sha": "607b226a356cb61a239ffaba2fb3db1c9dea4bac",
+        "locations": [
+          {
+            "file": "src/lib/node-oauth-client-provider.ts",
+            "line": 175
+          }
+        ]
+      }
+    }
+  ]
+}

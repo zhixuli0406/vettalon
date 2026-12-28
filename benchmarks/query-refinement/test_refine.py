@@ -25,13 +25,32 @@ def observation(relation="input_independent", hit=True, opcode="eval", literal=T
 class RefinementTests(unittest.TestCase):
     def setUp(self):
         self.source = Path(__file__).parents[2] / "crates/vettalon/src/audit/scanners/semgrep.rs"
-        self.full, self.base = refine.extract_rules(self.source.read_bytes())
+        self.source_bytes = self.source.read_bytes()
+        self.full, self.base = refine.extract_rules(self.source_bytes)
 
-    def test_baseline_is_exact_existing_block_and_retains_six_rules(self):
-        self.assertEqual(self.full.count(b"  - id:"), 6)
+    def test_baseline_is_exact_existing_block_and_retains_fourteen_rules(self):
+        self.assertEqual(self.full.count(b"  - id:"), 14)
         self.assertIn(self.base[7:].rstrip(), self.full)
         self.assertEqual(self.base.count(b"  - id:"), 1)
         self.assertIn(b"- pattern: eval(...)", self.base)
+
+    def test_bundled_rule_scope_drift_is_rejected(self):
+        removed = b"  - id: python-git-repo-path"
+        for label, source in (
+            ("missing", self.source_bytes.replace(removed, b"", 1)),
+            ("extra", self.source_bytes.replace(removed, b"  - id: extra-rule\n" + removed, 1)),
+            ("duplicate", self.source_bytes.replace(removed, b"  - id: python-os-command", 1)),
+            ("substituted", self.source_bytes.replace(removed, b"  - id: unexpected-rule", 1)),
+            ("missing-target", self.source_bytes.replace(
+                b"  - id: python-eval-exec-usage", b"  - id: unexpected-target", 1)),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "^unexpected-bundled-rule-scope$"):
+                refine.extract_rules(source)
+
+    def test_selected_baseline_pattern_drift_is_rejected(self):
+        changed = self.source_bytes.replace(b"          - pattern: exec(...)", b"          - pattern: compile(...)", 1)
+        with self.assertRaisesRegex(ValueError, "^baseline-changed-requires-review$"):
+            refine.extract_rules(changed)
 
     def test_no_mismatch_no_revision(self):
         for obs in (observation(hit=False), observation(relation="input_dependent"),

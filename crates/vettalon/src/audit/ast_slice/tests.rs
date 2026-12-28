@@ -1418,8 +1418,6 @@ fn python_indeterminate_calls_prevent_benign_classification() {
         );
     };
     for row in [
-        "open('card.txt'); open(name + '.txt')",
-        "open(name + '.txt'); open('card.txt')",
         "open('card.txt'); open(*name)",
         "open('card.txt'); preview(name)",
     ] {
@@ -1435,6 +1433,13 @@ fn python_indeterminate_calls_prevent_benign_classification() {
         22,
         Class::CorroboratedSinkFlow,
     );
+    for row in [
+        "open('card.txt'); open(name + '.txt')",
+        "open(name + '.txt'); open('card.txt')",
+    ] {
+        let entry = format!("def preview_card(name):\n    {row}\n");
+        check(&[("entry.py", &entry)], 2, 22, Class::CorroboratedSinkFlow);
+    }
     let entry = "from catalog import preview\npreview()\n";
     for body in [
         "open('card.txt'); open(make_name())",
@@ -1576,13 +1581,13 @@ fn python_global_mutations_invalidate_module_bindings() {
         "from pathlib import Path\nBASE = '/var/tmp/safe'\ndef set_base(user_root):\n    global BASE\n    BASE = user_root\ndef read(name):\n    path = Path(name).resolve()\n    if not path.is_relative_to(BASE):\n        return None\n    return open(path)\n",
         10,
         22,
-        Class::Inconclusive,
+        Class::CorroboratedSinkFlow,
     );
     check(
         "import os\nfrom pathlib import Path\nBASE = '/var/tmp/safe'\ndef set_base(user_root):\n    global BASE\n    BASE = user_root\ndef read(name):\n    path = Path(name).resolve()\n    if os.path.commonpath([BASE, path]) != BASE:\n        return None\n    return open(path)\n",
         11,
         22,
-        Class::Inconclusive,
+        Class::CorroboratedSinkFlow,
     );
     check(
         "from pathlib import Path\nBASE = '/var/tmp/safe'\ndef set_base(user_root):\n    global BASE\n    BASE = user_root\ndef read(name):\n    path = Path(name).resolve()\n    if not path.is_relative_to(BASE):\n        return None\n    return path.read_text()\n",
@@ -1659,4 +1664,663 @@ fn python_step_clips_oversized_identifiers() {
         "expected clipped symbol in chain: {chain:?}"
     );
     assert!(chain.iter().all(|step| !step.path.contains('\\')));
+}
+
+#[test]
+fn python_decorators_and_lexical_captures() {
+    for decorator in ["@dec", "@registry.register()"] {
+        let code = format!(
+            "import os\n{decorator}\nasync def outer(path):\n    root = '/root/' + path\n    def inner():\n        os.system(root)\n    return inner\n"
+        );
+        assert!(matches!(
+            source_case(&[("entry.py", &code)], 6, 78),
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                ..
+            }
+        ));
+    }
+    for (code, line, expected) in [
+        (
+            "import os\ndef outer(command):\n    def inner(command):\n        os.system(command)\n    inner('status')\n",
+            5,
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "import os\ndef outer(command):\n    def inner():\n        os.system(command)\n    return 'marker'\nouter('status')\n",
+            6,
+            Class::Inconclusive,
+        ),
+        (
+            "import os\ndef outer(command):\n    def inner():\n        os.system(unknown)\n    return inner\n",
+            4,
+            Class::Inconclusive,
+        ),
+    ] {
+        assert!(matches!(source_case(&[("entry.py", code)], line, 78),
+            Outcome::Evaluated { classification, .. } if classification == expected));
+    }
+}
+
+#[test]
+fn python_containers_distinguish_shell_input_from_data_arguments() {
+    for (call, expected) in [
+        (
+            "sp.run(['git', value], shell=True)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "sp.run(['git', value], stdin=None, stdout=None)",
+            Class::Inconclusive,
+        ),
+        ("sp.run((value, 'status'))", Class::CorroboratedSinkFlow),
+        (
+            "sp.run(['git', 'status'], text=True, encoding='utf8')",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "sp.run(f'print {value}', shell=True)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "sp.run('print ' + value, shell=True)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "sp.run({'input': value}['input'], shell=True)",
+            Class::CorroboratedSinkFlow,
+        ),
+        ("sp.run(['git', *value], shell=True)", Class::Inconclusive),
+    ] {
+        let source = format!("import subprocess as sp\ndef f(value):\n    {call}\n");
+        assert!(
+            matches!(source_case(&[("entry.py", &source)], 3, 78),
+            Outcome::Evaluated { classification, .. } if classification == expected),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn python_path_apis_resolve_receivers_and_secondary_paths() {
+    for (source, line) in [
+        (
+            "from git import Repo as Repository\ndef save(path):\n    Repository.init(path)\n",
+            3,
+        ),
+        (
+            "import git\ndef save(path):\n    repo = git.Repo('.')\n    repo.index.add([path])\n",
+            4,
+        ),
+        (
+            "from shutil import copy\ndef save(path):\n    copy('source', path)\n",
+            3,
+        ),
+        (
+            "import os\ndef save(path):\n    open(os.path.join('/root', path))\n",
+            3,
+        ),
+        (
+            "from zipfile import ZipFile\ndef inspect(path):\n    ZipFile(path)\n",
+            3,
+        ),
+    ] {
+        assert!(
+            matches!(
+                source_case(&[("entry.py", source)], line, 22),
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn js_data_import_is_opaque_and_does_not_require_valid_data_contents() {
+    for (asset, expected) in [
+        ("./config.json", None),
+        ("./missing.json", Some(IncompleteReason::IoError)),
+        ("../config.json", Some(IncompleteReason::PathOutsideRoot)),
+        ("./config.wasm", Some(IncompleteReason::IoError)),
+    ] {
+        let entry = format!(
+            "import cfg from '{asset}';\nimport fs from 'node:fs';\nfs.readFile(cfg.name);\n"
+        );
+        let result = source_case(
+            &[
+                ("entry.js", &entry),
+                ("config.json", "{\n"),
+                ("config.wasm", "binary"),
+            ],
+            3,
+            22,
+        );
+        match expected {
+            Some(reason) => assert_eq!(result, Outcome::Incomplete { reason }),
+            None => assert!(matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::Inconclusive,
+                    ..
+                }
+            )),
+        }
+    }
+}
+
+#[test]
+fn imported_guards_use_the_exact_normalized_path_and_boundary() {
+    let js = "import { check } from './guards.js';\nimport path from 'node:path';\nimport fs from 'node:fs';\nfunction run(input) {\n  const base = path.resolve('/data');\n  const file = path.resolve(base, input);\n  if (!check(file, base)) throw Error();\n  fs.readFile(file);\n}\n";
+    for (predicate, guarded) in [
+        ("file === base || file.startsWith(base + sep)", true),
+        ("file.startsWith(base)", false),
+        ("base.startsWith(file + sep)", false),
+    ] {
+        let helper = format!(
+            "import {{ sep }} from 'node:path';\nexport function check(file, base) {{ return {predicate}; }}"
+        );
+        let result = source_case(&[("entry.js", js), ("guards.js", &helper)], 8, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            guarded,
+            "{result:?}"
+        );
+    }
+
+    let py = "from guards import check\nfrom pathlib import Path\ndef run(name):\n    base = Path('/data').resolve()\n    file = Path(name).resolve()\n    if not check(file, base):\n        raise ValueError()\n    open(file)\n";
+    for (predicate, guarded) in [
+        ("file.is_relative_to(base)", true),
+        ("base.is_relative_to(file)", false),
+    ] {
+        let helper = format!("def check(file, base):\n    return {predicate}\n");
+        let result = source_case(&[("entry.py", py), ("guards.py", &helper)], 8, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            guarded,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_barrel_checks_relevant_reexports_without_expanding_unrelated_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("catalog")).unwrap();
+    std::fs::write(
+        root.join("entry.py"),
+        "from catalog import lookup\ndef run(name):\n    lookup(name)\n",
+    )
+    .unwrap();
+    let mut init = "from .selected import lookup\n".to_owned();
+    for number in 0..40 {
+        init.push_str(&format!(
+            "from .module_{number} import unrelated_{number}\n"
+        ));
+        std::fs::write(
+            root.join(format!("catalog/module_{number}.py")),
+            "not valid Python {",
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("catalog/__init__.py"), &init).unwrap();
+    std::fs::write(
+        root.join("catalog/selected.py"),
+        "def lookup(name):\n    open(name)\n",
+    )
+    .unwrap();
+    let read = || {
+        let f = fixture("entry.py", 3, 22);
+        analyze(root, std::slice::from_ref(&f), AstSliceLimits::default()).by_finding[&f.id]
+            .outcome
+            .clone()
+    };
+    assert!(matches!(
+        read(),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    std::fs::write(
+        root.join("catalog/__init__.py"),
+        format!("{init}\ndef __getattr__(name):\n    return lookup\n"),
+    )
+    .unwrap();
+    assert!(matches!(
+        read(),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    std::fs::write(
+        root.join("entry.py"),
+        "from catalog import lazy\ndef run(name):\n    lazy(name)\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read(),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn imported_guards_accept_immutable_collections_and_relative_boundaries() {
+    let js = "import { check } from './guards.js';\nimport path from 'node:path';\nimport fs from 'node:fs';\nfunction run(input) {\n  const base = path.resolve('/data');\n  const file = path.resolve(input);\n  if (!check(file, [base])) throw Error();\n  fs.readFile(file);\n}\n";
+    let array = "import {sep} from 'node:path';\nexport function check(file, roots) { return roots.some(base => file === base || file.startsWith(base + sep)); }";
+    let result = source_case(&[("entry.js", js), ("guards.js", array)], 8, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    let relative_js = js.replace("[base]", "base");
+    let relative = "import path from 'node:path';\nexport function check(file, base) { const part = path.relative(base, file); return part !== '..' && !part.startsWith('..' + path.sep) && !path.isAbsolute(part); }";
+    let result = source_case(
+        &[("entry.js", &relative_js), ("guards.js", relative)],
+        8,
+        22,
+    );
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+
+    let py = "from guards import check\nfrom pathlib import Path\ndef run(name):\n    base = Path('/data').resolve()\n    file = Path(name).resolve()\n    if not check(file, (base,)):\n        raise ValueError()\n    open(file)\n";
+    let helper =
+        "def check(file, roots):\n    return any(file.is_relative_to(base) for base in roots)\n";
+    let result = source_case(&[("entry.py", py), ("guards.py", helper)], 8, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn python_control_flow_tracks_only_writes_and_dominating_assignments() {
+    for (source, line, classification) in [
+        (
+            "import subprocess as sp\ndef run(name):\n    try:\n        command = str(name)\n        with timer():\n            sp.run(command, shell=True)\n    except Fault:\n        pass\n",
+            6,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import subprocess as sp\ndef run(name):\n    for sp in providers:\n        sp.run(name, shell=True)\n",
+            4,
+            Class::Inconclusive,
+        ),
+        (
+            "import subprocess as sp\ndef run(name):\n    try:\n        pass\n    except Fault as sp:\n        sp.run(name, shell=True)\n",
+            6,
+            Class::Inconclusive,
+        ),
+        (
+            "import subprocess as sp\ndef run(name):\n    match name:\n        case {'slot': sp}:\n            sp.run(name, shell=True)\n",
+            5,
+            Class::Inconclusive,
+        ),
+        (
+            "import subprocess as sp\ndef run(name):\n    if flag:\n        command = name\n    else:\n        sp.run(command, shell=True)\n",
+            6,
+            Class::Inconclusive,
+        ),
+    ] {
+        let result = source_case(&[("entry.py", source)], line, 78);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification: actual, .. } if actual == classification),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_annotated_repositories_and_path_projections() {
+    for (imports, body, expected) in [
+        (
+            "import git",
+            "repo.index.add(paths)",
+            Class::CorroboratedSinkFlow,
+        ),
+        ("import git", "repo.git.status(paths)", Class::Inconclusive),
+        ("pass", "repo.index.add(paths)", Class::Inconclusive),
+    ] {
+        let source = format!("{imports}\ndef run(repo: git.Repo, paths):\n    {body}\n");
+        let result = source_case(&[("entry.py", &source)], 3, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{result:?}"
+        );
+    }
+    for expression in [
+        "data['name']",
+        "data.get('name')",
+        "data.name",
+        "str(data)",
+        "Path('/var/data') / data",
+    ] {
+        let source = format!("from pathlib import Path\ndef run(data):\n    open({expression})\n");
+        let result = source_case(&[("entry.py", &source)], 3, 22);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ),
+            "{expression}: {result:?}"
+        );
+    }
+    let mutable = "def run(data):\n    names = {'name': data}\n    names['name'] = replace()\n    open(names['name'])\n";
+    assert!(matches!(
+        source_case(&[("entry.py", mutable)], 4, 22),
+        Outcome::Evaluated {
+            classification: Class::Inconclusive,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn python_entry_demands_only_reachable_imports_and_checks_initializer_effects() {
+    let entry =
+        "from unused import load\nfrom package.leaf import send\ndef run(name):\n    send(name)\n";
+    let unused = "from importlib import import_module\ndef load(name):\n    import_module(name)\n";
+    let initializer = "def __getattr__(name):\n    return load_lazy(name)\nclass Auxiliary:\n    field = configure()\n@decorator\ndef helper():\n    return 1\nmetadata = configure()\n";
+    let leaf = "def send(name):\n    open(name)\n";
+    let fixture = [
+        ("entry.py", entry),
+        ("unused.py", unused),
+        ("package/__init__.py", initializer),
+        ("package/leaf.py", leaf),
+    ];
+    assert!(matches!(
+        source_case(&fixture, 4, 22),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+
+    for entry in [
+        "from importlib import import_module as load\ndef run(name):\n    load(name)\n",
+        "import importlib as loader\ndef run(name):\n    loader.import_module(name)\n",
+        "from package import lazy\ndef run(name):\n    lazy(name)\n",
+    ] {
+        assert_eq!(
+            source_case(
+                &[("entry.py", entry), ("package/__init__.py", initializer)],
+                3,
+                22
+            ),
+            Outcome::Incomplete {
+                reason: IncompleteReason::DynamicImportUnresolved
+            }
+        );
+    }
+    let tamper = "import sys as runtime\nruntime.modules['package.leaf'] = replacement\n";
+    assert_eq!(
+        source_case(
+            &[
+                ("entry.py", entry),
+                ("package/__init__.py", tamper),
+                ("package/leaf.py", leaf)
+            ],
+            4,
+            22
+        ),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn js_sanitizer_return_proves_the_returned_binding_and_rejects_bypasses() {
+    let entry = "import fs from 'node:fs';\nimport { validate } from './guard.js';\nasync function use(input) {\n  const safe = await validate(input);\n  fs.readFile(safe);\n}\n";
+    let helper = |roots: &str, check: &str, return_name: &str| {
+        format!(
+            "import path from 'node:path';\nconst roots = {roots};\nexport async function validate(input) {{\n const safe = path.isAbsolute(input) ? path.resolve(input) : path.resolve('/tmp/app', input);\n const ok = roots.some(base => {{ return {check}; }});\n if (!ok) throw Error();\n return {return_name};\n}}\n"
+        )
+    };
+    for (module, expected) in [
+        (
+            helper(
+                "Object.freeze(['/tmp/app'])",
+                "safe === base || safe.startsWith(base + path.sep)",
+                "safe",
+            ),
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            helper("['/tmp/app']", "safe.startsWith(base)", "safe"),
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            helper("['/tmp/app']", "input.startsWith(base + path.sep)", "safe"),
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            helper(
+                "['/tmp/app']",
+                "safe === base || safe.startsWith(base + path.sep)",
+                "input",
+            ),
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            helper(
+                "['/tmp/app']",
+                "safe === base || safe.startsWith(base + path.sep)",
+                "safe",
+            )
+            .replace("export async", "roots.push(userRoot);\nexport async"),
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "export async function validate(input) { return input; }".into(),
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let result = source_case(&[("entry.js", entry), ("guard.js", &module)], 5, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_and_python_sanitizers_follow_two_local_or_imported_hops() {
+    let js = "import fs from 'node:fs';\nimport path from 'node:path';\nfunction checked(input) {\n const file = path.resolve(input);\n for (const base of new Set(['/tmp/app'])) {\n  if (file === base || file.startsWith(base + path.sep)) return file;\n }\n throw Error();\n}\nfunction wrap(input) { return checked(input); }\nfunction use(input) { const safe = wrap(input); fs.readFile(safe); }\n";
+    let result = source_case(&[("entry.js", js)], 11, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    let py = "from guard import validate\nasync def use(input_path):\n    safe = await validate(input_path)\n    open(safe)\n";
+    let helper = "from pathlib import Path\nROOTS = ('/tmp/app', '/tmp/other')\ndef check(value):\n    path = Path(value).resolve()\n    for base in ROOTS:\n        if path.is_relative_to(base):\n            return path\n    raise ValueError()\nasync def validate(value):\n    return check(value)\n";
+    let result = source_case(&[("entry.py", py), ("guard.py", helper)], 4, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    let bad = helper.replace("return path", "return value");
+    let result = source_case(&[("entry.py", py), ("guard.py", &bad)], 4, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn multiline_boolean_guards_bind_aliases_and_immutable_roots() {
+    let js = "import { check } from './guard.js';\nimport path from 'node:path';\nimport fs from 'node:fs';\nfunction run(name) {\n const file = path.resolve(name);\n const ok = check(file);\n if (!ok) throw Error();\n fs.readFile(file);\n}\n";
+    let helper = "import path from 'node:path';\nconst roots = ['/tmp/app'];\nexport function check(pathname) {\n for (const root of roots) { if (pathname === root || pathname.startsWith(root + path.sep)) return true; }\n return false;\n}\n";
+    let result = source_case(&[("entry.js", js), ("guard.js", helper)], 8, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    let py = "from guard import check\nfrom pathlib import Path\ndef run(name):\n    file = Path(name).resolve()\n    ok = check(file)\n    if not ok:\n        raise ValueError()\n    open(file)\n";
+    let helper = "ROOTS = ('/tmp/app',)\ndef check(file):\n    for base in ROOTS:\n        if file.is_relative_to(base):\n            return True\n    return False\n";
+    let result = source_case(&[("entry.py", py), ("guard.py", helper)], 8, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn exported_mutable_path_roots_are_not_trusted() {
+    let entry = "import { check } from './guard.js';\nimport path from 'node:path';\nimport fs from 'node:fs';\nfunction run(name) {\n const file = path.resolve(name);\n const ok = check(file);\n if (!ok) throw Error();\n fs.readFile(file);\n}\n";
+    for roots in ["['/tmp/app']", "new Set(['/tmp/app'])"] {
+        for (prefix, expected) in [
+            ("", Class::GuardedOrBenignCandidate),
+            ("export ", Class::CorroboratedSinkFlow),
+        ] {
+            let helper = format!(
+                "import path from 'node:path';\n{prefix}const roots = {roots};\nexport function check(file) {{\n for (const root of roots) {{ if (file === root || file.startsWith(root + path.sep)) return true; }}\n return false;\n}}\n"
+            );
+            let outcome = source_case(&[("entry.js", entry), ("guard.js", &helper)], 8, 22);
+            assert!(
+                matches!(outcome, Outcome::Evaluated { classification, .. } if classification == expected),
+                "{prefix}{roots}: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn python_bare_calls_do_not_activate_same_named_methods() {
+    let source = "def scan(path):\n    open(path)\n\nclass Unrelated:\n    def scan(self, path):\n        __import__(path)\n\ndef start(path):\n    scan(path)\n";
+    let result = source_case(&[("entry.py", source)], 9, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+
+    let local = "def shadow(path):\n    __import__(path)\n\ndef run(path):\n    def shadow(path):\n        open(path)\n    shadow(path)\n";
+    let result = source_case(&[("entry.py", local)], 7, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn python_matching_method_receiver_activates_dependency_checks() {
+    for (source, line) in [
+        (
+            "class Handler:\n    def check(receiver, path):\n        receiver.load(path)\n    def load(receiver, path):\n        __import__(path)\n",
+            3,
+        ),
+        (
+            "class Handler:\n    def load(self, path):\n        __import__(path)\n\ndef run(path):\n    handler = Handler()\n    handler.load(path)\n",
+            7,
+        ),
+    ] {
+        assert_eq!(
+            source_case(&[("entry.py", source)], line, 22),
+            Outcome::Incomplete {
+                reason: IncompleteReason::DynamicImportUnresolved,
+            }
+        );
+    }
+}
+
+#[test]
+fn zero_python_file_budget_precedes_reading_or_decoding_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("entry.py"), [0xff_u8]).unwrap();
+    assert_eq!(
+        outcome(
+            dir.path(),
+            "entry.py",
+            AstSliceLimits {
+                max_files_per_slice: 0,
+                ..AstSliceLimits::default()
+            }
+        ),
+        Outcome::Incomplete {
+            reason: IncompleteReason::FileLimitExceeded
+        }
+    );
 }

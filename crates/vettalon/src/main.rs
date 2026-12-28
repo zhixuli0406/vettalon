@@ -32,7 +32,7 @@ struct Cli {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Attach bounded static JS/TS evidence to existing findings.
+    /// Attach bounded JS/TS and Python AST evidence to scan candidates.
     #[arg(long)]
     ast_slice: bool,
     /// Enable AST slicing and fail closed when a slice is incomplete.
@@ -1373,7 +1373,7 @@ enum AgentsAction {
 
 #[derive(clap::Args)]
 struct HuntArgs {
-    /// Attach bounded static JS/TS evidence to existing findings.
+    /// Attach bounded JS/TS and Python AST evidence to scan candidates.
     #[arg(long)]
     ast_slice: bool,
     /// Enable AST slicing and fail closed when a slice is incomplete.

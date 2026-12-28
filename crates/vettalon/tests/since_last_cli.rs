@@ -135,6 +135,42 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn baseline_without_builtin_engine_gets_full_scan_before_reuse() {
+    use vettalon::audit::schema::AuditReport;
+
+    let fixture = Fixture::new().await;
+    std::fs::write(fixture.root.join("old/io.py"), "open(path)\n").unwrap();
+    git(&fixture.root, &["add", "old/io.py"]).await;
+    git(&fixture.root, &["commit", "-qm", "add local path fixture"]).await;
+    let mut legacy: AuditReport = serde_json::from_value(fixture.baseline()).unwrap();
+    legacy
+        .engines_run
+        .retain(|run| run.engine != "tree-sitter-static");
+    legacy
+        .findings
+        .retain(|finding| finding.source_engine != "tree-sitter-static");
+    refresh_summary(&mut legacy);
+    fixture.save(
+        "20261101T000000Z.json",
+        &serde_json::to_value(legacy).unwrap(),
+    );
+
+    assert_ok(&fixture.scan(&["--profile", "deep", "--since-last"]));
+    let current = fixture.report();
+    assert!(current.get("since_last").is_none());
+    assert_eq!(
+        current["findings"][0]["source_engine"],
+        "tree-sitter-static"
+    );
+    fixture.save("20261102T000000Z.json", &current);
+
+    assert_ok(&fixture.scan(&["--profile", "deep", "--since-last"]));
+    let reused = fixture.report();
+    assert_eq!(reused["since_last"]["skipped"], true);
+    assert_eq!(reused["findings"][0]["id"], current["findings"][0]["id"]);
+}
+
+#[tokio::test]
 async fn no_base_full_scan_then_unchanged_skips_without_model_scanner_or_save() {
     let f = Fixture::new().await;
     let out = f.scan(&["--profile", "deep", "--since-last"]);

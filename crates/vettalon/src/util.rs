@@ -119,6 +119,16 @@ fn cli_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn scan_tool_dirs() -> Vec<PathBuf> {
+    if std::env::var_os("VETTALON_SCAN_PATH_ONLY").is_some_and(|value| value == "1") {
+        std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default()
+    } else {
+        cli_search_dirs()
+    }
+}
+
 /// Build a child-process `PATH` containing only existing absolute directories
 /// outside the untrusted scan root. Canonical paths also prevent a symlinked
 /// PATH directory from pointing back into the repository. Absolute tool
@@ -126,7 +136,7 @@ fn cli_search_dirs() -> Vec<PathBuf> {
 /// be the process current directory.
 pub fn trusted_path_for_scan(repo_root: &Path) -> OsString {
     let root = std::fs::canonicalize(repo_root).ok();
-    let safe = trusted_path_dirs(cli_search_dirs(), root.as_deref());
+    let safe = trusted_path_dirs(scan_tool_dirs(), root.as_deref());
     std::env::join_paths(safe).unwrap_or_default()
 }
 
@@ -152,7 +162,13 @@ fn trusted_path_dirs(dirs: Vec<PathBuf>, repo_root: Option<&Path>) -> Vec<PathBu
 /// inside the untrusted scan root, even when `PATH` names that directory with
 /// an absolute entry.
 pub fn which_cli_for_scan(bin: &str, repo_root: &Path) -> Option<String> {
-    let resolved = which_cli(bin)?;
+    let resolved = if Path::new(bin).is_absolute() {
+        canonical_executable(Path::new(bin))
+    } else if bin.is_empty() || bin.contains(['/', '\\']) {
+        None
+    } else {
+        which_cli_in_dirs(bin, &scan_tool_dirs())
+    }?;
     let root = std::fs::canonicalize(repo_root).ok()?;
     (!Path::new(&resolved).starts_with(root)).then_some(resolved)
 }

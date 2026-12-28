@@ -245,6 +245,7 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
                         source::load(
                             root,
                             Path::new(&finding.file),
+                            line as usize,
                             limits,
                             deadline,
                             &mut remaining,
@@ -330,9 +331,15 @@ pub fn validate_or_reconcile_ast_slice(report: &super::schema::AuditReport) -> R
     Ok(())
 }
 
+pub(crate) const STRICT_INCOMPLETE_EXIT: i32 = 2;
+
 pub fn exit_code(ordinary: i32, mode: Mode, report: Option<&Report>) -> i32 {
     let strict_gap = mode == Mode::Strict && report.is_some_and(|r| r.summary.incomplete > 0);
-    ordinary.max(if strict_gap { 2 } else { 0 })
+    ordinary.max(if strict_gap {
+        STRICT_INCOMPLETE_EXIT
+    } else {
+        0
+    })
 }
 
 #[cfg(test)]

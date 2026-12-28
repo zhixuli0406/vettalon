@@ -164,7 +164,7 @@ class PublicExperiment(frozen.Experiment):
 
     def run(self):
         full, baseline = frozen.extract_rules(frozen.ordinary(self.binding.rule_source).read_bytes())
-        self.store.put("queries/bundled-six.yml", full)
+        self.store.put("queries/bundled-rules.yml", full)
         self.store.put("queries/baseline.yml", baseline)
         original = self.scan("dev-baseline", baseline, self.dev, "dev")
         selected, selected_obs, used, revisions = baseline, original, set(), []

@@ -148,11 +148,25 @@ pub struct StageEvidence {
 pub struct DependencyAuditEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ast_slice: Option<crate::audit::ast_slice::Report>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_engine_failed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai_audit_unavailable: bool,
     pub run_status: Option<RunStatus>,
     pub incomplete_reason: Option<IncompleteReason>,
     pub coverage: Vec<crate::audit::schema::ModuleCoverage>,
     pub summary: Option<crate::audit::schema::CoverageSummary>,
     pub engines_missing: Vec<crate::audit::schema::EngineMissing>,
+}
+
+impl DependencyAuditEvidence {
+    fn ast_slice_incomplete(&self) -> bool {
+        self.static_engine_failed
+            || self
+                .ast_slice
+                .as_ref()
+                .is_some_and(|slice| slice.summary.incomplete > 0)
+    }
 }
 
 pub struct DirAuditResult {
@@ -259,16 +273,22 @@ pub struct HuntReport {
 
 impl HuntReport {
     pub fn ast_slice_exit_code(&self, strict: bool) -> i32 {
-        if strict
-            && self.audited.iter().any(|dependency| {
-                dependency
-                    .audit_evidence
-                    .ast_slice
-                    .as_ref()
-                    .is_some_and(|slice| slice.summary.incomplete > 0)
-            })
+        if !strict {
+            return 0;
+        }
+        if self
+            .audited
+            .iter()
+            .any(|dep| dep.audit_evidence.ai_audit_unavailable)
         {
-            2
+            return crate::audit::AI_UNAVAILABLE_EXIT;
+        }
+        if self
+            .audited
+            .iter()
+            .any(|dep| dep.audit_evidence.ast_slice_incomplete())
+        {
+            crate::audit::ast_slice::STRICT_INCOMPLETE_EXIT
         } else {
             0
         }
@@ -420,10 +440,14 @@ impl EngineAuditor {
         let report = crate::audit::run_scan(&self.home, &opts)
             .await
             .map_err(|e| e.english())?;
+        let static_engine_failed = crate::audit::static_engine_failed(&report);
+        let ai_audit_unavailable = crate::audit::ai_audit_unavailable(&report);
         Ok(DirAuditResult {
             findings: report.findings,
             evidence: DependencyAuditEvidence {
                 ast_slice: report.ast_slice,
+                static_engine_failed,
+                ai_audit_unavailable,
                 run_status: Some(report.run_status),
                 incomplete_reason: report.incomplete_reason,
                 coverage: report.coverage,
@@ -1128,14 +1152,7 @@ async fn audit_dependency<F: SourceFetcher, A: DirAuditor>(
             result.findings = audit.findings;
             result.audit_evidence = audit.evidence;
             result.audit.status = match result.audit_evidence.run_status {
-                _ if result
-                    .audit_evidence
-                    .ast_slice
-                    .as_ref()
-                    .is_some_and(|r| r.summary.incomplete > 0) =>
-                {
-                    StageStatus::Incomplete
-                }
+                _ if result.audit_evidence.ast_slice_incomplete() => StageStatus::Incomplete,
                 Some(RunStatus::Complete) => StageStatus::Succeeded,
                 Some(RunStatus::Incomplete | RunStatus::PartialByDesign) => StageStatus::Incomplete,
                 None => StageStatus::Unknown,
@@ -1914,7 +1931,7 @@ mod tests {
                     incomplete_reason: Some(IncompleteReason::ScopeNotFullyReviewed),
                     coverage,
                     summary: Some(summary),
-                    engines_missing: vec![],
+                    ..Default::default()
                 },
             })
         }
@@ -1984,6 +2001,101 @@ mod tests {
         let serialized = serde_json::to_vec(&report).unwrap();
         let readback: HuntReport = serde_json::from_slice(&serialized).unwrap();
         assert_eq!(readback.ast_slice_exit_code(true), 2);
+        assert_eq!(readback.ast_slice_exit_code(false), 0);
+    }
+
+    #[tokio::test]
+    async fn strict_hunt_fails_on_a_child_static_engine_error_without_findings() {
+        const ISOLATED: &str = "VETTALON_TEST_HUNT_STATIC_ENGINE_ISOLATED";
+        if std::env::var_os(ISOLATED).is_none() {
+            let empty_path = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hunt::run::tests::strict_hunt_fails_on_a_child_static_engine_error_without_findings"])
+                .env(ISOLATED, "1")
+                .env("PATH", empty_path.path())
+                .env("VETTALON_SCAN_PATH_ONLY", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct BrokenSource;
+        #[async_trait]
+        impl SourceFetcher for BrokenSource {
+            async fn fetch_into(
+                &self,
+                _target: &DependencyTarget,
+                dest: &Path,
+            ) -> Result<super::super::fetch::ExtractStats, String> {
+                let source = "const value: = ;\n";
+                std::fs::write(dest.join("broken.ts"), source).unwrap();
+                Ok(super::super::fetch::ExtractStats {
+                    files: 1,
+                    bytes: source.len() as u64,
+                })
+            }
+        }
+        struct EmptyModel;
+        #[async_trait]
+        impl crate::llm::LlmCaller for EmptyModel {
+            async fn complete(&self, _: &str) -> crate::llm::Result<String> {
+                Ok("[]".into())
+            }
+        }
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_cargo_project(project.path());
+        let auditor = EngineAuditor {
+            ast_slice: crate::audit::ast_slice::Mode::Strict,
+            attack_classes: Default::default(),
+            home: home.path().into(),
+            finders: vec![crate::llm::ModelHandle {
+                id: "mock-model".into(),
+                family: "fixture".into(),
+                caller: std::sync::Arc::new(EmptyModel),
+            }],
+            verifiers: vec![],
+            poc_models: vec![],
+            roster: vec![],
+            max_modules: 5,
+            poc: false,
+            poc_image: crate::sandbox::DEFAULT_POC_IMAGE.into(),
+        };
+        let report = run_hunt(
+            project.path(),
+            &HuntOptions::default(),
+            &FakeOsv(HashMap::new()),
+            &BrokenSource,
+            &auditor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.run_status, Some(RunStatus::Incomplete));
+        let child = &report.audited[0];
+        assert!(child.findings.is_empty());
+        assert_eq!(child.audit.status, StageStatus::Incomplete);
+        let evidence = &child.audit_evidence;
+        assert!(evidence.static_engine_failed);
+        assert_eq!(evidence.ast_slice.as_ref().unwrap().summary.incomplete, 0);
+        assert!(
+            evidence
+                .engines_missing
+                .iter()
+                .any(|run| run.engine == "semgrep")
+        );
+        let mut readback: HuntReport =
+            serde_json::from_value(serde_json::to_value(report).unwrap()).unwrap();
+        assert_eq!(readback.ast_slice_exit_code(true), 2);
+        assert_eq!(readback.ast_slice_exit_code(false), 0);
+        readback.audited[0].audit_evidence.ai_audit_unavailable = true;
+        assert_eq!(readback.ast_slice_exit_code(true), 4);
         assert_eq!(readback.ast_slice_exit_code(false), 0);
     }
 

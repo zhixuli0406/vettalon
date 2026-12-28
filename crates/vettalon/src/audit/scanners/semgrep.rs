@@ -14,7 +14,7 @@
 //! network firewall or live proof of all third-party network behavior. We omit
 //! `--error`, so every nonzero exit is a failed invocation even if candidates
 //! are present; those candidates are retained. The bundled ruleset is intentionally
-//! minimal (six generic-security rules, not a registry-grade ruleset).
+//! self-authored under Apache-2.0.
 //! Local acceptance on 2026-10-16 used Semgrep 1.181.0 under an OS deny-egress
 //! policy: self-authored Python/JavaScript/TypeScript positive fixtures hit all
 //! six rule IDs (eight results), while selected safe fixtures produced zero
@@ -27,6 +27,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use super::tree_sitter_static::{CallSpan, record_span};
 use crate::audit::schema::{EvidenceItem, EvidenceKind, Finding, FindingKind, Severity};
 
 pub const ENGINE_NAME: &str = "semgrep";
@@ -56,6 +57,7 @@ pub fn args(rules_path: &str) -> Vec<String> {
 /// patterns that don't require semgrep's typed dataflow engine to catch.
 pub const BUNDLED_RULES_YAML: &str = r#"rules:
   - id: python-eval-exec-usage
+    metadata: { cwe: ["CWE-95"] }
     languages: [python]
     message: "Use of eval()/exec() on dynamic input can lead to arbitrary code execution."
     severity: ERROR
@@ -65,34 +67,286 @@ pub const BUNDLED_RULES_YAML: &str = r#"rules:
           - pattern: exec(...)
 
   - id: python-subprocess-shell-true
+    metadata: { cwe: ["CWE-78"], vettalon_sink_api: subprocess }
     languages: [python]
     message: "subprocess call with shell=True can lead to command injection if input is not sanitized."
     severity: ERROR
-    pattern: subprocess.$FUNC(..., shell=True, ...)
+    patterns:
+      - pattern: subprocess.$METHOD(..., shell=$SHELL, ...)
+      - metavariable-regex:
+          metavariable: $SHELL
+          regex: '^(?!\s*(?:False|None|0)\s*$)[\s\S]+'
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(run|Popen|call|check_call|check_output)$'
 
   - id: python-yaml-load-unsafe
+    metadata: { cwe: ["CWE-502"] }
     languages: [python]
     message: "yaml.load without a safe Loader can execute arbitrary code from untrusted YAML."
     severity: ERROR
     pattern: yaml.load($DATA)
 
   - id: javascript-eval-usage
+    metadata: { cwe: ["CWE-95"] }
     languages: [javascript, typescript]
     message: "Use of eval() can lead to arbitrary code execution."
     severity: ERROR
     pattern: eval(...)
 
   - id: javascript-child-process-exec
+    metadata: { cwe: ["CWE-78"], vettalon_sink_api: child-process }
     languages: [javascript, typescript]
     message: "child_process.exec with dynamic input can lead to command injection; prefer execFile with an argument array."
     severity: WARNING
-    pattern: require('child_process').exec(...)
+    patterns:
+      - pattern-either:
+          - pattern: require('child_process').$METHOD($COMMAND, ...)
+          - pattern: require('node:child_process').$METHOD($COMMAND, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$'
+      - metavariable-regex:
+          metavariable: $COMMAND
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
 
   - id: generic-hardcoded-private-key
+    metadata: { cwe: ["CWE-321"] }
     languages: [generic]
     message: "Hardcoded private key material found in source."
     severity: ERROR
     pattern-regex: '-----BEGIN (RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----'
+  - id: javascript-imported-process-command
+    languages: [javascript, typescript]
+    message: "Review the dynamic executable or command passed to Node's process API."
+    severity: WARNING
+    metadata: { cwe: ["CWE-78"], vettalon_sink_api: child-process }
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import * as $CP from 'child_process';
+                      ...
+                  - pattern-inside: |
+                      import * as $CP from 'node:child_process';
+                      ...
+                  - pattern-inside: |
+                      import $CP from 'child_process';
+                      ...
+                  - pattern-inside: |
+                      import $CP from 'node:child_process';
+                      ...
+              - pattern: $CP.$METHOD($COMMAND, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import { $METHOD } from 'child_process';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD } from 'node:child_process';
+                      ...
+              - pattern: $METHOD($COMMAND, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import { $METHOD as $LOCAL } from 'child_process';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD as $LOCAL } from 'node:child_process';
+                      ...
+              - pattern: $LOCAL($COMMAND, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$'
+      - metavariable-regex:
+          metavariable: $COMMAND
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
+  - id: python-subprocess-dynamic-command
+    languages: [python]
+    message: "Review the executable or arguments passed to subprocess."
+    severity: WARNING
+    metadata: { cwe: ["CWE-78"], vettalon_sink_api: subprocess }
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$METHOD($COMMAND, ...)
+          - pattern: subprocess.$METHOD(..., args=$COMMAND, ...)
+          - pattern: subprocess.$METHOD(..., cmd=$COMMAND, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(run|Popen|call|check_call|check_output|getoutput|getstatusoutput)$'
+      - metavariable-regex:
+          metavariable: $COMMAND
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|[\[(]\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*,?\s*)*[\])])\s*$)[\s\S]+
+
+  - id: python-os-command
+    languages: [python]
+    message: "Review the dynamic command passed to the operating-system shell."
+    severity: WARNING
+    metadata: { cwe: ["CWE-78"], vettalon_sink_api: os-process }
+    patterns:
+      - pattern-either:
+          - pattern: os.system($COMMAND)
+          - pattern: os.popen($COMMAND, ...)
+      - metavariable-regex:
+          metavariable: $COMMAND
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
+  - id: javascript-filesystem-path
+    languages: [javascript, typescript]
+    message: "Check how the path passed to the Node filesystem API is constrained."
+    severity: WARNING
+    metadata: { cwe: ["CWE-22"], vettalon_sink_api: node-fs }
+    patterns:
+      - pattern-either:
+          - pattern: fs.$METHOD($PATH, ...)
+          - pattern: fs.promises.$METHOD($PATH, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import * as $FS from 'fs';
+                      ...
+                  - pattern-inside: |
+                      import * as $FS from 'node:fs';
+                      ...
+                  - pattern-inside: |
+                      import * as $FS from 'fs/promises';
+                      ...
+                  - pattern-inside: |
+                      import * as $FS from 'node:fs/promises';
+                      ...
+              - pattern: $FS.$METHOD($PATH, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import $FS from 'fs';
+                      ...
+                  - pattern-inside: |
+                      import $FS from 'node:fs';
+                      ...
+                  - pattern-inside: |
+                      import $FS from 'fs/promises';
+                      ...
+                  - pattern-inside: |
+                      import $FS from 'node:fs/promises';
+                      ...
+              - pattern: $FS.$METHOD($PATH, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import { $METHOD } from 'fs';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD } from 'node:fs';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD } from 'fs/promises';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD } from 'node:fs/promises';
+                      ...
+              - pattern: $METHOD($PATH, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      import { $METHOD as $LOCAL } from 'fs';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD as $LOCAL } from 'node:fs';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD as $LOCAL } from 'fs/promises';
+                      ...
+                  - pattern-inside: |
+                      import { $METHOD as $LOCAL } from 'node:fs/promises';
+                      ...
+              - pattern: $LOCAL($PATH, ...)
+          - pattern: require('fs').$METHOD($PATH, ...)
+          - pattern: require('node:fs').$METHOD($PATH, ...)
+          - pattern: require('fs/promises').$METHOD($PATH, ...)
+          - pattern: require('node:fs/promises').$METHOD($PATH, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(readFile(Sync)?|writeFile(Sync)?|appendFile(Sync)?|open|readdir(Sync)?|rm(Sync)?|unlink(Sync)?|mkdir(Sync)?|rename(Sync)?|copyFile(Sync)?|stat|lstat|realpath(Sync)?|createReadStream|createWriteStream)$'
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
+  - id: python-open-path
+    languages: [python]
+    message: "Check how the filename passed to open is constrained."
+    severity: WARNING
+    metadata: { cwe: ["CWE-22"], vettalon_sink_api: builtin-open }
+    patterns:
+      - pattern-either:
+          - pattern: open($PATH, ...)
+          - pattern: open(..., file=$PATH, ...)
+      - pattern-not-inside: |
+          def open(...):
+              ...
+          ...
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
+  - id: python-pathlib-io
+    languages: [python]
+    message: "Check how the path used for this pathlib operation is constrained."
+    severity: WARNING
+    metadata: { cwe: ["CWE-22"], vettalon_sink_api: pathlib }
+    patterns:
+      - pattern-either:
+          - pattern: pathlib.Path($PATH, ...).$METHOD(...)
+          - patterns:
+              - pattern-inside: |
+                  $P = pathlib.Path($PATH, ...)
+                  ...
+              - pattern: $P.$METHOD(...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(open|read_text|read_bytes|write_text|write_bytes|unlink|rmdir|mkdir|rename|replace)$'
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
+  - id: python-shutil-path
+    languages: [python]
+    message: "Check how the path supplied to shutil is constrained."
+    severity: WARNING
+    metadata: { cwe: ["CWE-22"], vettalon_sink_api: shutil }
+    patterns:
+      - pattern: shutil.$METHOD($PATH, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '^(copy|copy2|copyfile|copytree|move|rmtree|unpack_archive)$'
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
+  - id: python-git-repo-path
+    languages: [python]
+    message: "Check how the local Git repository or checkout path is constrained."
+    severity: WARNING
+    metadata: { cwe: ["CWE-22"], vettalon_sink_api: git-python }
+    patterns:
+      - pattern-either:
+          - pattern: git.Repo($PATH, ...)
+          - pattern: git.Repo.init($PATH, ...)
+          - pattern: git.Repo.clone_from($URL, $PATH, ...)
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: >-
+            ^(?!\s*(?:[rRuUbB]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|`(?:[^$`\\]|\\.)*`)\s*$)[\s\S]+
+
 "#;
 
 /// Temp-file guard for the bundled ruleset (mirrors `eval::runner::TempPromptFile`'s
@@ -154,6 +408,8 @@ struct SemgrepResult {
     #[serde(default)]
     start: Option<SemgrepPos>,
     #[serde(default)]
+    end: Option<SemgrepPos>,
+    #[serde(default)]
     extra: Option<SemgrepExtra>,
 }
 
@@ -161,6 +417,8 @@ struct SemgrepResult {
 struct SemgrepPos {
     #[serde(default)]
     line: Option<u32>,
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +429,7 @@ struct SemgrepExtra {
     severity: String,
     #[serde(default)]
     lines: String,
-    /// Rule metadata; only `cwe` is read (registry rules carry it).
+    /// CWE and bundled-rule API metadata.
     #[serde(default)]
     metadata: Option<serde_json::Value>,
 }
@@ -243,7 +501,21 @@ pub(super) fn parse_with_diagnostics(raw: &str) -> Result<(Vec<Finding>, Option<
                 .as_ref()
                 .and_then(crate::audit::cwe::from_semgrep_metadata);
             let severity = map_severity(&extra.severity);
-            let line = r.start.and_then(|s| s.line);
+            let line = r.start.as_ref().and_then(|s| s.line);
+            let span = extra
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.get("vettalon_sink_api"))
+                .and_then(|api| serde_json::from_value(api.clone()).ok())
+                .and_then(|api| {
+                    let start_byte = r.start?.offset?;
+                    let end_byte = r.end?.offset?;
+                    (start_byte < end_byte).then_some(CallSpan {
+                        api,
+                        start_byte,
+                        end_byte,
+                    })
+                });
             let title = if extra.message.is_empty() {
                 format!("semgrep rule {check_id}")
             } else {
@@ -271,6 +543,9 @@ pub(super) fn parse_with_diagnostics(raw: &str) -> Result<(Vec<Finding>, Option<
                 evidence,
             );
             f.cwe = cwe;
+            if let Some(span) = span {
+                record_span(&mut f, span, false);
+            }
             f
         })
         .collect();
@@ -418,7 +693,31 @@ mod tests {
         assert_eq!(docs.len(), 1, "bundled ruleset must be a single document");
         let rules = &docs[0]["rules"];
         assert!(!rules.is_badvalue(), "must have a top-level `rules` key");
-        assert!(rules.as_vec().is_some_and(|s| !s.is_empty()));
+        let rules = rules.as_vec().unwrap();
+        assert_eq!(rules.len(), 14);
+        for rule in rules {
+            let id = rule["id"].as_str().unwrap();
+            let cwe = rule["metadata"]["cwe"][0].as_str().unwrap();
+            let expected = match id {
+                "python-eval-exec-usage" | "javascript-eval-usage" => "CWE-95",
+                "python-yaml-load-unsafe" => "CWE-502",
+                "generic-hardcoded-private-key" => "CWE-321",
+                _ if id.contains("path") || id == "python-pathlib-io" => "CWE-22",
+                _ => "CWE-78",
+            };
+            assert_eq!(cwe, expected, "{id}");
+            let raw = serde_json::json!({
+                "results": [{
+                    "check_id": format!("tmp.{id}"),
+                    "path": "source.py",
+                    "extra": { "metadata": { "cwe": [cwe] } }
+                }],
+                "errors": []
+            });
+            let finding = parse(&raw.to_string()).unwrap().remove(0);
+            assert_eq!(finding.rule_id, id);
+            assert_eq!(finding.cwe.as_deref(), Some(expected));
+        }
     }
 
     #[test]
