@@ -1,6 +1,6 @@
 # Historical MCP static benchmark
 
-The Dev manifest pins seven historical pre/post revision pairs in three repositories. A locator records an advisory, CWE, relative path and line. Advisory metadata is attributed to the GitHub Advisory Database under CC BY 4.0. The manifest and runner contain no upstream source or exploit inputs.
+The Dev-2 manifest pins twelve historical pre/post revision pairs in eight repositories. It combines the seven Dev-1 cases with five cases promoted from Holdout-1 after the v0.18.0 evaluation. Holdout-2 is a separate, frozen split. A locator records an advisory, CWE, relative path and line. Advisory metadata is attributed to the GitHub Advisory Database under CC BY 4.0. The manifest and runner contain no upstream source or exploit inputs.
 
 ## Run offline
 

@@ -1,9 +1,10 @@
 //! Local import provenance and argument semantics for command and path sinks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -13,6 +14,8 @@ pub(super) enum Api {
     NodeFs,
     Subprocess,
     OsProcess,
+    OsFileIo,
+    PythonFileIo,
     Asyncio,
     BuiltinOpen,
     Pathlib,
@@ -45,6 +48,8 @@ impl Api {
             Self::NodeFs => "vettalon.ts.cwe22.node-fs",
             Self::Subprocess => "vettalon.py.cwe78.subprocess",
             Self::OsProcess => "vettalon.py.cwe78.os-process",
+            Self::OsFileIo => "vettalon.py.cwe22.os-file-io",
+            Self::PythonFileIo => "vettalon.py.cwe22.file-io",
             Self::Asyncio => "vettalon.py.cwe78.asyncio",
             Self::BuiltinOpen => "vettalon.py.cwe22.builtin-open",
             Self::Pathlib => "vettalon.py.cwe22.path-io",
@@ -56,7 +61,188 @@ impl Api {
     }
 }
 
+pub(super) fn js_declaration(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            [".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        })
+}
+
+fn nul_compatible_input<'a>(path: &Path, source: &'a str) -> std::borrow::Cow<'a, [u8]> {
+    let bytes = source.as_bytes();
+    if path.extension().is_none_or(|extension| extension == "py") || !bytes.contains(&0) {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    std::borrow::Cow::Owned(
+        bytes
+            .iter()
+            .map(|byte| if *byte == 0 { b' ' } else { *byte })
+            .collect(),
+    )
+}
+
+fn nul_offsets_are_literal(source: &str, normalized: bool, tree: &Tree) -> bool {
+    if !normalized {
+        return true;
+    }
+    source
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| *byte == 0)
+        .all(|(offset, _)| {
+            tree.root_node()
+                .descendant_for_byte_range(offset, offset + 1)
+                .is_some_and(|node| {
+                    node.kind() == "comment"
+                        || node.kind() == "string_fragment"
+                            && node
+                                .parent()
+                                .is_some_and(|parent| parent.kind() == "template_string")
+                })
+        })
+}
+
+fn parse_input(
+    parser: &mut Parser,
+    bytes: &[u8],
+    check_input: &mut impl FnMut() -> bool,
+    progress: &mut impl FnMut(&ParseState) -> ControlFlow<()>,
+) -> Option<Tree> {
+    let mut input = |offset, _| {
+        if check_input() {
+            bytes.get(offset..).unwrap_or_default()
+        } else {
+            &[]
+        }
+    };
+    parser.parse_with_options(
+        &mut input,
+        None,
+        Some(ParseOptions::new().progress_callback(progress)),
+    )
+}
+
+fn imported_type(node: Node<'_>, input: &[u8]) -> bool {
+    if node.kind() != "member_expression" {
+        return false;
+    }
+    let context = std::iter::successors(node.parent(), Node::parent)
+        .take(4)
+        .find(|parent| !parent.is_error());
+    if !context.is_some_and(|node| {
+        matches!(
+            node.kind(),
+            "type_annotation" | "type_arguments" | "interface_body"
+        )
+    }) || input
+        .get(node.end_byte()..)
+        .and_then(|suffix| suffix.iter().find(|byte| !byte.is_ascii_whitespace()))
+        .is_none_or(|byte| !matches!(*byte, b'[' | b'<'))
+    {
+        return false;
+    }
+    let Some(call) = node
+        .child_by_field_name("object")
+        .filter(|call| call.kind() == "call_expression")
+    else {
+        return false;
+    };
+    node.child(1).is_some_and(|dot| dot.kind() == ".")
+        && node
+            .child_by_field_name("property")
+            .is_some_and(|name| name.kind() == "property_identifier")
+        && call
+            .child_by_field_name("function")
+            .is_some_and(|function| function.kind() == "import")
+        && call.child_by_field_name("arguments").is_some_and(|args| {
+            args.named_child_count() == 1
+                && args
+                    .named_child(0)
+                    .is_some_and(|arg| arg.kind() == "string")
+        })
+        && !node.has_error()
+}
+
+fn contextual_method_name(node: Node<'_>) -> bool {
+    node.kind() == "abstract_method_signature"
+        && node.parent().is_some_and(|parent| {
+            parent.is_error()
+                && parent
+                    .parent()
+                    .is_some_and(|class| class.kind() == "class_body")
+        })
+        && node.child(0).is_some_and(|name| name.kind() == "abstract")
+        && node
+            .child_by_field_name("name")
+            .is_some_and(|name| name.is_missing())
+        && node.child_by_field_name("parameters").is_some()
+}
+
+pub(super) fn parse_source(
+    path: &Path,
+    source: &str,
+    parser: &mut Parser,
+    mut check_input: impl FnMut() -> bool,
+    mut progress: impl FnMut(&ParseState) -> ControlFlow<()>,
+) -> Option<Tree> {
+    let bytes = nul_compatible_input(path, source);
+    let tree = parse_input(parser, &bytes, &mut check_input, &mut progress)?;
+    if !nul_offsets_are_literal(source, matches!(bytes, std::borrow::Cow::Owned(_)), &tree) {
+        return None;
+    }
+    if !tree.root_node().has_error() {
+        return Some(tree);
+    }
+    if !matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "tsx" | "mts" | "cts")
+    ) {
+        return None;
+    }
+    // Resolve ambiguous grammar tokens only in type positions and contextual
+    // method names. The original text and all byte offsets remain available.
+    let mut cursor = tree.walk();
+    let mut normalized = bytes.into_owned();
+    let mut changed = 0;
+    loop {
+        if !check_input() || changed > 32 {
+            return None;
+        }
+        let node = cursor.node();
+        if imported_type(node, source.as_bytes()) {
+            for byte in &mut normalized[node.byte_range()] {
+                if !matches!(*byte, b'\r' | b'\n') {
+                    *byte = b' ';
+                }
+            }
+            normalized[node.start_byte()] = b'T';
+            changed += 1;
+        } else if contextual_method_name(node) {
+            normalized[node.start_byte()] = b'_';
+            changed += 1;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                if changed == 0 {
+                    return None;
+                }
+                let tree = parse_input(parser, &normalized, &mut check_input, &mut progress)?;
+                return (!tree.root_node().has_error()).then_some(tree);
+            }
+        }
+    }
+}
+
 pub(super) fn grammar(path: &Path) -> Option<tree_sitter::Language> {
+    if js_declaration(path) {
+        return None;
+    }
     Some(
         match path.extension()?.to_str()? {
             "js" | "mjs" | "cjs" | "jsx" => tree_sitter_javascript::LANGUAGE,
@@ -140,6 +326,34 @@ pub(super) fn python_targets(node: Node<'_>) -> Vec<Node<'_>> {
     targets
 }
 
+pub(super) fn python_member_targets(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut found = Vec::new();
+    let mut pending = match node.kind() {
+        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+            node.child_by_field_name("left").into_iter().collect()
+        }
+        "delete_statement" => children(node).collect(),
+        "as_pattern" => node.child_by_field_name("alias").into_iter().collect(),
+        _ => Vec::new(),
+    };
+    while let Some(part) = pending.pop() {
+        match part.kind() {
+            "attribute" => found.extend(part.child_by_field_name("attribute")),
+            "subscript" => pending.extend(part.child_by_field_name("value")),
+            "as_pattern_target"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "pattern_list"
+            | "expression_list"
+            | "parenthesized_expression"
+            | "tuple"
+            | "list" => pending.extend(children(part)),
+            _ => {}
+        }
+    }
+    found
+}
+
 pub(super) fn python_dominates(statement: Node<'_>, scope: Node<'_>, before: usize) -> bool {
     if statement.end_byte() > before {
         return false;
@@ -216,6 +430,45 @@ enum Instance {
     None,
     Path { dynamic: bool },
     Repo,
+    File(PythonFile),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PythonFile {
+    Tar,
+    Zip,
+    Workbook,
+    Image,
+}
+
+impl PythonFile {
+    pub(super) fn constructor(module: &str, name: &str) -> Option<Self> {
+        match (module, name) {
+            ("tarfile", "open" | "TarFile" | "TarFile.open") => Some(Self::Tar),
+            ("zipfile", "ZipFile") => Some(Self::Zip),
+            ("openpyxl", "Workbook" | "load_workbook") => Some(Self::Workbook),
+            ("PIL.Image", "open") => Some(Self::Image),
+            _ => None,
+        }
+    }
+
+    pub(super) fn argument(self, method: &str) -> Option<(usize, &'static str)> {
+        match (self, method) {
+            (Self::Tar | Self::Zip, "extract") => Some((1, "path")),
+            (Self::Tar | Self::Zip, "extractall") => Some((0, "path")),
+            (Self::Workbook, "save") => Some((0, "filename")),
+            (Self::Image, "save") => Some((0, "fp")),
+            _ => None,
+        }
+    }
+
+    fn api(self) -> Api {
+        match self {
+            Self::Tar => Api::Tarfile,
+            Self::Zip => Api::Zipfile,
+            Self::Workbook | Self::Image => Api::PythonFileIo,
+        }
+    }
 }
 
 impl<'a> Origin<'a> {
@@ -238,6 +491,7 @@ enum Definition<'tree, 'text> {
     Import(Origin<'text>),
     Value(Node<'tree>, Option<&'text str>),
     Annotation(Node<'tree>),
+    Function(Node<'tree>),
     Unknown,
 }
 
@@ -245,7 +499,9 @@ pub(super) struct Bindings<'tree, 'text> {
     text: &'text str,
     python: bool,
     names: HashMap<(usize, &'text str), (usize, Definition<'tree, 'text>)>,
-    js_writes: std::collections::HashSet<&'text str>,
+    js_writes: HashSet<&'text str>,
+    dispatch_names: HashSet<&'text str>,
+    ambiguous_dispatch: bool,
     python_star_import: bool,
 }
 
@@ -260,11 +516,20 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
             python: tree.root_node().kind() == "module",
             names: HashMap::new(),
             js_writes: Default::default(),
+            dispatch_names: Default::default(),
+            ambiguous_dispatch: false,
             python_star_import: false,
         };
         walk(tree, |node| {
             check()?;
             env.record(node);
+            if env.python {
+                for member in python_member_targets(node) {
+                    env.dispatch_names.insert(&text[member.byte_range()]);
+                }
+            } else {
+                env.record_dispatch(node);
+            }
             Ok(())
         })?;
         Ok(env)
@@ -413,7 +678,12 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                     kind,
                     "function_expression" | "generator_function" | "method_definition"
                 ) {
-                    self.bind(owner, name, 0, Definition::Unknown);
+                    let definition = if !self.python && kind == "function_declaration" {
+                        Definition::Function(node)
+                    } else {
+                        Definition::Unknown
+                    };
+                    self.bind(owner, name, 0, definition);
                 } else if kind != "method_definition" {
                     self.bind(node, name, 0, Definition::Unknown);
                 }
@@ -500,6 +770,14 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                 }
             }
             "as_pattern" | "except_clause" | "case_clause" => {
+                if self.python
+                    && let Some((value, _)) = python_context(node)
+                {
+                    for target in python_targets(node) {
+                        self.bind_value(owner, target, node, Some(value));
+                    }
+                    return;
+                }
                 for target in python_targets(node) {
                     self.bind(owner, target, 0, Definition::Unknown);
                 }
@@ -633,7 +911,13 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                                 let owner =
                                     parent_nodes(*value).find(|node| self.scope(node.kind()))?;
                                 let scope = owner.child_by_field_name("body").unwrap_or(owner);
-                                if !python_dominates(value.parent()?, scope, node.start_byte()) {
+                                let parent = value.parent()?;
+                                if !python_dominates(parent, scope, node.start_byte())
+                                    && !python_context(parent).is_some_and(|(_, body)| {
+                                        body.start_byte() <= node.start_byte()
+                                            && node.end_byte() <= body.end_byte()
+                                    })
+                                {
                                     return None;
                                 }
                             }
@@ -655,7 +939,7 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                             origin.instance = Instance::Repo;
                             Some(origin)
                         }
-                        Definition::Unknown => None,
+                        Definition::Unknown | Definition::Function(_) => None,
                     },
                     None if self.python && self.text(node) == "open" => {
                         Some(Origin::module("builtins").member("open"))
@@ -706,6 +990,15 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                     return items.next().is_none().then(|| Origin::module(module));
                 }
                 let mut origin = self.origin(function, fuel)?;
+                if !self.python && origin.module == "util" && origin.members == ["promisify"] {
+                    let mut arguments = children(args);
+                    let target = arguments.next()?;
+                    return arguments
+                        .next()
+                        .is_none()
+                        .then(|| self.origin(target, fuel))
+                        .flatten();
+                }
                 origin.instance = match (origin.module, origin.members.as_slice(), origin.instance)
                 {
                     ("pathlib", ["Path"], Instance::None) => Instance::Path {
@@ -725,6 +1018,15 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                     ) => path,
                     ("git", ["Repo"] | ["Repo", "init" | "clone_from"], Instance::None) => {
                         Instance::Repo
+                    }
+                    (module, members, Instance::None) => {
+                        let (module, name) = match (module, members) {
+                            ("PIL", ["Image", name]) => ("PIL.Image", *name),
+                            ("tarfile", ["TarFile", "open"]) => ("tarfile", "TarFile.open"),
+                            (module, [name]) => (module, *name),
+                            _ => return None,
+                        };
+                        Instance::File(PythonFile::constructor(module, name)?)
                     }
                     _ => return None,
                 };
@@ -762,7 +1064,219 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
         }
     }
 
+    fn record_dispatch(&mut self, node: Node<'tree>) {
+        match node.kind() {
+            "class_heritage" => self.ambiguous_dispatch = true,
+            "call_expression" => {
+                if let Some(callee) = node.child_by_field_name("function")
+                    && let Some((object, property)) = callee
+                        .child_by_field_name("object")
+                        .zip(callee.child_by_field_name("property"))
+                    && matches!(
+                        (self.text(object), self.text(property)),
+                        (
+                            "Object",
+                            "defineProperty" | "defineProperties" | "assign" | "setPrototypeOf"
+                        ) | (
+                            "Reflect",
+                            "defineProperty" | "set" | "setPrototypeOf" | "deleteProperty"
+                        )
+                    )
+                {
+                    self.ambiguous_dispatch = true;
+                }
+            }
+            "member_expression" | "subscript_expression" => {
+                let Some(parent) = node.parent() else { return };
+                let property = node.child_by_field_name("property");
+                if property.is_some_and(|key| self.text(key) == "prototype") {
+                    self.ambiguous_dispatch = true;
+                }
+                if parent.child_by_field_name("left") == Some(node)
+                    || parent.kind() == "update_expression"
+                    || (parent.kind() == "unary_expression"
+                        && parent
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "delete"))
+                {
+                    if let Some(key) = property {
+                        self.dispatch_names.insert(self.text(key));
+                    } else {
+                        self.ambiguous_dispatch = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn local_callable(&self, callee: Node<'tree>) -> Option<Node<'tree>> {
+        self.wrapper_target(callee)
+    }
+
+    fn wrapper_target(&self, callee: Node<'tree>) -> Option<Node<'tree>> {
+        if callee.kind() == "identifier" && !self.js_writes.contains(self.text(callee)) {
+            match self.definition(callee)? {
+                (_, Definition::Function(function)) => Some(*function),
+                (at, Definition::Value(value, None))
+                    if *at <= callee.start_byte()
+                        && matches!(value.kind(), "arrow_function" | "function_expression")
+                        && value.parent()?.parent()?.child(0)?.kind() == "const" =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            }
+        } else {
+            let method = js_this_method(callee, |node| self.text(node))?;
+            let name = self.text(method.child_by_field_name("name")?);
+            (!self.ambiguous_dispatch && !self.dispatch_names.contains(name)).then_some(method)
+        }
+    }
+
+    fn wrapper_summary(&self, callee: Node<'tree>, fuel: u8) -> Option<WrapperSummary> {
+        let fuel = fuel.checked_sub(1)?;
+        let function = self.wrapper_target(callee)?;
+        let params = function
+            .child_by_field_name("parameters")
+            .into_iter()
+            .flat_map(children)
+            .filter(|node| node.kind() != "comment")
+            .chain(function.child_by_field_name("parameter"))
+            .map(|parameter| {
+                let binding = parameter
+                    .child_by_field_name("pattern")
+                    .unwrap_or(parameter);
+                (binding.kind() == "identifier" && parameter.child_by_field_name("value").is_none())
+                    .then(|| self.text(binding))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if params.len() > 32 {
+            return None;
+        }
+        let body = function.child_by_field_name("body")?;
+        let mut pending = vec![body];
+        let mut bounded = 0;
+        let mut result = None;
+        while let Some(node) = pending.pop() {
+            bounded += 1;
+            if bounded > 96 {
+                return None;
+            }
+            match node.kind() {
+                "statement_block"
+                | "try_statement"
+                | "catch_clause"
+                | "expression_statement"
+                | "return_statement"
+                | "await_expression"
+                | "parenthesized_expression" => {
+                    pending.extend(children(node).filter(|child| child.kind() != "comment"));
+                }
+                "call_expression" => {
+                    if let Some(summary) = self.forwarded_call(node, &params, fuel) {
+                        if result
+                            .as_ref()
+                            .is_some_and(|previous: &WrapperSummary| previous.api != summary.api)
+                        {
+                            return None;
+                        }
+                        let previous =
+                            result.map_or(0, |previous: WrapperSummary| previous.parameters);
+                        result = Some(WrapperSummary {
+                            api: summary.api,
+                            parameters: previous | summary.parameters,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn forwarded_call(
+        &self,
+        call: Node<'tree>,
+        params: &[&str],
+        fuel: u8,
+    ) -> Option<WrapperSummary> {
+        let nested = call.child_by_field_name("function")?;
+        let args = call.child_by_field_name("arguments")?;
+        if children(args).any(|arg| arg.kind() == "spread_element") {
+            return None;
+        }
+        let inner = self.wrapper_summary(nested, fuel);
+        let mut mask = 0;
+        let mut api = None;
+        for (index, param) in params.iter().enumerate() {
+            let forwards = |node| self.forwards_parameter(node, param, 12);
+            let matched = self
+                .classify_direct(call, |node, _| forwards(node))
+                .or_else(|| {
+                    let inner = inner.as_ref()?;
+                    children(args)
+                        .enumerate()
+                        .take(32)
+                        .any(|(arg, node)| inner.parameters & (1 << arg) != 0 && forwards(node))
+                        .then_some(inner.api)
+                });
+            if let Some(matched) = matched
+                && api.is_none_or(|api| api == matched)
+            {
+                api = Some(matched);
+                mask |= 1 << index;
+            }
+        }
+        api.map(|api| WrapperSummary {
+            api,
+            parameters: mask,
+        })
+    }
+
+    fn forwards_parameter(&self, node: Node<'tree>, parameter: &str, fuel: u8) -> bool {
+        let Some(fuel) = fuel.checked_sub(1) else {
+            return false;
+        };
+        match node.kind() {
+            "identifier" => self.text(node) == parameter && !self.js_writes.contains(parameter),
+            "array"
+            | "template_string"
+            | "template_substitution"
+            | "parenthesized_expression"
+            | "binary_expression" => {
+                children(node).any(|part| self.forwards_parameter(part, parameter, fuel))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn classify(&self, call: Node<'tree>) -> Option<Api> {
+        self.classify_direct(call, |node, argv| self.dynamic(node, argv))
+            .or_else(|| {
+                if self.python {
+                    return None;
+                }
+                let summary = self.wrapper_summary(call.child_by_field_name("function")?, 2)?;
+                let args = call.child_by_field_name("arguments")?;
+                if children(args).any(|arg| arg.kind() == "spread_element") {
+                    return None;
+                }
+                children(args)
+                    .enumerate()
+                    .take(32)
+                    .any(|(index, arg)| {
+                        summary.parameters & (1 << index) != 0 && self.dynamic(arg, true)
+                    })
+                    .then_some(summary.api)
+            })
+    }
+
+    fn classify_direct(
+        &self,
+        call: Node<'tree>,
+        js_dynamic: impl Fn(Node<'tree>, bool) -> bool,
+    ) -> Option<Api> {
         let origin = self.origin(call.child_by_field_name("function")?, 32)?;
         let args = call.child_by_field_name("arguments")?;
         let positional = |index| {
@@ -782,7 +1296,13 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
         let dynamic = |index, names: &[&str], argv| {
             positional(index)
                 .or_else(|| names.iter().find_map(|name| keyword(name)))
-                .is_some_and(|n| self.dynamic(n, argv))
+                .is_some_and(|n| {
+                    if self.python {
+                        self.dynamic(n, argv)
+                    } else {
+                        js_dynamic(n, argv)
+                    }
+                })
         };
         let path = |names: &[&str]| dynamic(0, names, false);
         match (origin.module, origin.members.as_slice(), origin.instance) {
@@ -796,9 +1316,13 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
             ) => {
                 let command = dynamic(0, &[], false);
                 let argv = !matches!(*method, "exec" | "execSync")
-                    && positional(1).is_some_and(|n| n.kind() != "object" && self.dynamic(n, true));
+                    && positional(1).is_some_and(|n| n.kind() != "object" && js_dynamic(n, true));
                 (command || argv).then_some(Api::ChildProcess)
             }
+            ("cross-spawn", [] | ["default" | "spawn" | "sync"], Instance::None) => (path(&[])
+                || positional(1)
+                    .is_some_and(|node| node.kind() != "object" && js_dynamic(node, true)))
+            .then_some(Api::ChildProcess),
             ("open", [] | ["default" | "openApp"], Instance::None) => {
                 path(&[]).then_some(Api::Launcher)
             }
@@ -807,10 +1331,32 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                 [] | ["default" | "execa" | "execaCommand" | "execaSync" | "execaCommandSync"],
                 Instance::None,
             ) => (path(&[])
-                || positional(1).is_some_and(|n| n.kind() != "object" && self.dynamic(n, true)))
+                || positional(1).is_some_and(|n| n.kind() != "object" && js_dynamic(n, true)))
             .then_some(Api::Launcher),
-            ("fs" | "fs/promises", [method] | ["promises", method], Instance::None) => {
-                node_fs(method, path(&[]), dynamic(1, &[], false))
+            (
+                "fs" | "fs/promises" | "fs-extra",
+                [method] | ["promises", method],
+                Instance::None,
+            ) => {
+                let paths = js_file_paths(origin.module, method)?;
+                (path(&[]) || paths == 2 && dynamic(1, &[], false)).then_some(Api::NodeFs)
+            }
+            ("os", [method], Instance::None) if os_file_paths(method).is_some() => {
+                let (first, second) = os_file_paths(method)?;
+                (path(&[first]) || second.is_some_and(|name| dynamic(1, &[name], false)))
+                    .then_some(Api::OsFileIo)
+            }
+            (_, [method], Instance::File(receiver)) if !self.dispatch_names.contains(method) => {
+                let (index, name) = receiver.argument(method)?;
+                dynamic(index, &[name], false).then_some(receiver.api())
+            }
+            ("PIL", ["Image", method], Instance::None) if *method == "open" => {
+                path(&["fp"]).then_some(Api::PythonFileIo)
+            }
+            (module, [method], Instance::None)
+                if additional_python_path(module, method).is_some() =>
+            {
+                path(&[additional_python_path(module, method)?]).then_some(Api::PythonFileIo)
             }
             (
                 "subprocess",
@@ -840,7 +1386,10 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                 path(&["file"]).then_some(Api::BuiltinOpen)
             }
             ("pathlib", [method], Instance::Path { dynamic: root }) if pathlib_io(method) => (root
-                || matches!(origin.members[0], "rename" | "replace") && path(&["target"]))
+                || matches!(
+                    origin.members[0],
+                    "rename" | "replace" | "symlink_to" | "hardlink_to" | "glob" | "rglob"
+                ) && path(&["target"]))
             .then_some(Api::Pathlib),
             (
                 "shutil",
@@ -863,10 +1412,141 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
             ("git", ["index", "add"], Instance::Repo) => {
                 dynamic(0, &["items"], true).then_some(Api::GitPython)
             }
+            ("git", ["git", "add"], Instance::Repo) => children(args)
+                .filter(|arg| arg.kind() != "comment")
+                .any(|arg| self.dynamic(arg, true))
+                .then_some(Api::GitPython),
             _ => None,
         }
         .filter(|api| api.python() == self.python)
     }
+}
+
+struct WrapperSummary {
+    api: Api,
+    parameters: u32,
+}
+
+pub(super) fn js_this_method<'tree, 'text>(
+    callee: Node<'tree>,
+    text: impl Fn(Node<'tree>) -> &'text str,
+) -> Option<Node<'tree>> {
+    if callee.kind() != "member_expression"
+        || callee.child_by_field_name("object")?.kind() != "this"
+    {
+        return None;
+    }
+    let property = callee.child_by_field_name("property")?;
+    let name = text(property);
+    let owner = parent_nodes(callee).find(|node| callable_scope(node.kind()))?;
+    if owner.kind() != "method_definition" || name == "constructor" {
+        return None;
+    }
+    let body = owner.parent().filter(|node| node.kind() == "class_body")?;
+    let class = body.parent()?;
+    if children(class).any(|node| node.kind() == "class_heritage") {
+        return None;
+    }
+    let mut methods = children(body).filter(|node| {
+        node.child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("property"))
+            .is_some_and(|key| text(key) == name)
+    });
+    let target = methods.next()?;
+    if target.kind() != "method_definition"
+        || methods.next().is_some()
+        || [target, owner].iter().any(|method| {
+            let mut cursor = method.walk();
+            method
+                .children(&mut cursor)
+                .any(|node| matches!(node.kind(), "static" | "get" | "set" | "decorator"))
+        })
+    {
+        return None;
+    }
+    let mut cursor = target.walk();
+    let private = property.kind() == "private_property_identifier"
+        || target
+            .children(&mut cursor)
+            .any(|node| node.kind() == "accessibility_modifier" && text(node) == "private");
+    if !private && parent_nodes(class).any(|node| node.kind() == "export_statement") {
+        return None;
+    }
+    Some(target)
+}
+
+pub(super) fn non_shell_binary(value: &str) -> bool {
+    let name = value.to_ascii_lowercase();
+    matches!(
+        name.strip_suffix(".exe").unwrap_or(&name),
+        "git"
+            | "go"
+            | "gofmt"
+            | "adb"
+            | "kubectl"
+            | "helm"
+            | "cargo"
+            | "rustc"
+            | "rustfmt"
+            | "rg"
+            | "grep"
+            | "cat"
+            | "ls"
+            | "cp"
+            | "mv"
+            | "mkdir"
+            | "rm"
+            | "tar"
+            | "zip"
+            | "unzip"
+            | "gzip"
+            | "gunzip"
+            | "diff"
+            | "patch"
+            | "stat"
+            | "file"
+            | "wc"
+            | "head"
+            | "tail"
+            | "sort"
+            | "uniq"
+            | "tr"
+            | "cut"
+            | "echo"
+            | "printf"
+            | "uname"
+            | "whoami"
+            | "pwd"
+            | "date"
+            | "dirname"
+            | "basename"
+            | "realpath"
+            | "readlink"
+            | "sha256sum"
+            | "shasum"
+            | "md5sum"
+            | "openssl"
+            | "cosign"
+            | "gpg"
+            | "gh"
+            | "jq"
+            | "docker"
+            | "podman"
+            | "ffmpeg"
+            | "ffprobe"
+            | "clang"
+            | "gcc"
+            | "protoc"
+            | "xcodebuild"
+            | "simctl"
+            | "curl"
+            | "wget"
+            | "pdftotext"
+            | "sqlite3"
+            | "true"
+            | "false"
+            | "test"
+    )
 }
 
 pub(super) fn pathlib_io(method: &str) -> bool {
@@ -882,7 +1562,48 @@ pub(super) fn pathlib_io(method: &str) -> bool {
             | "mkdir"
             | "rename"
             | "replace"
+            | "touch"
+            | "symlink_to"
+            | "hardlink_to"
+            | "glob"
+            | "rglob"
+            | "iterdir"
     )
+}
+
+pub(super) fn os_file_paths(method: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match method {
+        "rename" | "replace" | "symlink" | "link" => Some(("src", Some("dst"))),
+        "remove" | "unlink" | "rmdir" | "mkdir" | "makedirs" | "open" | "listdir" | "scandir"
+        | "chmod" => Some(("path", None)),
+        "walk" => Some(("top", None)),
+        _ => None,
+    }
+}
+
+pub(super) fn additional_python_path(module: &str, method: &str) -> Option<&'static str> {
+    match (module, method) {
+        ("aiofiles", "open") => Some("file"),
+        ("openpyxl", "load_workbook") | ("codecs", "open") => Some("filename"),
+        ("PIL.Image", "open") => Some("fp"),
+        ("sqlite3", "connect") => Some("database"),
+        ("tarfile", "TarFile" | "TarFile.open") => Some("name"),
+        _ => None,
+    }
+}
+
+pub(super) fn python_context(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let item = node
+        .parent()
+        .filter(|parent| parent.kind() == "with_item")?;
+    let statement = item
+        .parent()?
+        .parent()
+        .filter(|parent| parent.kind() == "with_statement")?;
+    Some((
+        children(node).find(|child| Some(*child) != node.child_by_field_name("alias"))?,
+        statement.child_by_field_name("body")?,
+    ))
 }
 
 pub(super) fn python_file_api(module: &str, name: &str) -> bool {
@@ -921,15 +1642,27 @@ pub(super) fn os_process(method: &str) -> bool {
     )
 }
 
-pub(super) fn node_fs(method: &str, first: bool, second: bool) -> Option<Api> {
-    let matched = match method {
-        "rename" | "renameSync" | "copyFile" | "copyFileSync" => first || second,
-        "readFile" | "readFileSync" | "writeFile" | "writeFileSync" | "appendFile"
-        | "appendFileSync" | "open" | "openSync" | "access" | "accessSync" | "readdir"
-        | "readdirSync" | "rm" | "rmSync" | "unlink" | "unlinkSync" | "mkdir" | "mkdirSync"
-        | "stat" | "statSync" | "lstat" | "lstatSync" | "realpath" | "realpathSync"
-        | "createReadStream" | "createWriteStream" => first,
-        _ => false,
-    };
-    matched.then_some(Api::NodeFs)
+pub(super) fn js_file_paths(module: &str, method: &str) -> Option<usize> {
+    Some(match (module, method) {
+        ("fs-extra", "copy" | "copySync" | "move" | "moveSync") => 2,
+        (
+            "fs-extra",
+            "outputFile" | "outputFileSync" | "writeJson" | "writeJsonSync" | "readJson"
+            | "readJsonSync" | "remove" | "removeSync" | "ensureDir" | "ensureDirSync"
+            | "ensureFile" | "ensureFileSync",
+        ) => 1,
+        ("fs" | "fs/promises" | "fs-extra", method) => match method {
+            "rename" | "renameSync" | "copyFile" | "copyFileSync" | "cp" | "cpSync" | "symlink"
+            | "symlinkSync" | "link" | "linkSync" => 2,
+            "readFile" | "readFileSync" | "writeFile" | "writeFileSync" | "appendFile"
+            | "appendFileSync" | "open" | "openSync" | "access" | "accessSync" | "readdir"
+            | "readdirSync" | "rm" | "rmSync" | "unlink" | "unlinkSync" | "mkdir" | "mkdirSync"
+            | "stat" | "statSync" | "lstat" | "lstatSync" | "realpath" | "realpathSync"
+            | "createReadStream" | "createWriteStream" | "chmod" | "chmodSync" | "chown"
+            | "chownSync" | "truncate" | "truncateSync" | "opendir" | "opendirSync"
+            | "existsSync" => 1,
+            _ => return None,
+        },
+        _ => return None,
+    })
 }

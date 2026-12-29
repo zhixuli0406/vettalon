@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
-use tree_sitter::{Node, ParseOptions, Parser, Tree};
+use tree_sitter::{Node, Parser, Tree};
 
 use super::{AstSliceLimits, Deadline, IncompleteReason as Reason};
 
@@ -30,12 +31,15 @@ impl Module {
 pub(super) struct Slice {
     pub language: Language,
     pub entry: PathBuf,
-    pub files: BTreeMap<PathBuf, Module>,
+    pub files: BTreeMap<PathBuf, Rc<Module>>,
     pub imports: BTreeMap<(PathBuf, String), PathBuf>,
     pub data_imports: BTreeSet<(PathBuf, String)>,
 }
 
 pub(super) fn language_for(path: &Path) -> Option<Language> {
+    if super::super::sink_catalog::js_declaration(path) {
+        return None;
+    }
     match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if JS_EXTENSIONS.contains(&ext) => Some(Language::JsTs),
         Some("py") => Some(Language::Python),
@@ -169,6 +173,124 @@ fn resolve_js(
         0 => Err(Reason::IoError),
         1 => Ok(JsImport::Code(found.pop_first().expect("one candidate"))),
         _ => Err(Reason::AmbiguousImport),
+    }
+}
+
+struct JsPaths {
+    base: PathBuf,
+    mappings: serde_json::Map<String, serde_json::Value>,
+}
+
+fn js_paths(root: &Path, importer: &Path, deadline: Deadline) -> Result<Option<JsPaths>, Reason> {
+    let Some(mut config) = importer
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .map(|directory| directory.join("tsconfig.json"))
+        .find_map(|candidate| canonical(root, &candidate, deadline).transpose())
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    for _ in 0..6 {
+        deadline.check()?;
+        let file = crate::remediation::open_canonical_regular(&root.join(&config))
+            .map_err(|_| Reason::IoError)?;
+        if file.metadata().map_err(|_| Reason::IoError)?.len() > 64 * 1024 {
+            return Ok(None);
+        }
+        let Some(document): Option<serde_json::Value> =
+            serde_json::from_reader(file.take(64 * 1024)).ok()
+        else {
+            return Ok(None);
+        };
+        let dir = config.parent().unwrap_or_else(|| Path::new(""));
+        if let Some(mappings) = document
+            .get("compilerOptions")
+            .and_then(|options| options.get("paths"))
+            .and_then(serde_json::Value::as_object)
+        {
+            let options = &document["compilerOptions"];
+            let base = relative(
+                &dir.join(
+                    options
+                        .get("baseUrl")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("."),
+                ),
+            )?;
+            return Ok(Some(JsPaths {
+                base,
+                mappings: mappings.clone(),
+            }));
+        }
+        let Some(parent) = document.get("extends").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        if !parent.starts_with(['.']) {
+            return Ok(None);
+        }
+        let Ok(mut path) = relative(&dir.join(parent)) else {
+            return Ok(None);
+        };
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+        let Some(next) = canonical(root, &path, deadline)? else {
+            return Ok(None);
+        };
+        config = next;
+    }
+    Ok(None)
+}
+
+impl JsPaths {
+    fn resolve(
+        &self,
+        root: &Path,
+        spec: &str,
+        deadline: Deadline,
+    ) -> Result<Option<JsImport>, Reason> {
+        let candidate = self
+            .mappings
+            .get_key_value(spec)
+            .map(|(key, values)| (key, values, None))
+            .or_else(|| {
+                self.mappings
+                    .iter()
+                    .filter_map(|(key, values)| {
+                        let (prefix, suffix) = key.split_once('*')?;
+                        if suffix.contains('*') {
+                            return None;
+                        }
+                        let part = spec.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                        Some((key, values, Some(part)))
+                    })
+                    .max_by_key(|(key, _, _)| key.split_once('*').map(|(prefix, _)| prefix.len()))
+            });
+        let Some((_, values, wildcard)) = candidate else {
+            return Ok(None);
+        };
+        let values = values
+            .as_array()
+            .filter(|values| !values.is_empty() && values.len() <= 8)
+            .ok_or(Reason::AmbiguousImport)?;
+        for value in values {
+            deadline.check()?;
+            let value = value.as_str().ok_or(Reason::AmbiguousImport)?;
+            let target = if let Some(wildcard) = wildcard {
+                value.replace('*', wildcard)
+            } else {
+                value.to_owned()
+            };
+            let importer = self.base.join("tsconfig.json");
+            match resolve_js(root, &importer, &target, deadline) {
+                Ok(resolved) => return Ok(Some(resolved)),
+                Err(Reason::IoError) => {}
+                Err(reason) => return Err(reason),
+            }
+        }
+        Err(Reason::IoError)
     }
 }
 
@@ -337,6 +459,42 @@ fn resolve_py_ref(
     }
 }
 
+pub(super) struct ModuleCache {
+    remaining: usize,
+    modules: BTreeMap<PathBuf, Result<Rc<Module>, Reason>>,
+}
+
+impl ModuleCache {
+    pub(super) fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            modules: BTreeMap::new(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        limits: AstSliceLimits,
+        deadline: Deadline,
+    ) -> Result<Rc<Module>, Reason> {
+        deadline.check()?;
+        if let Some(module) = self.modules.get(path) {
+            return module.clone();
+        }
+        let mut remaining = self.remaining;
+        let loaded = read(&root.join(path), limits, deadline, &mut remaining)
+            .and_then(|text| parse(path, text, || deadline.check(), || deadline.check()))
+            .map(Rc::new);
+        if !matches!(loaded, Err(Reason::SliceTimeout)) {
+            self.remaining = remaining;
+            self.modules.insert(path.to_owned(), loaded.clone());
+        }
+        loaded
+    }
+}
+
 fn read(
     path: &Path,
     limits: AstSliceLimits,
@@ -387,7 +545,7 @@ fn parse(
         .set_language(&language)
         .map_err(|_| Reason::ParseError)?;
     let mut cancellation = None;
-    let mut cancel = |_: &tree_sitter::ParseState| match check_progress() {
+    let cancel = |_: &tree_sitter::ParseState| match check_progress() {
         Ok(()) => ControlFlow::Continue(()),
         Err(reason) => {
             cancellation = Some(reason);
@@ -395,25 +553,19 @@ fn parse(
         }
     };
     let mut input_error = None;
-    let mut input = |offset, _| match check_input() {
-        Ok(()) => text.as_bytes().get(offset..).unwrap_or_default(),
+    let input = || match check_input() {
+        Ok(()) => true,
         Err(reason) => {
             input_error = Some(reason);
-            &[]
+            false
         }
     };
-    let tree = parser.parse_with_options(
-        &mut input,
-        None,
-        Some(ParseOptions::new().progress_callback(&mut cancel)),
-    );
+    let tree = super::super::sink_catalog::parse_source(path, &text, &mut parser, input, cancel);
     if let Some(reason) = cancellation.or(input_error) {
         return Err(reason);
     }
     check_input()?;
-    let tree = tree
-        .filter(|tree| !tree.root_node().has_error())
-        .ok_or(Reason::ParseError)?;
+    let tree = tree.ok_or(Reason::ParseError)?;
     Ok(Module {
         language: lang,
         text,
@@ -421,66 +573,947 @@ fn parse(
     })
 }
 
-fn references_js(
+fn js_callable(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "function_declaration"
+            | "function_expression"
+            | "arrow_function"
+            | "generator_function_declaration"
+            | "generator_function"
+            | "method_definition"
+    )
+}
+
+pub(super) fn js_runtime_imports(statement: Node<'_>) -> Option<Vec<Node<'_>>> {
+    let mut cursor = statement.walk();
+    if statement
+        .children(&mut cursor)
+        .any(|node| node.kind() == "type")
+    {
+        return None;
+    }
+    let Some(clause) = children(statement).find(|node| node.kind() == "import_clause") else {
+        return Some(Vec::new());
+    };
+    let mut names = Vec::new();
+    let mut runtime = false;
+    for binding in children(clause).filter(|node| node.kind() != "comment") {
+        match binding.kind() {
+            "named_imports" => {
+                let mut items = children(binding)
+                    .filter(|item| item.kind() == "import_specifier")
+                    .peekable();
+                runtime |= items.peek().is_none();
+                for item in items {
+                    if item.child(0).is_some_and(|token| token.kind() == "type") {
+                        continue;
+                    }
+                    runtime = true;
+                    names.extend(
+                        item.child_by_field_name("alias")
+                            .or_else(|| item.child_by_field_name("name")),
+                    );
+                }
+            }
+            "namespace_import" => {
+                runtime = true;
+                names.extend(children(binding).find(|node| node.kind() == "identifier"));
+            }
+            _ => {
+                runtime = true;
+                names.push(binding);
+            }
+        }
+    }
+    runtime.then_some(names)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum JsDemand {
+    Named(BTreeSet<String>),
+    All,
+    Constructor(String),
+}
+
+impl JsDemand {
+    fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Named(current), Self::Named(additional)) => current.extend(additional),
+            (current, Self::All) => *current = Self::All,
+            _ => {}
+        }
+    }
+}
+
+fn js_exported_callable<'a>(module: &'a Module, name: &str, deadline: Deadline) -> Option<&'a str> {
+    for statement in children(module.tree.root_node()) {
+        deadline.check().ok()?;
+        if statement.kind() != "export_statement"
+            || statement.child_by_field_name("source").is_some()
+        {
+            continue;
+        }
+        if let Some(declaration) = statement.child_by_field_name("declaration") {
+            let mut cursor = statement.walk();
+            let default = statement
+                .children(&mut cursor)
+                .any(|token| token.kind() == "default");
+            if !default && declaration.kind() == "lexical_declaration" {
+                if let Some(local) = children(declaration).find_map(|item| {
+                    let binding = item.child_by_field_name("name")?;
+                    let value = item.child_by_field_name("value")?;
+                    (binding.kind() == "identifier"
+                        && module.text(binding) == name
+                        && js_callable(value))
+                    .then(|| module.text(binding))
+                }) {
+                    return Some(local);
+                }
+            } else if js_callable(declaration)
+                && let Some(local) = declaration.child_by_field_name("name")
+                && (default && name == "default" || !default && module.text(local) == name)
+            {
+                return Some(module.text(local));
+            }
+        }
+        if let Some(clause) = children(statement).find(|node| node.kind() == "export_clause") {
+            for item in children(clause) {
+                if let Some(local) = item.child_by_field_name("name")
+                    && local.kind() == "identifier"
+                    && item.child(0).is_none_or(|token| token.kind() != "type")
+                    && let exported = item.child_by_field_name("alias").unwrap_or(local)
+                    && specifier(module, exported).unwrap_or_else(|| module.text(exported)) == name
+                {
+                    return Some(module.text(local));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn js_reference(
+    result: &mut BTreeMap<String, JsDemand>,
     module: &Module,
+    source: Node<'_>,
+    demand: JsDemand,
+) -> Result<(), Reason> {
+    let spec = specifier(module, source).ok_or(Reason::DynamicImportUnresolved)?;
+    if spec.starts_with(['/', '\\']) {
+        return Err(Reason::PathOutsideRoot);
+    }
+    match result.entry(spec.to_owned()) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(demand);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().merge(demand),
+    }
+    Ok(())
+}
+
+fn unwrap_js(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) {
+        let Some(inner) = node
+            .child_by_field_name("expression")
+            .or_else(|| children(node).next())
+        else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn js_property_key<'a>(module: &'a Module, node: Node<'a>) -> Option<&'a str> {
+    let node = unwrap_js(node);
+    match node.kind() {
+        "computed_property_name" => {
+            let inner = unwrap_js(children(node).next()?);
+            specifier(module, inner)
+        }
+        "string" => specifier(module, node),
+        "identifier"
+        | "property_identifier"
+        | "private_property_identifier"
+        | "shorthand_property_identifier"
+        | "number" => Some(module.text(node)),
+        _ => None,
+    }
+}
+
+fn js_class(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "class_declaration" | "class" | "abstract_class_declaration"
+    )
+}
+
+fn js_class_base(class: Node<'_>) -> Option<Node<'_>> {
+    let heritage = children(class).find(|child| child.kind() == "class_heritage")?;
+    let extends = children(heritage)
+        .find(|child| child.kind() == "extends_clause")
+        .unwrap_or(heritage);
+    children(extends).find(|child| {
+        !matches!(
+            child.kind(),
+            "implements_clause" | "type_arguments" | "comment"
+        )
+    })
+}
+
+fn js_scope(node: Node<'_>, hoisted: bool) -> bool {
+    matches!(
+        node.kind(),
+        "program" | "class_static_block" | "internal_module"
+    ) || js_callable(node)
+        || !hoisted
+            && (js_class(node)
+                || matches!(
+                    node.kind(),
+                    "statement_block"
+                        | "switch_body"
+                        | "catch_clause"
+                        | "for_statement"
+                        | "for_in_statement"
+                ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct JsConstructorImport<'a> {
+    spec: &'a str,
+    name: &'a str,
+}
+
+impl JsConstructorImport<'_> {
+    fn is_builtin(self) -> bool {
+        matches!(
+            (
+                self.spec.strip_prefix("node:").unwrap_or(self.spec),
+                self.name
+            ),
+            ("url", "URL" | "URLSearchParams")
+                | ("buffer", "Buffer")
+                | ("util", "TextEncoder" | "TextDecoder")
+                | ("events", "EventEmitter" | "default")
+        )
+    }
+}
+
+const JS_BUILTIN_CONSTRUCTORS: &[&str] = &[
+    "Array",
+    "ArrayBuffer",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Boolean",
+    "Buffer",
+    "DataView",
+    "Date",
+    "Error",
+    "EvalError",
+    "Float32Array",
+    "Float64Array",
+    "Int8Array",
+    "Int16Array",
+    "Int32Array",
+    "Map",
+    "Number",
+    "Object",
+    "Promise",
+    "RangeError",
+    "ReferenceError",
+    "RegExp",
+    "Set",
+    "SharedArrayBuffer",
+    "String",
+    "SyntaxError",
+    "TextDecoder",
+    "TextEncoder",
+    "TypeError",
+    "URIError",
+    "AggregateError",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Uint16Array",
+    "Uint32Array",
+    "URL",
+    "URLSearchParams",
+    "WeakMap",
+    "WeakSet",
+    "AbortController",
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "Blob",
+    "File",
+    "Event",
+    "CustomEvent",
+];
+
+enum JsConstructorExport<'a> {
+    Local(Node<'a>),
+    Import(JsConstructorImport<'a>),
+}
+
+fn js_constructor_export<'a>(
+    module: &'a Module,
+    name: &'a str,
+    deadline: Deadline,
+) -> Result<JsConstructorExport<'a>, Reason> {
+    let mut explicit = None;
+    let mut wildcard = None;
+    let mut ambiguous_wildcard = false;
+    for statement in
+        children(module.tree.root_node()).filter(|node| node.kind() == "export_statement")
+    {
+        deadline.check()?;
+        let has_token = |kind: &str| {
+            statement
+                .children(&mut statement.walk())
+                .any(|token| token.kind() == kind)
+        };
+        if has_token("type") {
+            continue;
+        }
+        let source = statement.child_by_field_name("source");
+        let make_import = |name| {
+            let spec = source
+                .and_then(|node| specifier(module, node))
+                .ok_or(Reason::DynamicImportUnresolved)?;
+            Ok(JsConstructorExport::Import(JsConstructorImport {
+                spec,
+                name,
+            }))
+        };
+        let mut record = |target| {
+            if explicit.replace(target).is_some() {
+                return Err(Reason::DynamicImportUnresolved);
+            }
+            Ok(())
+        };
+        if has_token("default") && name == "default" {
+            let target = statement
+                .child_by_field_name("declaration")
+                .map(|decl| decl.child_by_field_name("name").unwrap_or(decl))
+                .or_else(|| statement.child_by_field_name("value"))
+                .or_else(|| {
+                    children(statement).find(|node| !matches!(node.kind(), "comment" | "decorator"))
+                })
+                .ok_or(Reason::DynamicImportUnresolved)?;
+            record(JsConstructorExport::Local(target))?;
+        } else if let Some(clause) = children(statement).find(|node| node.kind() == "export_clause")
+        {
+            for item in children(clause) {
+                deadline.check()?;
+                if item.child(0).is_some_and(|token| token.kind() == "type") {
+                    continue;
+                }
+                let Some(local) = item.child_by_field_name("name") else {
+                    continue;
+                };
+                let exported = item.child_by_field_name("alias").unwrap_or(local);
+                if specifier(module, exported).unwrap_or_else(|| module.text(exported)) == name {
+                    record(if source.is_some() {
+                        make_import(specifier(module, local).unwrap_or_else(|| module.text(local)))?
+                    } else {
+                        JsConstructorExport::Local(local)
+                    })?;
+                }
+            }
+        } else if let Some(decl) = statement.child_by_field_name("declaration") {
+            if !has_token("default") {
+                let declarations =
+                    if matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
+                        children(decl).collect::<Vec<_>>()
+                    } else {
+                        vec![decl]
+                    };
+                for declaration in declarations {
+                    if let Some(pattern) = declaration.child_by_field_name("name") {
+                        for local in js_pattern_names(pattern) {
+                            if module.text(local) == name {
+                                record(JsConstructorExport::Local(local))?;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(namespace) =
+            children(statement).find(|node| node.kind() == "namespace_export")
+        {
+            if children(namespace)
+                .any(|node| specifier(module, node).unwrap_or_else(|| module.text(node)) == name)
+            {
+                record(JsConstructorExport::Local(namespace))?;
+            }
+        } else if name != "default" && source.is_some() && has_token("*") {
+            ambiguous_wildcard |= wildcard.replace(make_import(name)?).is_some();
+        }
+    }
+    explicit
+        .or(if ambiguous_wildcard { None } else { wildcard })
+        .ok_or(Reason::DynamicImportUnresolved)
+}
+
+#[derive(Clone, Copy)]
+enum JsBinding<'a> {
+    Class(Node<'a>),
+    Alias(Node<'a>),
+    Import(JsConstructorImport<'a>),
+    Dynamic,
+}
+
+#[derive(Default)]
+struct JsConstructors<'a> {
+    bindings: BTreeMap<(usize, &'a str), JsBinding<'a>>,
+    methods: BTreeMap<usize, Vec<Node<'a>>>,
+    writes: Vec<Node<'a>>,
+    written_globals: BTreeSet<&'a str>,
+}
+
+fn js_pattern_names<'a>(pattern: Node<'a>) -> Vec<Node<'a>> {
+    let mut names = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop().map(unwrap_js) {
+        match node.kind() {
+            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
+                names.push(node);
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                pending.extend(node.child_by_field_name("left"));
+            }
+            "pair_pattern" => pending.extend(node.child_by_field_name("value")),
+            "required_parameter" | "optional_parameter" => pending.extend(
+                node.child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name")),
+            ),
+            "formal_parameters" | "array_pattern" | "object_pattern" | "rest_pattern" => {
+                pending.extend(children(node));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+impl<'a> JsConstructors<'a> {
+    fn bind(
+        &mut self,
+        module: &'a Module,
+        scope: Node<'a>,
+        pattern: Node<'a>,
+        binding: JsBinding<'a>,
+    ) {
+        for name in js_pattern_names(pattern) {
+            self.bindings
+                .entry((scope.id(), module.text(name)))
+                .and_modify(|old| *old = JsBinding::Dynamic)
+                .or_insert(binding);
+        }
+    }
+
+    fn declaration(
+        &mut self,
+        module: &'a Module,
+        declaration: Node<'a>,
+        name: Node<'a>,
+        binding: JsBinding<'a>,
+        hoisted: bool,
+    ) {
+        if let Some(scope) = std::iter::successors(declaration.parent(), |node| node.parent())
+            .find(|node| js_scope(*node, hoisted))
+        {
+            let body_scope =
+                if hoisted && (js_callable(scope) || scope.kind() == "class_static_block") {
+                    scope.child_by_field_name("body").unwrap_or(scope)
+                } else {
+                    scope
+                };
+            // A var declaration can reuse a parameter's binding before its initializer runs.
+            let binding = if body_scope != scope
+                && self.bindings.contains_key(&(scope.id(), module.text(name)))
+            {
+                JsBinding::Dynamic
+            } else {
+                binding
+            };
+            self.bind(module, body_scope, name, binding);
+        }
+    }
+
+    fn index(&mut self, module: &'a Module, node: Node<'a>) {
+        let name = node.child_by_field_name("name");
+        match node.kind() {
+            "class_declaration" | "class" | "abstract_class_declaration" => {
+                if let Some(name) = name {
+                    let binding = JsBinding::Class(node);
+                    self.bind(module, node, name, binding);
+                    if node.kind() != "class" {
+                        self.declaration(module, node, name, binding, false);
+                    }
+                }
+            }
+            "variable_declarator" => {
+                if let Some(name) = name {
+                    let binding = match node.child_by_field_name("value").map(unwrap_js) {
+                        Some(value) if name.kind() == "identifier" && js_class(value) => {
+                            JsBinding::Class(value)
+                        }
+                        Some(value)
+                            if name.kind() == "identifier" && value.kind() == "identifier" =>
+                        {
+                            JsBinding::Alias(value)
+                        }
+                        _ => JsBinding::Dynamic,
+                    };
+                    let hoisted = node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "variable_declaration");
+                    self.declaration(module, node, name, binding, hoisted);
+                }
+            }
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_signature"
+            | "enum_declaration"
+            | "internal_module"
+            | "module" => {
+                if let Some(name) = name {
+                    self.declaration(module, node, name, JsBinding::Dynamic, false);
+                }
+            }
+            "import_statement" => {
+                let source = node
+                    .child_by_field_name("source")
+                    .and_then(|node| specifier(module, node));
+                for local in js_runtime_imports(node).into_iter().flatten() {
+                    let exported = local.parent().and_then(|parent| match parent.kind() {
+                        "import_specifier" => parent.child_by_field_name("name").map(|name| {
+                            specifier(module, name).unwrap_or_else(|| module.text(name))
+                        }),
+                        "import_clause" => Some("default"),
+                        _ => None,
+                    });
+                    let binding = match source.zip(exported) {
+                        Some((spec, name)) => JsBinding::Import(JsConstructorImport { spec, name }),
+                        None => JsBinding::Dynamic,
+                    };
+                    self.declaration(module, node, local, binding, false);
+                }
+                if let Some(clause) =
+                    children(node).find(|child| child.kind() == "import_require_clause")
+                    && let Some(local) = children(clause).find(|child| child.kind() == "identifier")
+                {
+                    self.declaration(module, node, local, JsBinding::Dynamic, false);
+                }
+            }
+            "import_alias" => {
+                if let Some(local) = children(node).next() {
+                    self.declaration(module, node, local, JsBinding::Dynamic, false);
+                }
+            }
+            "assignment_expression" | "augmented_assignment_expression" | "update_expression" => {
+                self.writes.extend(
+                    node.child_by_field_name("left")
+                        .or_else(|| node.child_by_field_name("argument")),
+                );
+            }
+            "for_in_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    match node.child_by_field_name("kind").map(|kind| kind.kind()) {
+                        Some("var") => {
+                            self.declaration(module, node, left, JsBinding::Dynamic, true)
+                        }
+                        Some(_) => self.bind(module, node, left, JsBinding::Dynamic),
+                        None => self.writes.push(left),
+                    }
+                }
+            }
+            _ => {}
+        }
+        if js_callable(node) || node.kind() == "catch_clause" {
+            if let Some(params) = node
+                .child_by_field_name("parameters")
+                .or_else(|| node.child_by_field_name("parameter"))
+            {
+                self.bind(module, node, params, JsBinding::Dynamic);
+            }
+            if matches!(node.kind(), "function_expression" | "generator_function")
+                && let Some(name) = name
+            {
+                self.bind(module, node, name, JsBinding::Dynamic);
+            }
+        }
+    }
+
+    fn binding_key(&self, at: Node<'a>, name: &'a str) -> Option<(usize, &'a str)> {
+        std::iter::successors(at.parent(), |node| node.parent())
+            .map(|scope| (scope.id(), name))
+            .find(|key| self.bindings.contains_key(key))
+    }
+
+    fn invalidate_writes(&mut self, module: &'a Module, deadline: Deadline) -> Result<(), Reason> {
+        for write in std::mem::take(&mut self.writes) {
+            deadline.check()?;
+            for target in js_pattern_names(write) {
+                let name = module.text(target);
+                if let Some(key) = self.binding_key(target, name) {
+                    self.bindings.insert(key, JsBinding::Dynamic);
+                } else {
+                    self.written_globals.insert(name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(
+        &mut self,
+        module: &'a Module,
+        mut target: Node<'a>,
+        mut allow_global: bool,
+        roots: &mut Vec<Node<'a>>,
+        deadline: Deadline,
+    ) -> Result<Option<JsConstructorImport<'a>>, Reason> {
+        let mut seen = BTreeSet::new();
+        loop {
+            deadline.check()?;
+            target = unwrap_js(target);
+            if !seen.insert(target.id()) {
+                return Err(Reason::DynamicImportUnresolved);
+            }
+            let name = module.text(target);
+            let binding = if js_class(target) {
+                Some(JsBinding::Class(target))
+            } else if matches!(target.kind(), "identifier" | "type_identifier") {
+                // Exported declaration names must use the outer, writable binding.
+                let at = target
+                    .parent()
+                    .filter(|parent| {
+                        js_class(*parent) && parent.child_by_field_name("name") == Some(target)
+                    })
+                    .unwrap_or(target);
+                self.binding_key(at, name)
+                    .and_then(|key| self.bindings.get(&key))
+                    .copied()
+            } else {
+                return Err(Reason::DynamicImportUnresolved);
+            };
+            match binding {
+                Some(JsBinding::Alias(value)) => target = value,
+                Some(JsBinding::Class(class)) => {
+                    if let Some(methods) = self.methods.remove(&class.id()) {
+                        roots.extend(methods);
+                    }
+                    let Some(base) = js_class_base(class) else {
+                        return Ok(None);
+                    };
+                    target = base;
+                    allow_global = true;
+                }
+                Some(JsBinding::Import(import)) => return Ok(Some(import)),
+                None if allow_global
+                    && !self.written_globals.contains(name)
+                    && JS_BUILTIN_CONSTRUCTORS.contains(&name) =>
+                {
+                    return Ok(None);
+                }
+                _ => return Err(Reason::DynamicImportUnresolved),
+            }
+        }
+    }
+}
+
+struct JsReferences<'a> {
+    imports: BTreeMap<String, JsDemand>,
+    constructors: BTreeSet<JsConstructorImport<'a>>,
+    forwarded: Option<JsConstructorImport<'a>>,
+}
+
+fn references_js<'a>(
+    module: &'a Module,
+    line: Option<usize>,
+    demand: &'a JsDemand,
     max_depth: usize,
     deadline: Deadline,
-) -> Result<BTreeSet<String>, Reason> {
-    let mut result = BTreeSet::new();
-    let mut cursor = module.tree.walk();
-    let mut depth = 0;
-    loop {
-        deadline.check()?;
-        if depth > max_depth {
-            return Err(Reason::DepthLimitExceeded);
+) -> Result<JsReferences<'a>, Reason> {
+    let mut result = BTreeMap::new();
+    let mut constructor_imports = BTreeSet::new();
+    let mut defer = line.is_some() || matches!(demand, JsDemand::Named(_));
+    let mut uses = BTreeSet::new();
+    let mut imports = Vec::new();
+    let mut names: BTreeMap<&str, Vec<Node<'_>>> = BTreeMap::new();
+    let mut constructors = JsConstructors::default();
+    let mut roots = vec![module.tree.root_node()];
+    {
+        let mut pending = vec![(module.tree.root_node(), 0)];
+        while let Some((node, depth)) = pending.pop() {
+            deadline.check()?;
+            if depth > max_depth {
+                return Err(Reason::DepthLimitExceeded);
+            }
+            pending.extend(children(node).map(|child| (child, depth + 1)));
+            constructors.index(module, node);
+            if !defer || !js_callable(node) {
+                continue;
+            }
+            let name = match node.kind() {
+                "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                    node.child_by_field_name("name")
+                }
+                _ => node.parent().and_then(|parent| match parent.kind() {
+                    "variable_declarator" => parent.child_by_field_name("name"),
+                    "pair" => parent.child_by_field_name("key"),
+                    _ => None,
+                }),
+            };
+            if let Some(name) = name {
+                match js_property_key(module, name) {
+                    Some("constructor")
+                        if node.kind() == "method_definition"
+                            && name.kind() != "computed_property_name"
+                            && !node
+                                .children(&mut node.walk())
+                                .any(|part| part.kind() == "static") =>
+                    {
+                        if let Some(class) = node
+                            .parent()
+                            .filter(|parent| parent.kind() == "class_body")
+                            .and_then(|body| body.parent())
+                            .filter(|class| js_class(*class))
+                        {
+                            constructors
+                                .methods
+                                .entry(class.id())
+                                .or_default()
+                                .push(node);
+                        } else {
+                            names.entry("constructor").or_default().push(node);
+                        }
+                    }
+                    Some(key) => {
+                        names.entry(key).or_default().push(node);
+                    }
+                    None => {
+                        // A callable with a dynamic computed property key cannot be matched
+                        // statically by name, so inspect its body eagerly.
+                        roots.push(node);
+                    }
+                }
+            }
+            if line.is_some_and(|line| {
+                (node.start_position().row + 1..=node.end_position().row + 1).contains(&line)
+            }) {
+                roots.push(node);
+            }
         }
-        let node = cursor.node();
-        let source = match node.kind() {
-            "import_statement" | "export_statement" => node.child_by_field_name("source"),
-            "call_expression" => {
-                let function = node
-                    .child_by_field_name("function")
-                    .ok_or(Reason::ParseError)?;
-                match module.text(function) {
-                    "import" | "require" => {
+    }
+
+    constructors.invalidate_writes(module, deadline)?;
+
+    let forwarded = if let JsDemand::Constructor(name) = demand {
+        match js_constructor_export(module, name, deadline)? {
+            JsConstructorExport::Local(target) => {
+                constructors.resolve(module, target, false, &mut roots, deadline)?
+            }
+            JsConstructorExport::Import(import) => Some(import),
+        }
+    } else {
+        None
+    };
+
+    if line.is_none()
+        && let JsDemand::Named(requested) = demand
+    {
+        for name in requested {
+            deadline.check()?;
+            if let Some(local) = js_exported_callable(module, name, deadline)
+                && let Some(targets) = names.get(local)
+            {
+                roots.extend(targets);
+            } else {
+                // A namespace or an unsupported export shape requires a
+                // complete inventory of reachable module code.
+                defer = false;
+                break;
+            }
+        }
+        if !defer {
+            roots.truncate(1);
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    while let Some(root) = roots.pop() {
+        let mut pending = vec![(root, 0)];
+        while let Some((node, depth)) = pending.pop() {
+            deadline.check()?;
+            if depth > max_depth {
+                return Err(Reason::DepthLimitExceeded);
+            }
+            if defer && node != root && js_callable(node) {
+                let deferred = matches!(
+                    node.kind(),
+                    "function_declaration" | "generator_function_declaration" | "method_definition"
+                ) || node.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "variable_declarator" | "pair" | "export_statement"
+                    )
+                });
+                if deferred {
+                    pending.extend(
+                        children(node)
+                            .filter(|part| {
+                                matches!(part.kind(), "computed_property_name" | "decorator")
+                            })
+                            .map(|part| (part, depth + 1)),
+                    );
+                    continue;
+                }
+            }
+            if !visited.insert(node.id()) {
+                continue;
+            }
+            if defer
+                && matches!(
+                    node.kind(),
+                    "identifier"
+                        | "property_identifier"
+                        | "private_property_identifier"
+                        | "shorthand_property_identifier"
+                )
+                && !node.parent().is_some_and(|parent| {
+                    parent.child_by_field_name("name") == Some(node)
+                        || parent.child_by_field_name("key") == Some(node)
+                        || parent.kind() == "export_specifier"
+                })
+                && let Some(targets) = names.remove(module.text(node))
+            {
+                roots.extend(targets);
+            }
+            if node.kind() == "import_statement" {
+                if let Some((locals, source)) =
+                    js_runtime_imports(node).zip(node.child_by_field_name("source"))
+                {
+                    imports.push((locals, source));
+                }
+                continue;
+            }
+            if matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
+                uses.insert(module.text(node));
+            }
+            if node.kind() == "new_expression" {
+                let target = node
+                    .child_by_field_name("constructor")
+                    .map(unwrap_js)
+                    .filter(|target| target.kind() == "identifier")
+                    .ok_or(Reason::DynamicImportUnresolved)?;
+                if let Some(import) =
+                    constructors.resolve(module, target, true, &mut roots, deadline)?
+                {
+                    constructor_imports.insert(import);
+                }
+            }
+            if node.kind() == "call_expression"
+                && let Some(function) = node.child_by_field_name("function").map(unwrap_js)
+                && function.kind() == "subscript_expression"
+            {
+                let key = function
+                    .child_by_field_name("index")
+                    .map(unwrap_js)
+                    .and_then(|key| specifier(module, key))
+                    .ok_or(Reason::DynamicImportUnresolved)?;
+                if let Some(targets) = names.remove(key) {
+                    roots.extend(targets);
+                }
+            }
+            let source = match node.kind() {
+                "export_statement"
+                    if !node.child(1).is_some_and(|child| child.kind() == "type") =>
+                {
+                    node.child_by_field_name("source")
+                }
+                "call_expression" => {
+                    let function = node
+                        .child_by_field_name("function")
+                        .map(unwrap_js)
+                        .ok_or(Reason::ParseError)?;
+                    if matches!(module.text(function), "import" | "require") {
                         let args = node
                             .child_by_field_name("arguments")
                             .ok_or(Reason::DynamicImportUnresolved)?;
                         let mut values = children(args);
                         let first = values.next().ok_or(Reason::DynamicImportUnresolved)?;
-                        if specifier(module, first).is_none() || values.next().is_some() {
+                        if values.next().is_some() {
                             return Err(Reason::DynamicImportUnresolved);
                         }
-                        // Import expressions resolve asynchronously. Their references
-                        // are included in the inventory even when their value is unused.
                         Some(first)
+                    } else {
+                        None
                     }
-                    _ => None,
                 }
+                _ => None,
+            };
+            if let Some(source) = source {
+                js_reference(&mut result, module, source, JsDemand::All)?;
             }
-            _ => None,
-        };
-        if let Some(source) = source {
-            let spec = specifier(module, source).ok_or(Reason::DynamicImportUnresolved)?;
-            if spec.starts_with("./") || spec.starts_with("../") || matches!(spec, "." | "..") {
-                result.insert(spec.to_owned());
-            } else if spec.starts_with('/') || spec.starts_with('\\') {
-                return Err(Reason::PathOutsideRoot);
-            }
-        }
-
-        if cursor.goto_first_child() {
-            depth += 1;
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            deadline.check()?;
-            if !cursor.goto_parent() {
-                return Ok(result);
-            }
-            depth -= 1;
+            pending.extend(children(node).map(|child| (child, depth + 1)));
         }
     }
+    for (locals, source) in imports {
+        deadline.check()?;
+        let mut selected = BTreeSet::new();
+        let mut demand = None;
+        for local in locals
+            .iter()
+            .filter(|local| uses.contains(module.text(**local)))
+        {
+            let Some(parent) = local.parent() else {
+                demand = Some(JsDemand::All);
+                break;
+            };
+            match parent.kind() {
+                "import_specifier" => {
+                    if let Some(name) = parent.child_by_field_name("name") {
+                        selected.insert(
+                            specifier(module, name)
+                                .unwrap_or_else(|| module.text(name))
+                                .to_owned(),
+                        );
+                    } else {
+                        demand = Some(JsDemand::All);
+                        break;
+                    }
+                }
+                "import_clause" => {
+                    selected.insert("default".to_owned());
+                }
+                _ => {
+                    demand = Some(JsDemand::All);
+                    break;
+                }
+            }
+        }
+        js_reference(
+            &mut result,
+            module,
+            source,
+            demand.unwrap_or(JsDemand::Named(selected)),
+        )?;
+    }
+    Ok(JsReferences {
+        imports: result,
+        constructors: constructor_imports,
+        forwarded,
+    })
 }
 
 fn py_import_item_name<'a>(module: &'a Module, node: Node<'a>) -> Option<&'a str> {
@@ -784,6 +1817,43 @@ fn py_scope(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+pub(super) fn python_method_class(function: Node<'_>) -> Option<Node<'_>> {
+    let suite = function.parent().and_then(|parent| {
+        if parent.kind() == "decorated_definition" {
+            parent.parent()
+        } else {
+            Some(parent)
+        }
+    })?;
+    let class = suite.parent()?;
+    (class.kind() == "class_definition" && class.child_by_field_name("body") == Some(suite))
+        .then_some(class)
+}
+
+pub(super) fn python_receiver<'a>(module: &Module, function: Node<'a>) -> Option<Node<'a>> {
+    python_method_class(function)?;
+    if let Some(parent) = function
+        .parent()
+        .filter(|node| node.kind() == "decorated_definition")
+        && children(parent)
+            .filter(|node| node.kind() == "decorator")
+            .any(|node| {
+                let decorator = module.text(node).trim_start_matches('@').trim();
+                decorator == "staticmethod" || decorator == "builtins.staticmethod"
+            })
+    {
+        return None;
+    }
+    let parameter = children(function.child_by_field_name("parameters")?)
+        .find(|node| node.kind() != "comment")?;
+    let name = match parameter.kind() {
+        "identifier" => parameter,
+        "typed_parameter" => children(parameter).next()?,
+        _ => return None,
+    };
+    (name.kind() == "identifier").then_some(name)
+}
+
 fn py_name_resolution<'a>(
     bindings: &BTreeMap<(usize, &str), PyLocal<'a>>,
     mut scope: Node<'a>,
@@ -969,32 +2039,35 @@ fn entry_functions<'a>(
                                 })
                         }
                         Some(PyLocal::Parameter) if scope.kind() == "function_definition" => {
-                            let first = scope
-                                .child_by_field_name("parameters")
-                                .and_then(|node| children(node).next());
-                            let first_name = first.map(|node| {
-                                node.child_by_field_name("name")
-                                    .or_else(|| {
-                                        (node.kind() == "typed_parameter")
-                                            .then(|| children(node).next())
-                                            .flatten()
-                                    })
-                                    .unwrap_or(node)
-                            });
-                            // The first parameter of a plain method receives the instance.
-                            (scope
-                                .parent()
-                                .is_some_and(|node| node.kind() != "decorated_definition")
-                                && first_name.is_some_and(|first| module.text(first) == name))
-                            .then(|| {
-                                py_scope(scope).filter(|owner| owner.kind() == "class_definition")
-                            })
-                            .flatten()
+                            python_receiver(module, scope)
+                                .filter(|first| module.text(*first) == name)
+                                .and_then(|_| python_method_class(scope))
                         }
                         _ => None,
                     };
-                    class
-                        .and_then(|class| bindings.get(&(class.id(), module.text(member))).copied())
+                    class.and_then(|class| {
+                        if let Some(method) = bindings.get(&(class.id(), module.text(member))) {
+                            return Some(*method);
+                        }
+                        let mut bases = children(class.child_by_field_name("superclasses")?);
+                        let (Some(base), None) = (bases.next(), bases.next()) else {
+                            return None;
+                        };
+                        if base.kind() != "identifier" {
+                            return None;
+                        }
+                        let PyLocal::Class(owner) =
+                            py_name_resolution(&bindings, py_scope(class)?, module.text(base))?
+                        else {
+                            return None;
+                        };
+                        if owner.end_byte() >= class.start_byte()
+                            || owner.child_by_field_name("superclasses").is_some()
+                        {
+                            return None;
+                        }
+                        bindings.get(&(owner.id(), module.text(member))).copied()
+                    })
                 }
                 _ => None,
             };
@@ -1255,7 +2328,7 @@ fn load_python(
     line: usize,
     limits: AstSliceLimits,
     deadline: Deadline,
-    remaining: &mut usize,
+    cache: &mut ModuleCache,
 ) -> Result<(), Reason> {
     use PyDemand::{CheckInitializer, Entry, Module as WholeModule, ModuleSymbol, Symbol};
 
@@ -1271,8 +2344,7 @@ fn load_python(
     while let Some((hop, (path, demand))) = queue.pop_first() {
         deadline.check()?;
         if !slice.files.contains_key(&path) {
-            let text = read(&root.join(&path), limits, deadline, remaining)?;
-            let module = parse(&path, text, || deadline.check(), || deadline.check())?;
+            let module = cache.load(root, &path, limits, deadline)?;
             if module.language != Language::Python {
                 return Err(Reason::IoError);
             }
@@ -1340,7 +2412,7 @@ pub(super) fn load(
     line: usize,
     limits: AstSliceLimits,
     deadline: Deadline,
-    remaining: &mut usize,
+    cache: &mut ModuleCache,
 ) -> Result<Slice, Reason> {
     let expected_lang = language_for(entry).ok_or(Reason::IoError)?;
     let entry = canonical(root, &relative(entry)?, deadline)?.ok_or(Reason::IoError)?;
@@ -1354,43 +2426,135 @@ pub(super) fn load(
         imports: BTreeMap::new(),
         data_imports: BTreeSet::new(),
     };
+    if limits.max_files_per_slice == 0 {
+        return Err(Reason::FileLimitExceeded);
+    }
     if expected_lang == Language::Python {
-        load_python(root, &mut slice, line, limits, deadline, remaining)?;
+        load_python(root, &mut slice, line, limits, deadline, cache)?;
         return Ok(slice);
     }
     let mut discovered = BTreeSet::from([entry.clone()]);
-    let mut queue = BTreeSet::from([(0, entry)]);
-    while let Some((hop, path)) = queue.pop_first() {
+    let mut scheduled = BTreeSet::new();
+    let mut queue = BTreeSet::from([(0, entry, JsDemand::All)]);
+    let mut constructor_edges = BTreeMap::new();
+    while let Some((hop, path, demand)) = queue.pop_first() {
         deadline.check()?;
         if hop > limits.max_import_hops {
             return Err(Reason::HopLimitExceeded);
         }
-        if slice.files.len() >= limits.max_files_per_slice {
-            return Err(Reason::FileLimitExceeded);
-        }
-        let text = read(&root.join(&path), limits, deadline, remaining)?;
-        let module = parse(&path, text, || deadline.check(), || deadline.check())?;
+        let module = cache.load(root, &path, limits, deadline)?;
         if module.language != expected_lang {
             return Err(Reason::IoError);
         }
-        let refs = references_js(&module, limits.max_ast_depth, deadline)?;
-        for spec in refs {
-            let JsImport::Code(target) = resolve_js(root, &path, &spec, deadline)? else {
-                slice.data_imports.insert((path.clone(), spec));
-                continue;
+        let refs = references_js(
+            &module,
+            (hop == 0).then_some(line),
+            &demand,
+            limits.max_ast_depth,
+            deadline,
+        )?;
+        let mut aliases = None;
+        let constructor_specs: BTreeSet<_> = refs
+            .constructors
+            .iter()
+            .chain(&refs.forwarded)
+            .map(|import| import.spec)
+            .collect();
+        let dependency = |import: JsConstructorImport<'_>, forwarded| {
+            (!import.is_builtin()).then(|| {
+                (
+                    import.spec.to_owned(),
+                    JsDemand::Constructor(import.name.to_owned()),
+                    forwarded,
+                )
+            })
+        };
+        let dependencies = refs
+            .forwarded
+            .into_iter()
+            .filter_map(|import| dependency(import, true))
+            .chain(
+                refs.constructors
+                    .iter()
+                    .filter_map(|&import| dependency(import, false)),
+            )
+            .chain(
+                refs.imports
+                    .into_iter()
+                    .filter(|(spec, _)| !constructor_specs.contains(spec.as_str()))
+                    .map(|(spec, demand)| (spec, demand, false)),
+            );
+        for (spec, next, forwarded) in dependencies {
+            deadline.check()?;
+            let constructor = matches!(next, JsDemand::Constructor(_));
+            let resolution = if spec.starts_with(['/', '\\']) {
+                return Err(Reason::PathOutsideRoot);
+            } else if spec.starts_with('.') {
+                match resolve_js(root, &path, &spec, deadline) {
+                    Err(Reason::IoError | Reason::AmbiguousImport) if constructor => {
+                        return Err(Reason::DynamicImportUnresolved);
+                    }
+                    result => Some(result?),
+                }
+            } else if spec.starts_with("node:") {
+                None
+            } else {
+                let mappings = match &aliases {
+                    Some(mappings) => mappings,
+                    None => aliases.insert(js_paths(root, &path, deadline)?),
+                };
+                mappings
+                    .as_ref()
+                    .map(|mapping| mapping.resolve(root, &spec, deadline))
+                    .transpose()?
+                    .flatten()
             };
-            if discovered.insert(target.clone()) {
+            let target = match resolution {
+                Some(JsImport::Code(target)) => target,
+                _ if constructor => return Err(Reason::DynamicImportUnresolved),
+                Some(JsImport::Data) => {
+                    slice.data_imports.insert((path.clone(), spec));
+                    continue;
+                }
+                None => continue,
+            };
+            if forwarded
+                && let (JsDemand::Constructor(origin), JsDemand::Constructor(destination)) =
+                    (&demand, &next)
+            {
+                let origin = (path.clone(), origin.clone());
+                let destination = (target.clone(), destination.clone());
+                constructor_edges.insert(origin, destination);
+            }
+            if (constructor || !scheduled.contains(&(target.clone(), JsDemand::All)))
+                && scheduled.insert((target.clone(), next.clone()))
+            {
+                discovered.insert(target.clone());
                 if hop == limits.max_import_hops {
                     return Err(Reason::HopLimitExceeded);
                 }
                 if discovered.len() > limits.max_files_per_slice {
                     return Err(Reason::FileLimitExceeded);
                 }
-                queue.insert((hop + 1, target.clone()));
+                queue.insert((hop + 1, target.clone(), next));
             }
             slice.imports.insert((path.clone(), spec), target);
         }
         slice.files.insert(path, module);
+    }
+    for origin in constructor_edges.keys() {
+        let mut seen = BTreeSet::new();
+        let mut cursor = origin;
+        while let Some(target) = constructor_edges.get(cursor) {
+            deadline.check()?;
+            if !seen.insert(cursor) {
+                return Err(Reason::DynamicImportUnresolved);
+            }
+            if seen.len() > limits.max_import_hops {
+                return Err(Reason::HopLimitExceeded);
+            }
+            cursor = target;
+        }
     }
     Ok(slice)
 }
@@ -1410,6 +2574,31 @@ mod tests {
             slice: end,
             scan: end,
         }
+    }
+
+    #[test]
+    fn a_timed_out_shared_module_can_be_loaded_without_a_duplicate_charge() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = Path::new("shared.js");
+        let input = "0;\n".repeat(8192);
+        std::fs::write(root.join(path), &input).unwrap();
+        let limits = AstSliceLimits::default();
+        let mut cache = ModuleCache::new(input.len());
+        assert!(matches!(
+            cancel_after(3, Reason::SliceTimeout, || {
+                cache.load(&root, path, limits, deadline())
+            }),
+            Err(Reason::SliceTimeout)
+        ));
+        assert_eq!(cache.remaining, input.len());
+        assert!(cache.modules.is_empty());
+        let module = cache.load(&root, path, limits, deadline()).unwrap();
+        assert_eq!(cache.remaining, 0);
+        assert!(Rc::ptr_eq(
+            &module,
+            &cache.load(&root, path, limits, deadline()).unwrap()
+        ));
     }
 
     #[test]
@@ -1479,7 +2668,7 @@ mod tests {
             1,
             limits,
             deadline(),
-            &mut remaining,
+            &mut ModuleCache::new(limits.max_total_bytes_per_scan),
         )
         .unwrap();
         assert_eq!(

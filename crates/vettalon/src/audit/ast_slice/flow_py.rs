@@ -4,9 +4,11 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use super::super::sink_catalog::{
-    os_process, pathlib_io, python_annotation, python_dominates, python_file_api, python_targets,
+    PythonFile, additional_python_path, non_shell_binary, os_file_paths, os_process, pathlib_io,
+    python_annotation, python_context, python_dominates, python_file_api, python_member_targets,
+    python_targets,
 };
-use super::source::{Module, Slice, children};
+use super::source::{Module, Slice, children, python_method_class, python_receiver};
 use super::{Classification as Class, Deadline, Family, IncompleteReason as Reason, Step};
 
 type Result<T> = std::result::Result<T, Reason>;
@@ -14,6 +16,7 @@ type Result<T> = std::result::Result<T, Reason>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
     String,
+    SelfReceiver,
     Sequence {
         kind: SequenceKind,
         executable: Atom,
@@ -38,6 +41,8 @@ enum SequenceKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Atom {
     Literal,
+    NonShellBinary,
+    Empty,
     Input,
     Unknown,
 }
@@ -62,14 +67,17 @@ impl Value {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Binding<'a> {
     Missing,
     Unknown,
     Parameter(Option<Node<'a>>),
     Assignment(Node<'a>),
+    ParameterUpdate(Node<'a>, bool),
     Import(&'a str, Option<&'a str>),
     DottedImport(&'a str),
     Function(Node<'a>),
+    Class(Node<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -77,11 +85,13 @@ struct Scope<'a> {
     path: &'a Path,
     module: &'a Module,
     function: Option<Node<'a>>,
+    class: Option<Node<'a>>,
 }
 
 impl<'a> Scope<'a> {
     fn at(path: &'a Path, module: &'a Module, mut node: Node<'a>) -> Option<Self> {
         let mut function = None;
+        let definition_site = node.kind() == "function_definition";
         while let Some(parent) = node.parent() {
             match parent.kind() {
                 "function_definition"
@@ -89,8 +99,8 @@ impl<'a> Scope<'a> {
                 {
                     function = Some(parent)
                 }
-                "class_definition"
-                | "lambda"
+                "class_definition" if function.is_none() && !definition_site => return None,
+                "lambda"
                 | "list_comprehension"
                 | "set_comprehension"
                 | "dictionary_comprehension"
@@ -103,6 +113,7 @@ impl<'a> Scope<'a> {
             path,
             module,
             function,
+            class: function.and_then(python_method_class),
         })
     }
 
@@ -153,10 +164,10 @@ fn parameter(node: Node<'_>) -> Option<(Node<'_>, Option<Node<'_>>)> {
     .filter(|(name, _)| name.kind() == "identifier")
 }
 
-fn walk(
-    node: Node<'_>,
+fn walk<'a>(
+    node: Node<'a>,
     deadline: Deadline,
-    visit: &mut impl FnMut(Node<'_>) -> bool,
+    visit: &mut impl FnMut(Node<'a>) -> bool,
 ) -> Result<()> {
     deadline.check()?;
     if visit(node) {
@@ -202,10 +213,11 @@ impl<'a> Scope<'a> {
         let body = self.body();
         let mut result = Binding::Missing;
         let mut record = |binding| {
-            result = if matches!(result, Binding::Missing) {
-                binding
-            } else {
-                Binding::Unknown
+            result = match (result, binding) {
+                (Binding::Missing, Binding::ParameterUpdate(_, _)) => Binding::Unknown,
+                (Binding::Missing, binding) => binding,
+                (Binding::Parameter(_), update @ Binding::ParameterUpdate(_, _)) => update,
+                _ => Binding::Unknown,
             };
         };
         if let Some(function) = self.function {
@@ -229,10 +241,12 @@ impl<'a> Scope<'a> {
                 "function_definition" | "class_definition" | "decorated_definition" => {
                     let definition = field(node, "definition").unwrap_or(node);
                     if field(definition, "name").is_some_and(|n| self.text(n) == name) {
-                        record(if stable && definition.kind() == "function_definition" {
-                            Binding::Function(definition)
-                        } else {
-                            Binding::Unknown
+                        record(match (stable, definition.kind()) {
+                            (true, "function_definition") => Binding::Function(definition),
+                            (true, "class_definition") if node == definition => {
+                                Binding::Class(definition)
+                            }
+                            _ => Binding::Unknown,
                         });
                     }
                     if self.function.is_none()
@@ -286,17 +300,38 @@ impl<'a> Scope<'a> {
                         .iter()
                         .any(|target| self.text(*target) == name)
                     {
-                        record(
-                            if stable
-                                && node.kind() == "assignment"
-                                && field(node, "left")
-                                    .is_some_and(|target| target.kind() == "identifier")
+                        if node.kind() == "assignment"
+                            && field(node, "left")
+                                .is_some_and(|target| target.kind() == "identifier")
+                            && let Some(rhs) = field(node, "right")
+                        {
+                            let mut input = false;
+                            walk(rhs, deadline, &mut |part| {
+                                input |= part.kind() == "identifier" && self.text(part) == name;
+                                !input
+                            })?;
+                            if input
+                                && matches!(rhs.kind(), "call" | "binary_operator")
+                                && self.function.is_some()
                             {
-                                field(node, "right").map_or(Binding::Unknown, Binding::Assignment)
+                                if rhs.end_byte() <= before {
+                                    record(Binding::ParameterUpdate(rhs, stable));
+                                } else if !rhs.byte_range().contains(&before) {
+                                    record(Binding::Unknown);
+                                }
+                            } else if stable {
+                                record(Binding::Assignment(rhs));
                             } else {
-                                Binding::Unknown
-                            },
-                        );
+                                record(Binding::Unknown);
+                            }
+                        } else if let Some((value, block)) = python_context(node)
+                            && block.start_byte() <= before
+                            && before < block.end_byte()
+                        {
+                            record(Binding::Assignment(value));
+                        } else {
+                            record(Binding::Unknown);
+                        }
                     }
                     true
                 }
@@ -406,6 +441,17 @@ fn python_return(node: Node<'_>) -> Option<Node<'_>> {
         .flatten()
 }
 
+fn only_python_expression(statement: Node<'_>) -> Option<Node<'_>> {
+    if statement.kind() != "expression_statement" {
+        return None;
+    }
+    let mut expressions = children(statement).filter(|node| node.kind() != "comment");
+    match (expressions.next(), expressions.next()) {
+        (Some(node), None) => Some(node),
+        _ => None,
+    }
+}
+
 fn only_python_statement(block: Node<'_>) -> Option<Node<'_>> {
     let mut statements = children(block);
     match (statements.next(), statements.next()) {
@@ -439,9 +485,9 @@ fn simple_python_key(raw: &str) -> Option<&str> {
 impl From<Atom> for Value {
     fn from(atom: Atom) -> Self {
         match atom {
-            Atom::Literal => Self::String,
+            Atom::Literal | Atom::NonShellBinary => Self::String,
             Atom::Input => Self::Input,
-            Atom::Unknown => Self::Unknown,
+            Atom::Unknown | Atom::Empty => Self::Unknown,
         }
     }
 }
@@ -571,6 +617,7 @@ impl<'a> Flow<'a> {
         };
         let scope = Scope {
             function: Some(definition),
+            class: python_method_class(definition),
             ..target
         };
         let mut forwarded = values.clone();
@@ -599,6 +646,173 @@ impl<'a> Flow<'a> {
         Ok(Value::Unknown)
     }
 
+    fn executable(&self, scope: Scope<'a>, node: Node<'a>, value: Value) -> Atom {
+        if node.kind() == "string"
+            && value == Value::String
+            && let Some(binary) = simple_python_key(scope.text(node))
+            && non_shell_binary(binary)
+        {
+            Atom::NonShellBinary
+        } else {
+            value.atom()
+        }
+    }
+
+    fn list_updates(
+        &self,
+        scope: Scope<'a>,
+        read: Node<'a>,
+        declaration: Node<'a>,
+        mut result: Value,
+        values: &Values<'a>,
+        depth: usize,
+    ) -> Result<Value> {
+        let Some(assignment) = declaration
+            .parent()
+            .and_then(|assignment| assignment.parent())
+        else {
+            return Ok(Value::Unknown);
+        };
+        let Some(block) = assignment.parent() else {
+            return Ok(Value::Unknown);
+        };
+        let mut use_site = read;
+        while let Some(parent) = use_site.parent() {
+            if parent == block {
+                break;
+            }
+            if matches!(
+                parent.kind(),
+                "function_definition" | "lambda" | "class_definition"
+            ) {
+                return Ok(Value::Unknown);
+            }
+            use_site = parent;
+        }
+        if use_site.parent() != Some(block) {
+            return Ok(Value::Unknown);
+        }
+        let name = scope.text(declaration);
+        let mut allowed = vec![declaration, read];
+        let mut pending: Vec<_> = children(block)
+            .filter(|stmt| {
+                assignment.end_byte() <= stmt.start_byte()
+                    && stmt.start_byte() <= use_site.start_byte()
+            })
+            .map(|stmt| (stmt, false))
+            .collect();
+        pending.reverse();
+        while let Some((statement, conditional)) = pending.pop() {
+            self.deadline.check()?;
+            if statement.end_byte() > read.start_byte()
+                && statement != use_site
+                && !matches!(
+                    statement.kind(),
+                    "block" | "try_statement" | "if_statement" | "for_statement"
+                )
+            {
+                continue;
+            }
+            if matches!(
+                statement.kind(),
+                "block"
+                    | "if_statement"
+                    | "elif_clause"
+                    | "else_clause"
+                    | "for_statement"
+                    | "try_statement"
+            ) {
+                let mut nested: Vec<_> = children(statement)
+                    .filter(|part| part.start_byte() < read.start_byte())
+                    .map(|part| (part, conditional || statement.kind() != "block"))
+                    .collect();
+                nested.reverse();
+                pending.extend(nested);
+                continue;
+            }
+            let Some(call) = children(statement)
+                .next()
+                .filter(|node| node.kind() == "call")
+            else {
+                continue;
+            };
+            let Some(member) = field(call, "function").filter(|node| node.kind() == "attribute")
+            else {
+                continue;
+            };
+            let Some(receiver) = field(member, "object")
+                .filter(|node| node.kind() == "identifier" && scope.text(*node) == name)
+            else {
+                continue;
+            };
+            let Some(method) = field(member, "attribute") else {
+                return Ok(Value::Unknown);
+            };
+            let Some(args) = Args::read(scope, call, self.deadline)? else {
+                return Ok(Value::Unknown);
+            };
+            let ([argument], true) = (args.positional.as_slice(), args.keywords.is_empty()) else {
+                return Ok(Value::Unknown);
+            };
+            let value = self.value(scope, *argument, values, depth + 1)?;
+            let (added, input, unresolved, constant) = match (scope.text(method), value) {
+                ("append", value) => {
+                    let atom = self.executable(scope, *argument, value);
+                    (
+                        atom,
+                        atom == Atom::Input,
+                        atom == Atom::Unknown,
+                        matches!(atom, Atom::Literal | Atom::NonShellBinary),
+                    )
+                }
+                ("extend", Value::Input) => (Atom::Input, true, false, false),
+                (
+                    "extend",
+                    Value::Sequence {
+                        executable,
+                        tainted,
+                        unknown,
+                        literals,
+                        ..
+                    },
+                ) => (executable, tainted, unknown, literals),
+                _ => return Ok(Value::Unknown),
+            };
+            let Value::Sequence {
+                kind,
+                executable,
+                tainted,
+                unknown,
+                literals,
+            } = result
+            else {
+                return Ok(Value::Unknown);
+            };
+            result = Value::Sequence {
+                kind,
+                executable: if executable == Atom::Empty && conditional {
+                    Atom::Unknown
+                } else if executable == Atom::Empty {
+                    added
+                } else {
+                    executable
+                },
+                tainted: tainted || input,
+                unknown: unknown || unresolved,
+                literals: literals && constant,
+            };
+            allowed.push(receiver);
+        }
+        let mut stable = true;
+        walk(scope.body(), self.deadline, &mut |node| {
+            if node.kind() == "identifier" && scope.text(node) == name && !allowed.contains(&node) {
+                stable = false;
+            }
+            stable
+        })?;
+        Ok(if stable { result } else { Value::Unknown })
+    }
+
     fn value(
         &self,
         scope: Scope<'a>,
@@ -616,13 +830,20 @@ impl<'a> Flow<'a> {
             }
             "list" | "tuple" => {
                 let mut items = children(node);
-                let Some(first) = items.next() else {
-                    return Ok(Value::Unknown);
+                let executable = if let Some(first) = items.next() {
+                    if first.kind() == "list_splat" {
+                        return Ok(Value::Unknown);
+                    }
+                    self.executable(scope, first, self.value(scope, first, values, depth + 1)?)
+                } else {
+                    Atom::Empty
                 };
-                let executable = self.value(scope, first, values, depth + 1)?.atom();
                 let mut tainted = executable == Atom::Input;
                 let mut unknown = executable == Atom::Unknown;
-                let mut literals = executable == Atom::Literal;
+                let mut literals = matches!(
+                    executable,
+                    Atom::Literal | Atom::NonShellBinary | Atom::Empty
+                );
                 for item in items {
                     if matches!(item.kind(), "list_splat" | "dictionary_splat") {
                         return Ok(Value::Unknown);
@@ -678,6 +899,7 @@ impl<'a> Flow<'a> {
                         },
                         Value::Sequence {
                             kind: right_kind,
+                            executable: right_executable,
                             tainted: right_input,
                             unknown: right_unknown,
                             literals: right_literals,
@@ -685,7 +907,11 @@ impl<'a> Flow<'a> {
                         },
                     ) if kind == right_kind => Value::Sequence {
                         kind,
-                        executable,
+                        executable: if executable == Atom::Empty {
+                            right_executable
+                        } else {
+                            executable
+                        },
                         tainted: tainted || right_input,
                         unknown: unknown || right_unknown,
                         literals: literals && right_literals,
@@ -734,12 +960,17 @@ impl<'a> Flow<'a> {
                     _ => Value::Unknown,
                 }
             }
-            "attribute" => match field(node, "object") {
-                Some(object) if self.value(scope, object, values, depth + 1)? == Value::Input => {
+            "attribute" => {
+                if let Some((owner, rhs)) = self.constructor_attribute(scope, node)? {
+                    self.value(owner, rhs, &Values::new(), depth + 1)?
+                } else if let Some(object) = field(node, "object")
+                    && self.value(scope, object, values, depth + 1)? == Value::Input
+                {
                     Value::Input
+                } else {
+                    Value::Unknown
                 }
-                _ => Value::Unknown,
-            },
+            }
             "binary_operator" if field(node, "operator").is_some_and(|op| op.kind() == "/") => {
                 let Some((left, right)) = field(node, "left").zip(field(node, "right")) else {
                     return Ok(Value::Unknown);
@@ -814,10 +1045,18 @@ impl<'a> Flow<'a> {
                             .function
                             .and_then(|function| values.get(&(function.id(), name)))
                             .copied()
-                            .unwrap_or(if values.is_empty() {
-                                Value::Input
-                            } else {
-                                Value::Unknown
+                            .unwrap_or_else(|| {
+                                if owner
+                                    .function
+                                    .and_then(|function| python_receiver(owner.module, function))
+                                    .is_some_and(|first| owner.text(first) == name)
+                                {
+                                    Value::SelfReceiver
+                                } else if values.is_empty() {
+                                    Value::Input
+                                } else {
+                                    Value::Unknown
+                                }
                             });
                         if value.mutable() && !self.only_read(owner, name, node, None)? {
                             Value::Unknown
@@ -825,14 +1064,55 @@ impl<'a> Flow<'a> {
                             value
                         }
                     }
+                    Binding::ParameterUpdate(rhs, dominates) => {
+                        let updated = self.value(owner, rhs, values, depth + 1)?;
+                        if dominates || updated == Value::Input {
+                            updated
+                        } else if values.is_empty() {
+                            Value::Input
+                        } else {
+                            owner
+                                .function
+                                .and_then(|function| values.get(&(function.id(), name)))
+                                .copied()
+                                .filter(|input| *input == Value::Input)
+                                .unwrap_or(Value::Unknown)
+                        }
+                    }
                     Binding::Assignment(rhs) => {
                         let result = self.value(owner, rhs, values, depth + 1)?;
                         let declaration = rhs.parent().and_then(|parent| field(parent, "left"));
-                        if result.mutable() && !self.only_read(owner, name, node, declaration)? {
+                        if let Value::Sequence {
+                            kind: SequenceKind::List,
+                            ..
+                        } = result
+                            && let Some(declaration) = declaration
+                            && !self.only_read(owner, name, node, Some(declaration))?
+                        {
+                            self.list_updates(owner, node, declaration, result, values, depth)?
+                        } else if result.mutable()
+                            && !self.only_read(owner, name, node, declaration)?
+                        {
                             Value::Unknown
                         } else {
                             result
                         }
+                    }
+                    _ if self
+                        .iteration_source(scope, node)
+                        .is_some_and(|(_, source)| {
+                            source.kind() == "identifier"
+                                && matches!(
+                                    scope.binding(
+                                        scope.text(source),
+                                        source.start_byte(),
+                                        self.deadline
+                                    ),
+                                    Ok((_, Binding::Parameter(_)))
+                                )
+                        }) =>
+                    {
+                        Value::Input
                     }
                     _ => Value::Unknown,
                 }
@@ -846,6 +1126,24 @@ impl<'a> Flow<'a> {
     }
 
     fn api(&self, scope: Scope<'a>, callee: Node<'a>) -> Result<Option<(&'a str, &'a str)>> {
+        if let Some((object, member)) = field(callee, "object").zip(field(callee, "attribute"))
+            && field(object, "attribute").is_some_and(|attribute| scope.text(attribute) == "Image")
+            && let Some(package) =
+                field(object, "object").filter(|node| node.kind() == "identifier")
+        {
+            let (owner, binding) =
+                scope.binding(scope.text(package), callee.start_byte(), self.deadline)?;
+            if matches!(
+                binding,
+                Binding::DottedImport("PIL.Image") | Binding::Import("PIL", None)
+            ) && !["PIL", "PIL.Image"].iter().any(|spec| {
+                self.slice
+                    .imports
+                    .contains_key(&(owner.path.to_path_buf(), (*spec).to_owned()))
+            }) {
+                return Ok(Some(("PIL.Image", scope.text(member))));
+            }
+        }
         let (object, attribute) = match callee.kind() {
             "identifier" => (callee, None),
             "attribute" => match (field(callee, "object"), field(callee, "attribute")) {
@@ -866,7 +1164,8 @@ impl<'a> Flow<'a> {
             }
             Binding::Import(
                 spec @ ("os" | "os.path" | "subprocess" | "pathlib" | "shlex" | "shutil"
-                | "tarfile" | "zipfile" | "git" | "asyncio" | "builtins" | "io"),
+                | "tarfile" | "zipfile" | "git" | "asyncio" | "builtins" | "io"
+                | "aiofiles" | "openpyxl" | "PIL.Image" | "codecs" | "sqlite3"),
                 member,
             ) if !self
                 .slice
@@ -878,8 +1177,69 @@ impl<'a> Flow<'a> {
                     _ => None,
                 }
             }
+            Binding::Import("PIL", Some("Image"))
+                if !self
+                    .slice
+                    .imports
+                    .contains_key(&(owner.path.to_path_buf(), "PIL".to_owned())) =>
+            {
+                attribute.map(|name| ("PIL.Image", name))
+            }
             _ => None,
         })
+    }
+
+    fn file_receiver(
+        &self,
+        scope: Scope<'a>,
+        node: Node<'a>,
+        fuel: usize,
+    ) -> Result<Option<PythonFile>> {
+        if fuel == 0 {
+            return Ok(None);
+        }
+        match node.kind() {
+            "identifier" => {
+                let (owner, binding) =
+                    scope.binding(scope.text(node), node.start_byte(), self.deadline)?;
+                if let Binding::Assignment(rhs) = binding {
+                    return self.file_receiver(owner, rhs, fuel - 1);
+                }
+            }
+            "call" => {
+                if let Some(callee) = field(node, "function") {
+                    if let Some((module, name)) = self.api(scope, callee)? {
+                        return Ok(PythonFile::constructor(module, name));
+                    }
+                    if let Some(receiver) = Self::method(scope, node, "open")
+                        && self.api(scope, receiver)? == Some(("tarfile", "TarFile"))
+                    {
+                        return Ok(Some(PythonFile::Tar));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn file_method_argument(
+        &self,
+        scope: Scope<'a>,
+        callee: Node<'a>,
+    ) -> Result<Option<(usize, &'static str)>> {
+        let Some((object, attribute)) = field(callee, "object").zip(field(callee, "attribute"))
+        else {
+            return Ok(None);
+        };
+        let method = scope.text(attribute);
+        let Some(argument) = self
+            .file_receiver(scope, object, 8)?
+            .and_then(|receiver| receiver.argument(method))
+        else {
+            return Ok(None);
+        };
+        Ok(self.member_is_stable(scope, method)?.then_some(argument))
     }
 
     fn git_repo(&self, scope: Scope<'a>, node: Node<'a>, fuel: usize) -> Result<bool> {
@@ -927,7 +1287,7 @@ impl<'a> Flow<'a> {
         else {
             return Ok(false);
         };
-        let index_add = scope.text(receiver_kind) == "index"
+        let index_add = matches!(scope.text(receiver_kind), "index" | "git")
             && field(callee, "attribute").is_some_and(|attr| scope.text(attr) == "add");
         Ok(index_add && self.git_repo(scope, parent, 12)?)
     }
@@ -1010,34 +1370,195 @@ impl<'a> Flow<'a> {
         Ok(None)
     }
 
+    fn normalization(&self, scope: Scope<'a>, expression: Node<'a>) -> Result<Option<Node<'a>>> {
+        if expression.kind() != "call" {
+            return Ok(None);
+        }
+        let Some(callee) = field(expression, "function") else {
+            return Ok(None);
+        };
+        let Some(args) = Args::read(scope, expression, self.deadline)? else {
+            return Ok(None);
+        };
+        if let Some(receiver) = Self::method(scope, expression, "resolve")
+            && args.positional.is_empty()
+            && (args.keywords.is_empty()
+                || args.keywords.len() == 1
+                    && args
+                        .keywords
+                        .get("strict")
+                        .is_some_and(|value| matches!(value.kind(), "true" | "false")))
+        {
+            if receiver.kind() == "identifier"
+                && let (owner, Binding::Assignment(value)) =
+                    scope.binding(scope.text(receiver), receiver.start_byte(), self.deadline)?
+            {
+                return self.path_arg(owner, value);
+            }
+            if let Some((owner, value)) = self.constructor_attribute(scope, receiver)? {
+                return self.path_arg(owner, value);
+            }
+            return self.path_arg(scope, receiver);
+        }
+        if matches!(
+            self.os_path_api(scope, callee)?,
+            Some("realpath" | "abspath")
+        ) && args.keywords.is_empty()
+            && let [path] = args.positional.as_slice()
+        {
+            return Ok(Some(*path));
+        }
+        Ok(None)
+    }
+
     fn resolved_path(&self, scope: Scope<'a>, expression: Node<'a>) -> Result<bool> {
-        let (owner, value) = if expression.kind() == "identifier" {
-            let (owner, Binding::Assignment(value)) = scope.binding(
-                scope.text(expression),
-                expression.start_byte(),
-                self.deadline,
-            )?
+        let value = self.guard_expression(scope, expression)?;
+        Ok(self.normalization(scope, value)?.is_some())
+    }
+
+    fn constructor_attribute(
+        &self,
+        scope: Scope<'a>,
+        node: Node<'a>,
+    ) -> Result<Option<(Scope<'a>, Node<'a>)>> {
+        let Some(class) = scope.class else {
+            return Ok(None);
+        };
+        let Some((object, attribute)) = field(node, "object").zip(field(node, "attribute")) else {
+            return Ok(None);
+        };
+        if !self.method_receiver(scope, object)? || field(class, "superclasses").is_some() {
+            return Ok(None);
+        }
+        let name = scope.text(attribute);
+        let Some(initializer) = self.class_method(scope, class, "__init__")? else {
+            return Ok(None);
+        };
+        if decorated(initializer) {
+            return Ok(None);
+        }
+        let Some(body) = field(initializer, "body") else {
+            return Ok(None);
+        };
+        let Some(init_scope) = Scope::at(scope.path, scope.module, body) else {
+            return Ok(None);
+        };
+        let Some(receiver) = python_receiver(scope.module, initializer) else {
+            return Ok(None);
+        };
+        let mut value = None;
+        let mut stable = true;
+        walk(scope.module.tree.root_node(), self.deadline, &mut |part| {
+            if (part.kind() == "function_definition"
+                || part.kind() == "class_definition" && part != class)
+                && field(part, "name").is_some_and(|key| scope.text(key) == name)
+            {
+                stable = false;
+            }
+            if part.kind() == "call" {
+                stable &= field(part, "function").is_none_or(|callee| {
+                    !matches!(
+                        scope.text(callee),
+                        "setattr" | "delattr" | "builtins.setattr" | "builtins.delattr"
+                    )
+                });
+            }
+            if part.parent().and_then(|p| p.parent()) == field(class, "body")
+                && python_targets(part)
+                    .iter()
+                    .any(|target| scope.text(*target) == name)
+            {
+                stable = false;
+            }
+            if python_member_targets(part)
+                .iter()
+                .any(|target| scope.text(*target) == name || scope.text(*target) == "__dict__")
+            {
+                let direct = part.kind() == "assignment"
+                    && part.parent().and_then(|statement| statement.parent()) == Some(body)
+                    && field(part, "left").is_some_and(|left| {
+                        left.kind() == "attribute"
+                            && field(left, "object").is_some_and(|object| {
+                                object.kind() == "identifier"
+                                    && scope.text(object) == scope.text(receiver)
+                            })
+                            && field(left, "attribute").is_some_and(|key| scope.text(key) == name)
+                    });
+                if direct && value.is_none() {
+                    value = field(part, "right");
+                    stable &= value.is_some();
+                } else {
+                    stable = false;
+                }
+            }
+            stable
+        })?;
+        Ok(value.filter(|_| stable).map(|value| (init_scope, value)))
+    }
+
+    fn workspace_cwd(&self, scope: Scope<'a>, node: Node<'a>) -> Result<bool> {
+        let Some(callee) = field(node, "function") else {
+            return Ok(false);
+        };
+        Ok(self.api(scope, callee)? == Some(("os", "getcwd"))
+            && Args::read(scope, node, self.deadline)?
+                .is_some_and(|args| args.positional.is_empty() && args.keywords.is_empty()))
+    }
+
+    fn cwd_default(&self, scope: Scope<'a>, statement: Node<'a>) -> Result<Option<&'a str>> {
+        if statement.kind() != "if_statement" || field(statement, "alternative").is_some() {
+            return Ok(None);
+        }
+        let Some(condition) = field(statement, "condition") else {
+            return Ok(None);
+        };
+        let elements = children(condition).collect::<Vec<_>>();
+        let [name, none] = elements.as_slice() else {
+            return Ok(None);
+        };
+        if condition.kind() != "comparison_operator"
+            || condition.child(1).is_none_or(|op| op.kind() != "is")
+            || name.kind() != "identifier"
+            || none.kind() != "none"
+        {
+            return Ok(None);
+        }
+        let Some(assignment) = field(statement, "consequence")
+            .and_then(only_python_statement)
+            .filter(|node| node.kind() == "expression_statement")
+            .and_then(|node| children(node).next())
+            .filter(|node| node.kind() == "assignment")
+        else {
+            return Ok(None);
+        };
+        let Some((left, right)) = field(assignment, "left").zip(field(assignment, "right")) else {
+            return Ok(None);
+        };
+        let name = scope.text(*name);
+        Ok((left.kind() == "identifier"
+            && scope.text(left) == name
+            && self.workspace_cwd(scope, right)?)
+        .then_some(name))
+    }
+
+    fn trusted_base(&self, scope: Scope<'a>, node: Node<'a>) -> Result<bool> {
+        let (owner, value) = if node.kind() == "attribute" {
+            let Some(binding) = self.constructor_attribute(scope, node)? else {
+                return Ok(false);
+            };
+            binding
+        } else if node.kind() == "identifier" {
+            let (owner, Binding::Assignment(value)) =
+                scope.binding(scope.text(node), node.start_byte(), self.deadline)?
             else {
                 return Ok(false);
             };
             (owner, value)
         } else {
-            (scope, expression)
+            (scope, node)
         };
-        let Some(receiver) = Self::method(owner, value, "resolve") else {
-            return Ok(false);
-        };
-        let Some(args) = Args::read(owner, value, self.deadline)? else {
-            return Ok(false);
-        };
-        Ok(args.positional.is_empty()
-            && args.keywords.is_empty()
-            && self.path_arg(owner, receiver)?.is_some())
-    }
-
-    fn trusted_base(&self, scope: Scope<'a>, node: Node<'a>) -> Result<bool> {
-        if let Some(base) = simple_python_key(scope.text(node))
-            && node.kind() == "string"
+        if let Some(base) =
+            simple_python_key(owner.text(value)).filter(|_| value.kind() == "string")
         {
             let base = Path::new(base);
             return Ok(base.is_absolute()
@@ -1048,21 +1569,24 @@ impl<'a> Flow<'a> {
                     )
                 }));
         }
-        let (owner, value) = if node.kind() == "identifier" {
-            let (owner, Binding::Assignment(value)) =
-                scope.binding(scope.text(node), node.start_byte(), self.deadline)?
-            else {
-                return Ok(false);
-            };
-            (owner, value)
-        } else {
-            (scope, node)
-        };
-        let Some(receiver) = Self::method(owner, value, "resolve") else {
-            return Ok(false);
-        };
-        Ok(self.resolved_path(owner, value)?
-            && self.path_arg(owner, receiver)?.is_some_and(plain_string))
+        let normalized = self.normalization(owner, value)?;
+        Ok(self.workspace_cwd(owner, value)?
+            || normalized.is_some_and(plain_string)
+            || (if let Some(raw) = normalized {
+                self.workspace_cwd(owner, raw)?
+            } else {
+                false
+            })
+            || self.path_arg(owner, value)?.is_some_and(|arg| {
+                plain_string(arg)
+                    && simple_python_key(owner.text(arg)).is_some_and(|base| {
+                        let path = Path::new(base);
+                        path.is_absolute()
+                            && !path
+                                .components()
+                                .any(|part| matches!(part, std::path::Component::ParentDir))
+                    })
+            }))
     }
 
     fn trusted_roots(&self, scope: Scope<'a>, node: Node<'a>) -> Result<bool> {
@@ -1093,25 +1617,6 @@ impl<'a> Flow<'a> {
         Ok(saw_root)
     }
 
-    fn explicit_shell_command(&self, scope: Scope<'a>, argv: Node<'a>) -> Option<Node<'a>> {
-        if !matches!(argv.kind(), "list" | "tuple") {
-            return None;
-        }
-        let mut args = children(argv);
-        let executor = scope.text(args.next()?);
-        let executor = executor
-            .strip_prefix(['\'', '"'])?
-            .strip_suffix(['\'', '"'])?;
-        if !matches!(
-            executor,
-            "sh" | "bash" | "dash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/dash" | "/bin/zsh"
-        ) || !matches!(scope.text(args.next()?), "'-c'" | "\"-c\"")
-        {
-            return None;
-        }
-        args.next()
-    }
-
     fn bound_arguments(
         &self,
         caller: Scope<'a>,
@@ -1125,18 +1630,27 @@ impl<'a> Flow<'a> {
         let mut bound = BTreeMap::new();
         let mut keywords = args.keywords;
         let mut count = 0;
-        for (index, node) in parameters(function).enumerate() {
+        let receiver = usize::from(python_receiver(target.module, function).is_some());
+        for (index, node) in parameters(function)
+            .filter(|node| node.kind() != "comment")
+            .skip(receiver)
+            .enumerate()
+        {
             self.deadline.check()?;
-            let Some((param, _)) = parameter(node) else {
+            let Some((param, default)) = parameter(node) else {
                 return Ok(None);
             };
             let name = target.text(param);
-            let arg = match (args.positional.get(index), keywords.remove(name)) {
-                (Some(value), None) => *value,
-                (None, Some(value)) => value,
+            match (args.positional.get(index), keywords.remove(name)) {
+                (Some(value), None) => {
+                    bound.insert(name, *value);
+                }
+                (None, Some(value)) => {
+                    bound.insert(name, value);
+                }
+                (None, None) if default.is_some() => {}
                 _ => return Ok(None),
-            };
-            bound.insert(name, arg);
+            }
             count += 1;
         }
         Ok((count >= args.positional.len() && keywords.is_empty()).then_some(bound))
@@ -1149,7 +1663,7 @@ impl<'a> Flow<'a> {
             test
         };
         if test.kind() == "identifier"
-            && let (owner, Binding::Assignment(value)) =
+            && let (owner, Binding::Assignment(value) | Binding::ParameterUpdate(value, true)) =
                 scope.binding(scope.text(test), test.start_byte(), self.deadline)?
             && owner.function == scope.function
         {
@@ -1184,6 +1698,7 @@ impl<'a> Flow<'a> {
         };
         let scope = Scope {
             function: Some(function),
+            class: python_method_class(function),
             ..target
         };
         let statements: Vec<_> = children(scope.body()).take(13).collect();
@@ -1246,6 +1761,29 @@ impl<'a> Flow<'a> {
         base_ok: &impl Fn(Node<'a>) -> Result<bool>,
         list_ok: &impl Fn(Node<'a>) -> Result<bool>,
     ) -> Result<bool> {
+        if test.kind() == "parenthesized_expression"
+            && let Some(inner) = children(test).next()
+        {
+            return self.path_predicate(scope, inner, same_path, base_ok, list_ok);
+        }
+        if test.kind() == "boolean_operator"
+            && field(test, "operator").is_some_and(|op| op.kind() == "or")
+            && let Some((left, right)) = field(test, "left").zip(field(test, "right"))
+        {
+            return Ok(
+                self.path_predicate(scope, left, same_path, base_ok, list_ok)?
+                    && self.path_predicate(scope, right, same_path, base_ok, list_ok)?,
+            );
+        }
+        if let Some(receiver) = Self::method(scope, test, "startswith")
+            && same_path(receiver)?
+            && let Some(args) = Args::read(scope, test, self.deadline)?
+            && let ([prefix], true) = (args.positional.as_slice(), args.keywords.is_empty())
+            && field(*prefix, "operator").is_some_and(|op| op.kind() == "+")
+            && let Some((base, separator)) = field(*prefix, "left").zip(field(*prefix, "right"))
+        {
+            return Ok(base_ok(base)? && self.api(scope, separator)? == Some(("os", "sep")));
+        }
         if let Some(receiver) = Self::method(scope, test, "is_relative_to")
             && let Some(args) = Args::read(scope, test, self.deadline)?
             && let ([base], true) = (args.positional.as_slice(), args.keywords.is_empty())
@@ -1366,24 +1904,18 @@ impl<'a> Flow<'a> {
             return Ok(self.normalized_from_param(scope, a, params, fuel - 1)?
                 && self.normalized_from_param(scope, b, params, fuel - 1)?);
         }
-        let Some(receiver) = Self::method(scope, expression, "resolve") else {
-            return Ok(false);
-        };
-        let Some(args) = Args::read(scope, expression, self.deadline)? else {
-            return Ok(false);
-        };
-        if !args.positional.is_empty() || !args.keywords.is_empty() {
-            return Ok(false);
-        }
-        let raw = if receiver.kind() == "binary_operator"
+        let mut raw = self.normalization(scope, expression)?;
+        if raw.is_none()
+            && let Some(receiver) = Self::method(scope, expression, "resolve")
+            && Args::read(scope, expression, self.deadline)?
+                .is_some_and(|args| args.positional.is_empty() && args.keywords.is_empty())
+            && receiver.kind() == "binary_operator"
             && field(receiver, "operator").is_some_and(|op| op.kind() == "/")
             && let Some(base) = field(receiver, "left")
             && self.path_value(scope, base)?.is_some()
         {
-            field(receiver, "right")
-        } else {
-            self.path_arg(scope, receiver)?
-        };
+            raw = field(receiver, "right");
+        }
         let Some(raw) = raw.filter(|node| node.kind() == "identifier") else {
             return Ok(false);
         };
@@ -1400,6 +1932,13 @@ impl<'a> Flow<'a> {
             return Ok(false);
         }
         let expression = self.guard_expression(caller, arg)?;
+        if let Some(callee) = field(expression, "function")
+            && self.api(caller, callee)? == Some(("builtins", "str"))
+            && let Some(args) = Args::read(caller, expression, self.deadline)?
+            && let ([inner], true) = (args.positional.as_slice(), args.keywords.is_empty())
+        {
+            return self.sanitizer_return(caller, *inner, fuel - 1);
+        }
         let awaited = expression.kind() == "await";
         let call = if awaited {
             children(expression).next().unwrap_or(expression)
@@ -1413,7 +1952,10 @@ impl<'a> Flow<'a> {
             return Ok(false);
         };
         let used = hops.max(1);
-        if used > fuel || decorated(definition) || python_async(definition) != awaited {
+        if used > fuel
+            || (decorated(definition) && python_method_class(definition).is_none())
+            || python_async(definition) != awaited
+        {
             return Ok(false);
         }
         let Some(params) = self.bound_arguments(caller, call, target, definition)? else {
@@ -1421,18 +1963,44 @@ impl<'a> Flow<'a> {
         };
         let scope = Scope {
             function: Some(definition),
+            class: python_method_class(definition),
             ..target
         };
         let statements: Vec<_> = children(scope.body()).take(13).collect();
         if statements.len() > 12 {
             return Ok(false);
         }
-        let trusted = |node: Node<'a>| match params
-            .get(scope.text(node))
-            .filter(|_| node.kind() == "identifier")
+        let mut cwd_base = None;
+        if let Some(first) = statements.first()
+            && let Some(name) = self.cwd_default(scope, *first)?
+            && match params.get(name) {
+                Some(arg) => arg.kind() == "none" || self.trusted_base(caller, *arg)?,
+                None => parameters(definition)
+                    .filter_map(parameter)
+                    .any(|(param, default)| {
+                        scope.text(param) == name
+                            && default.is_some_and(|value| value.kind() == "none")
+                    }),
+            }
         {
-            Some(arg) => self.trusted_base(caller, *arg),
-            None => self.trusted_base(scope, node),
+            cwd_base = Some((name, *first));
+        }
+        let trusted = |node: Node<'a>| {
+            let value = self.guard_expression(scope, node)?;
+            if let Some((base, _)) = cwd_base
+                && self
+                    .normalization(scope, value)?
+                    .is_some_and(|raw| raw.kind() == "identifier" && scope.text(raw) == base)
+            {
+                return Ok(true);
+            }
+            match params
+                .get(scope.text(node))
+                .filter(|_| node.kind() == "identifier")
+            {
+                Some(arg) => self.trusted_base(caller, *arg),
+                None => self.trusted_base(scope, node),
+            }
         };
         let list = |node: Node<'a>| match params
             .get(scope.text(node))
@@ -1473,9 +2041,35 @@ impl<'a> Flow<'a> {
                 return Ok(false);
             };
             let test = self.guard_expression(scope, test)?;
-            if !statements[..statements.len() - 2].iter().all(|node| {
-                python_guard_prelude(&[*node], normalized) || python_guard_prelude(&[*node], test)
-            }) {
+            for statement in &statements[..statements.len() - 2] {
+                if let Some((base, default)) = cwd_base {
+                    if default == *statement {
+                        continue;
+                    }
+                    if children(*statement)
+                        .next()
+                        .and_then(|node| field(node, "left"))
+                        .is_some_and(|left| scope.text(left) == base)
+                    {
+                        return Ok(false);
+                    }
+                }
+                if python_guard_prelude(&[*statement], normalized)
+                    || python_guard_prelude(&[*statement], test)
+                {
+                    continue;
+                }
+                if let Some(value) = children(*statement)
+                    .next()
+                    .filter(|assignment| assignment.kind() == "assignment")
+                    .filter(|assignment| {
+                        field(*assignment, "left").is_some_and(|left| left.kind() == "identifier")
+                    })
+                    .and_then(|assignment| field(assignment, "right"))
+                    && trusted(value)?
+                {
+                    continue;
+                }
                 return Ok(false);
             }
             let same = |node: Node<'a>| {
@@ -1516,6 +2110,410 @@ impl<'a> Flow<'a> {
         self.collection_guard(scope, iteration, &same, &list, |node| node == result)
     }
 
+    fn relative_assertion(
+        &self,
+        scope: Scope<'a>,
+        expression: Node<'a>,
+        checked: &impl Fn(Node<'a>) -> Result<bool>,
+        trusted: &impl Fn(Node<'a>) -> Result<bool>,
+    ) -> Result<bool> {
+        let Some(target) = Self::method(scope, expression, "relative_to") else {
+            return Ok(false);
+        };
+        let Some(args) = Args::read(scope, expression, self.deadline)? else {
+            return Ok(false);
+        };
+        let ([base], true) = (args.positional.as_slice(), args.keywords.is_empty()) else {
+            return Ok(false);
+        };
+        Ok(checked(target)? && trusted(*base)?)
+    }
+
+    fn containment_rejection(
+        &self,
+        scope: Scope<'a>,
+        condition: Node<'a>,
+        same: &impl Fn(Node<'a>) -> Result<bool>,
+        trusted: &impl Fn(Node<'a>) -> Result<bool>,
+    ) -> Result<bool> {
+        let condition = if condition.kind() == "parenthesized_expression" {
+            children(condition).next().unwrap_or(condition)
+        } else {
+            condition
+        };
+        if condition.kind() == "not_operator"
+            && let Some(test) = field(condition, "argument")
+        {
+            return self.path_predicate(
+                scope,
+                self.guard_expression(scope, test)?,
+                same,
+                trusted,
+                &|_| Ok(false),
+            );
+        }
+        if condition.kind() == "boolean_operator"
+            && field(condition, "operator").is_some_and(|op| op.kind() == "and")
+            && let Some((left, right)) = field(condition, "left").zip(field(condition, "right"))
+        {
+            let boundary = |unequal: Node<'a>, negated: Node<'a>| -> Result<bool> {
+                if unequal.kind() != "comparison_operator"
+                    || field(unequal, "operators").is_none_or(|op| op.kind() != "!=")
+                    || negated.kind() != "not_operator"
+                {
+                    return Ok(false);
+                }
+                let values: Vec<_> = children(unequal).collect();
+                let [first, second] = values.as_slice() else {
+                    return Ok(false);
+                };
+                let (subject, base) = if same(*first)? {
+                    (*first, *second)
+                } else {
+                    (*second, *first)
+                };
+                if !same(subject)? || !trusted(base)? {
+                    return Ok(false);
+                }
+                let Some(check) = field(negated, "argument") else {
+                    return Ok(false);
+                };
+                if Self::method(scope, check, "startswith").is_none() {
+                    return Ok(false);
+                }
+                self.path_predicate(
+                    scope,
+                    check,
+                    same,
+                    &|candidate| {
+                        Ok(scope.text(candidate) == scope.text(base) && trusted(candidate)?)
+                    },
+                    &|_| Ok(false),
+                )
+            };
+            return Ok(boundary(left, right)? || boundary(right, left)?);
+        }
+        if condition.kind() == "comparison_operator"
+            && field(condition, "operators").is_some_and(|op| op.kind() == "!=")
+        {
+            let operands: Vec<_> = children(condition).collect();
+            if let [test, base] = operands.as_slice()
+                && trusted(*base)?
+                && let Some(callee) = field(*test, "function")
+                && self.os_path_api(scope, callee)? == Some("commonpath")
+                && let Some(args) = Args::read(scope, *test, self.deadline)?
+                && let ([sequence], true) = (args.positional.as_slice(), args.keywords.is_empty())
+                && matches!(sequence.kind(), "list" | "tuple")
+            {
+                let pair: Vec<_> = children(*sequence).collect();
+                if let [left, right] = pair.as_slice() {
+                    return Ok((scope.text(*left) == scope.text(*base) && same(*right)?)
+                        || (scope.text(*right) == scope.text(*base) && same(*left)?));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn raising_validator(
+        &self,
+        caller: Scope<'a>,
+        call: Node<'a>,
+        matches_path: &impl Fn(Node<'a>) -> bool,
+    ) -> Result<bool> {
+        let Some(callee) = field(call, "function") else {
+            return Ok(false);
+        };
+        let Some((target, function, hops)) = self.target(caller, callee)? else {
+            return Ok(false);
+        };
+        if hops > 2 || python_async(function) || decorated(function) {
+            return Ok(false);
+        }
+        let Some(arguments) = self.bound_arguments(caller, call, target, function)? else {
+            return Ok(false);
+        };
+        if !arguments.values().any(|arg| matches_path(*arg)) {
+            return Ok(false);
+        }
+        let scope = Scope {
+            function: Some(function),
+            class: python_method_class(function),
+            ..target
+        };
+        let statements: Vec<_> = children(scope.body())
+            .filter(|node| node.kind() != "comment")
+            .take(9)
+            .collect();
+        let Some((last, prefix)) = statements.split_last() else {
+            return Ok(false);
+        };
+        if statements.len() > 8 {
+            return Ok(false);
+        }
+        let normalize_checked = |node| -> Result<bool> {
+            let value = self.guard_expression(scope, node)?;
+            let Some(input) = self.normalization(scope, value)? else {
+                return Ok(false);
+            };
+            Ok(input.kind() == "identifier"
+                && arguments
+                    .get(scope.text(input))
+                    .is_some_and(|arg| matches_path(*arg))
+                && matches!(
+                    scope
+                        .binding(scope.text(input), input.start_byte(), self.deadline)?
+                        .1,
+                    Binding::Parameter(_)
+                ))
+        };
+        let trusted = |node| {
+            let reference = Self::method(scope, node, "resolve")
+                .filter(|_| {
+                    field(node, "arguments").is_some_and(|args| children(args).next().is_none())
+                })
+                .unwrap_or(node);
+            match arguments
+                .get(scope.text(reference))
+                .filter(|_| reference.kind() == "identifier")
+            {
+                Some(arg) => self.trusted_base(caller, *arg),
+                None => self.trusted_base(scope, node),
+            }
+        };
+        // The validator is linear until its terminal check.
+        for statement in prefix {
+            let Some(assignment) =
+                only_python_expression(*statement).filter(|node| node.kind() == "assignment")
+            else {
+                return Ok(false);
+            };
+            let Some((left, value)) = field(assignment, "left").zip(field(assignment, "right"))
+            else {
+                return Ok(false);
+            };
+            if left.kind() != "identifier"
+                || arguments.contains_key(scope.text(left))
+                || !(normalize_checked(value)? || trusted(value)?)
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(expression) = only_python_expression(*last)
+            && self.relative_assertion(scope, expression, &normalize_checked, &trusted)?
+        {
+            return Ok(true);
+        }
+        if last.kind() == "if_statement"
+            && field(*last, "alternative").is_none()
+            && field(*last, "consequence")
+                .and_then(only_python_statement)
+                .is_some_and(|stmt| stmt.kind() == "raise_statement")
+            && let Some(test) = field(*last, "condition")
+        {
+            return self.containment_rejection(scope, test, &normalize_checked, &trusted);
+        }
+        Ok(false)
+    }
+
+    fn iteration_source(&self, scope: Scope<'a>, node: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
+        if node.kind() != "identifier" {
+            return None;
+        }
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent == scope.body() {
+                return None;
+            }
+            if parent.kind() == "for_statement"
+                && field(parent, "body") == Some(current)
+                && field(parent, "left").is_some_and(|key| {
+                    key.kind() == "identifier" && scope.text(key) == scope.text(node)
+                })
+            {
+                return field(parent, "right").map(|source| (parent, source));
+            }
+            current = parent;
+        }
+        None
+    }
+
+    fn iteration_binding_stable(&self, scope: Scope<'a>, node: Node<'a>) -> Result<bool> {
+        let name = scope.text(node);
+        let mut unchanged = true;
+        walk(scope.body(), self.deadline, &mut |part| {
+            if matches!(
+                part.kind(),
+                "assignment"
+                    | "augmented_assignment"
+                    | "named_expression"
+                    | "delete_statement"
+                    | "as_pattern"
+                    | "except_clause"
+                    | "global_statement"
+                    | "nonlocal_statement"
+            ) {
+                unchanged &= !python_targets(part)
+                    .iter()
+                    .any(|target| scope.text(*target) == name);
+            }
+            unchanged
+        })?;
+        Ok(unchanged)
+    }
+
+    fn guarded_iteration(
+        &self,
+        scope: Scope<'a>,
+        iteration: Node<'a>,
+        source: Node<'a>,
+    ) -> Result<bool> {
+        let collection = self.guard_expression(scope, source)?;
+        if collection.kind() == "list_comprehension"
+            && let Some(body) = field(collection, "body")
+            && children(collection).filter(|node| *node != body).count() == 1
+            && self.sanitizer_return(scope, body, 2)?
+            && (source.kind() != "identifier"
+                || self.only_read(
+                    scope,
+                    scope.text(source),
+                    source,
+                    collection.parent().and_then(|parent| field(parent, "left")),
+                )?)
+        {
+            return Ok(true);
+        }
+        if source.kind() != "identifier" {
+            return Ok(false);
+        }
+        let mut statement = iteration;
+        for _ in 0..8 {
+            self.deadline.check()?;
+            let Some(previous) = statement.prev_named_sibling() else {
+                break;
+            };
+            statement = previous;
+            if previous.kind() != "for_statement" || field(previous, "alternative").is_some() {
+                continue;
+            }
+            let Some((item, iterable)) = field(previous, "left").zip(field(previous, "right"))
+            else {
+                continue;
+            };
+            if item.kind() != "identifier"
+                || iterable.kind() != "identifier"
+                || scope.text(source) != scope.text(iterable)
+            {
+                continue;
+            }
+            let Some(validator) = field(previous, "body")
+                .and_then(only_python_statement)
+                .and_then(only_python_expression)
+            else {
+                continue;
+            };
+            let binding = scope
+                .binding(scope.text(source), source.start_byte(), self.deadline)?
+                .1;
+            let declaration = match binding {
+                Binding::Parameter(_) => None,
+                Binding::Assignment(value) => {
+                    value.parent().and_then(|assign| field(assign, "left"))
+                }
+                _ => continue,
+            };
+            let mut stable = true;
+            walk(scope.body(), self.deadline, &mut |part| {
+                if part.kind() == "identifier" && scope.text(part) == scope.text(source) {
+                    stable &= part == source || part == iterable || Some(part) == declaration;
+                }
+                stable
+            })?;
+            if stable
+                && self.raising_validator(scope, validator, &|arg| {
+                    arg.kind() == "identifier" && scope.text(arg) == scope.text(item)
+                })?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn private_parameter_guard(&self, scope: Scope<'a>, arg: Node<'a>) -> Result<bool> {
+        let Some((class, function)) = scope.class.zip(scope.function) else {
+            return Ok(false);
+        };
+        let Some(name) = field(function, "name").map(|node| scope.text(node)) else {
+            return Ok(false);
+        };
+        if !name.starts_with('_')
+            || name.starts_with("__")
+            || !matches!(
+                scope.local_binding(scope.text(arg), arg.start_byte(), self.deadline)?,
+                Binding::Parameter(_)
+            )
+            || field(class, "superclasses").is_some()
+            || decorated(function)
+            || !self.member_is_stable(scope, name)?
+        {
+            return Ok(false);
+        }
+        let mut calls = Vec::new();
+        let mut stable = true;
+        walk(scope.module.tree.root_node(), self.deadline, &mut |node| {
+            if node.kind() == "call"
+                && field(node, "function").is_some_and(|callee| {
+                    matches!(
+                        scope.text(callee),
+                        "getattr" | "builtins.getattr" | "vars" | "builtins.vars"
+                    )
+                })
+            {
+                stable = false;
+            }
+            if node.kind() == "attribute"
+                && field(node, "attribute").is_some_and(|key| scope.text(key) == name)
+            {
+                if let Some(call) = node
+                    .parent()
+                    .filter(|parent| field(*parent, "function") == Some(node))
+                {
+                    calls.push((call, node));
+                } else {
+                    stable = false;
+                }
+            }
+            stable && calls.len() <= 16
+        })?;
+        if !stable || calls.is_empty() || calls.len() > 16 {
+            return Ok(false);
+        }
+        for (call, callee) in calls {
+            let Some(caller) = Scope::at(scope.path, scope.module, call)
+                .filter(|caller| caller.class == Some(class))
+            else {
+                return Ok(false);
+            };
+            if !self
+                .target(caller, callee)?
+                .is_some_and(|(_, resolved, _)| resolved == function)
+            {
+                return Ok(false);
+            }
+            let Some(arguments) = self.bound_arguments(caller, call, scope, function)? else {
+                return Ok(false);
+            };
+            let Some(input) = arguments.get(scope.text(arg)) else {
+                return Ok(false);
+            };
+            if !self.sanitizer_return(caller, *input, 2)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn guarded_path(
         &self,
         scope: Scope<'a>,
@@ -1529,19 +2527,100 @@ impl<'a> Flow<'a> {
         if arg.kind() != "identifier" {
             return Ok(false);
         }
+        if self.private_parameter_guard(scope, arg)? {
+            return Ok(true);
+        }
+        let iteration = self.iteration_source(scope, arg);
+        if iteration.is_some() && !self.iteration_binding_stable(scope, arg)? {
+            return Ok(false);
+        }
+        if let Some((loop_node, source)) = iteration
+            && self.guarded_iteration(scope, loop_node, source)?
+        {
+            return Ok(true);
+        }
         let mut statement = call;
         while let Some(parent) = statement.parent() {
             self.deadline.check()?;
-            if parent == scope.body() {
+            if matches!(parent.kind(), "block" | "module") {
                 break;
             }
-            if !matches!(
+            if matches!(
                 parent.kind(),
-                "expression_statement" | "return_statement" | "assignment"
+                "function_definition" | "class_definition" | "lambda"
             ) {
                 return Ok(false);
             }
             statement = parent;
+        }
+        let name = scope.text(arg);
+        let stable_binding = scope.binding(name, arg.start_byte(), self.deadline)?.1;
+        if !matches!(
+            stable_binding,
+            Binding::Assignment(_) | Binding::Parameter(_) | Binding::ParameterUpdate(_, _)
+        ) && iteration.is_none()
+        {
+            return Ok(false);
+        }
+        let matches_path = |node: Node<'a>| node.kind() == "identifier" && scope.text(node) == name;
+        let matches_normalized =
+            |node| -> Result<bool> { Ok(matches_path(node) && self.resolved_path(scope, node)?) };
+        let checked_path = |node: Node<'a>| -> Result<bool> {
+            Ok(matches_normalized(node)?
+                || self.normalization(scope, node)?.is_some_and(matches_path))
+        };
+        let trusted = |node| self.trusted_base(scope, node);
+        let mut preceding = Vec::new();
+        let mut enclosing = statement;
+        loop {
+            let mut cursor = enclosing;
+            while preceding.len() < 8 {
+                let Some(sibling) = cursor.prev_named_sibling() else {
+                    break;
+                };
+                cursor = sibling;
+                if sibling.kind() != "comment" {
+                    preceding.push(sibling);
+                }
+            }
+            if preceding.len() == 8 {
+                break;
+            }
+            let Some(parent_block) = enclosing.parent().filter(|node| node.kind() == "block")
+            else {
+                break;
+            };
+            let Some(parent) = parent_block.parent() else {
+                break;
+            };
+            if !matches!(
+                parent.kind(),
+                "with_statement" | "try_statement" | "if_statement" | "for_statement"
+            ) {
+                break;
+            }
+            enclosing = parent;
+        }
+        for sibling in preceding {
+            self.deadline.check()?;
+            if let Some(expression) = only_python_expression(sibling)
+                && (self.raising_validator(scope, expression, &matches_path)?
+                    || self.relative_assertion(scope, expression, &checked_path, &trusted)?)
+            {
+                return Ok(true);
+            }
+            if sibling.kind() == "if_statement"
+                && field(sibling, "alternative").is_none()
+                && field(sibling, "consequence")
+                    .and_then(only_python_statement)
+                    .is_some_and(|stmt| {
+                        matches!(stmt.kind(), "raise_statement" | "return_statement")
+                    })
+                && let Some(test) = field(sibling, "condition")
+                && self.containment_rejection(scope, test, &matches_normalized, &trusted)?
+            {
+                return Ok(true);
+            }
         }
         let Some(guard) = statement.prev_named_sibling() else {
             return Ok(false);
@@ -1697,7 +2776,25 @@ impl<'a> Flow<'a> {
         values: &Values<'a>,
     ) -> Result<Class> {
         let api = self.api(scope, callee)?;
-        let (argument, command, guarded) = match (self.family, api) {
+        let (argument, command) = match (self.family, api) {
+            (
+                Family::Command,
+                Some(("os", "system") | ("subprocess", "getoutput" | "getstatusoutput")),
+            ) => {
+                let keyword = if api == Some(("os", "system")) {
+                    "command"
+                } else {
+                    "cmd"
+                };
+                let argument = args.get(0, keyword);
+                if args.positional.len() + args.keywords.len() == 1
+                    && let Some(argument) = argument
+                    && self.value(scope, argument, values, 0)? == Value::String
+                {
+                    return Ok(Class::GuardedOrBenignCandidate);
+                }
+                (argument, true)
+            }
             (Family::Command, Some(("os", name))) if os_process(name) => (
                 args.get(
                     usize::from(name.starts_with("spawn")),
@@ -1708,19 +2805,12 @@ impl<'a> Flow<'a> {
                     },
                 ),
                 true,
-                false,
             ),
             (
                 Family::Command,
                 Some(("asyncio", "create_subprocess_shell" | "create_subprocess_exec")),
-            ) => (
-                args.get(0, "cmd").or_else(|| args.get(0, "program")),
-                true,
-                false,
-            ),
-            (Family::Command, Some(("subprocess", "getoutput" | "getstatusoutput"))) => {
-                (args.get(0, "cmd"), true, false)
-            }
+            ) => (args.get(0, "cmd").or_else(|| args.get(0, "program")), true),
+
             (
                 Family::Command,
                 Some(("subprocess", "run" | "Popen" | "call" | "check_output" | "check_call")),
@@ -1770,27 +2860,68 @@ impl<'a> Flow<'a> {
                     None | Some("false") => false,
                     _ => return Ok(Class::Inconclusive),
                 };
-                let unresolved_context = ["env", "cwd"].iter().any(|name| {
-                    args.keywords
-                        .get(name)
-                        .is_some_and(|node| node.kind() != "none")
-                });
-                if !shell && let Some(command) = self.explicit_shell_command(scope, arg) {
-                    let command = self.value(scope, command, values, 0)?;
-                    if command == Value::Input {
-                        return Ok(Class::CorroboratedSinkFlow);
+                let mut unresolved_context = false;
+                for name in ["env", "cwd"] {
+                    if let Some(&node) = args.keywords.get(name) {
+                        unresolved_context |= node.kind() != "none"
+                            && !matches!(
+                                (name, self.value(scope, node, values, 0)?),
+                                ("cwd", Value::String)
+                                    | (
+                                        "env",
+                                        Value::Dict {
+                                            tainted: false,
+                                            unknown: false
+                                        }
+                                    )
+                            );
                     }
-                    return Ok(
-                        if !unresolved_context
-                            && (command == Value::String || self.quoted_shell(scope, arg)?)
-                        {
-                            Class::GuardedOrBenignCandidate
-                        } else {
-                            Class::Inconclusive
-                        },
-                    );
                 }
                 let arg_value = self.value(scope, arg, values, 0)?;
+                let constant_arguments = match arg_value {
+                    Value::String => true,
+                    Value::Sequence {
+                        kind,
+                        tainted: false,
+                        unknown: false,
+                        literals: true,
+                        executable: Atom::Literal | Atom::NonShellBinary,
+                        ..
+                    } => kind == SequenceKind::Tuple || arg.kind() == "list",
+                    _ => false,
+                };
+                let mut constant_options = true;
+                for (&key, &option) in &args.keywords {
+                    if !matches!(key, "args" | "shell" | "env" | "cwd")
+                        && !matches!(
+                            option.kind(),
+                            "true" | "false" | "none" | "integer" | "float"
+                        )
+                        && self.value(scope, option, values, 0)? != Value::String
+                    {
+                        constant_options = false;
+                        break;
+                    }
+                }
+                if !unresolved_context
+                    && constant_options
+                    && (constant_arguments || (!shell && self.quoted_shell(scope, arg)?))
+                {
+                    return Ok(Class::GuardedOrBenignCandidate);
+                }
+                if !shell
+                    && !unresolved_context
+                    && constant_options
+                    && matches!(
+                        arg_value,
+                        Value::Sequence {
+                            executable: Atom::NonShellBinary,
+                            ..
+                        }
+                    )
+                {
+                    return Ok(Class::GuardedOrBenignCandidate);
+                }
                 if unresolved_context
                     && !matches!(
                         arg_value,
@@ -1804,8 +2935,7 @@ impl<'a> Flow<'a> {
                 {
                     return Ok(Class::Inconclusive);
                 }
-                let quoted = !shell && !unresolved_context && self.quoted_shell(scope, arg)?;
-                (Some(arg), true, quoted)
+                (Some(arg), true)
             }
             (Family::Path, Some(("builtins" | "io", "open"))) => {
                 const SLOTS: [&str; 8] = [
@@ -1831,7 +2961,27 @@ impl<'a> Flow<'a> {
                 {
                     return Ok(Class::Inconclusive);
                 }
-                (args.get(0, "file"), false, false)
+                (args.get(0, "file"), false)
+            }
+            (Family::Path, Some(("os", name))) if os_file_paths(name).is_some() => {
+                let (first, second) = os_file_paths(name).expect("recognized os file operation");
+                return self.path_arguments(
+                    scope,
+                    call,
+                    [
+                        args.get(0, first),
+                        second.and_then(|name| args.get(1, name)),
+                    ],
+                    values,
+                );
+            }
+            (Family::Path, Some((module, name)))
+                if additional_python_path(module, name).is_some() =>
+            {
+                (
+                    additional_python_path(module, name).and_then(|name| args.get(0, name)),
+                    false,
+                )
             }
             (Family::Path, Some((module, name))) if python_file_api(module, name) => {
                 let primary = match (module, name) {
@@ -1856,7 +3006,6 @@ impl<'a> Flow<'a> {
                     args.get(1, "to_path")
                 },
                 false,
-                false,
             ),
             (Family::Path, _) if self.git_path_method(scope, callee)? => {
                 return self.path_arguments(
@@ -1871,6 +3020,9 @@ impl<'a> Flow<'a> {
                 );
             }
             (Family::Path, _) => {
+                if let Some((index, keyword)) = self.file_method_argument(scope, callee)? {
+                    return self.path_arguments(scope, call, [args.get(index, keyword)], values);
+                }
                 let (Some(receiver), Some(attribute)) =
                     (field(callee, "object"), field(callee, "attribute"))
                 else {
@@ -1885,9 +3037,16 @@ impl<'a> Flow<'a> {
                 } else {
                     self.path_arguments(scope, call, [self.path_value(scope, receiver)?], values)?
                 };
-                if matches!(method, "rename" | "replace") {
-                    let target =
-                        self.path_arguments(scope, call, [args.get(0, "target")], values)?;
+                if matches!(
+                    method,
+                    "rename" | "replace" | "symlink_to" | "hardlink_to" | "glob" | "rglob"
+                ) {
+                    let name = if matches!(method, "glob" | "rglob") {
+                        "pattern"
+                    } else {
+                        "target"
+                    };
+                    let target = self.path_arguments(scope, call, [args.get(0, name)], values)?;
                     return Ok(Self::combine_paths(root, target));
                 }
                 return Ok(root);
@@ -1898,25 +3057,25 @@ impl<'a> Flow<'a> {
             return Ok(Class::Inconclusive);
         };
         Ok(
-            if guarded || !command && self.guarded_path(scope, call, argument, values)? {
+            if !command && self.guarded_path(scope, call, argument, values)? {
                 Class::GuardedOrBenignCandidate
             } else {
                 match self.value(scope, argument, values, 0)? {
-                    Value::String => Class::GuardedOrBenignCandidate,
+                    Value::String if !command => Class::GuardedOrBenignCandidate,
                     Value::Sequence {
                         executable,
                         tainted,
-                        literals,
                         ..
                     } if command && api.is_some_and(|(module, _)| module == "subprocess") => {
                         let shell = args
                             .keywords
                             .get("shell")
                             .is_some_and(|node| node.kind() == "true");
-                        if (shell && tainted) || executable == Atom::Input {
+                        if (shell && tainted)
+                            || executable == Atom::Input
+                            || (tainted && executable == Atom::Literal)
+                        {
                             Class::CorroboratedSinkFlow
-                        } else if literals && !shell {
-                            Class::GuardedOrBenignCandidate
                         } else {
                             Class::Inconclusive
                         }
@@ -1981,6 +3140,7 @@ impl<'a> Flow<'a> {
             path,
             module,
             function: None,
+            class: None,
         };
         match scope.local_binding(name, usize::MAX, self.deadline)? {
             Binding::Function(function) => Ok(Some((scope, function, hops))),
@@ -1999,12 +3159,142 @@ impl<'a> Flow<'a> {
         }
     }
 
+    fn member_is_stable(&self, scope: Scope<'a>, name: &str) -> Result<bool> {
+        let mut stable = true;
+        walk(scope.module.tree.root_node(), self.deadline, &mut |node| {
+            stable &= !python_member_targets(node).iter().any(|member| {
+                matches!(scope.text(*member), "__dict__") || scope.text(*member) == name
+            });
+            if node.kind() == "call" {
+                stable &= field(node, "function").is_none_or(|callee| {
+                    !matches!(
+                        scope.text(callee),
+                        "setattr" | "delattr" | "builtins.setattr" | "builtins.delattr"
+                    )
+                });
+            }
+            stable
+        })?;
+        Ok(stable)
+    }
+
+    fn method_receiver(&self, scope: Scope<'a>, node: Node<'a>) -> Result<bool> {
+        let Some(first) = scope
+            .function
+            .and_then(|function| python_receiver(scope.module, function))
+        else {
+            return Ok(false);
+        };
+        if node.kind() != "identifier" || scope.text(node) != scope.text(first) {
+            return Ok(false);
+        }
+        let (owner, binding) = scope.binding(scope.text(node), node.start_byte(), self.deadline)?;
+        Ok(owner.function == scope.function && matches!(binding, Binding::Parameter(_)))
+    }
+
+    fn class_method(
+        &self,
+        scope: Scope<'a>,
+        class: Node<'a>,
+        name: &str,
+    ) -> Result<Option<Node<'a>>> {
+        let Some(body) = field(class, "body") else {
+            return Ok(None);
+        };
+        let mut found = None;
+        for statement in children(body) {
+            self.deadline.check()?;
+            let definition = field(statement, "definition").unwrap_or(statement);
+            if field(definition, "name").is_some_and(|key| scope.text(key) == name) {
+                if found.is_some() || definition.kind() != "function_definition" {
+                    return Ok(None);
+                }
+                if statement != definition {
+                    let mut decorators =
+                        children(statement).filter(|node| node.kind() == "decorator");
+                    if decorators
+                        .next()
+                        .is_none_or(|node| scope.text(node).trim() != "@classmethod")
+                        || decorators.next().is_some()
+                        || !matches!(
+                            scope
+                                .binding("classmethod", statement.start_byte(), self.deadline)?
+                                .1,
+                            Binding::Missing
+                        )
+                    {
+                        return Ok(None);
+                    }
+                }
+                found = Some(definition);
+            } else if python_targets(statement)
+                .iter()
+                .any(|target| scope.text(*target) == name)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(found)
+    }
+
+    fn dispatched_method(
+        &self,
+        scope: Scope<'a>,
+        object: Node<'a>,
+        name: &str,
+    ) -> Result<Option<(Scope<'a>, Node<'a>, usize)>> {
+        let Some(class) = scope.class else {
+            return Ok(None);
+        };
+        if !self.method_receiver(scope, object)? || name.starts_with("__") {
+            return Ok(None);
+        }
+        let local = self.class_method(scope, class, name)?;
+        if !self.member_is_stable(scope, name)? {
+            return Ok(None);
+        }
+        let function = if let Some(bases) = field(class, "superclasses") {
+            let mut bases = children(bases);
+            let (Some(base), None) = (bases.next(), bases.next()) else {
+                return Ok(None);
+            };
+            if base.kind() != "identifier" || local.is_some() {
+                return Ok(None);
+            }
+            let module_scope = Scope {
+                function: None,
+                class: None,
+                ..scope
+            };
+            let (_, Binding::Class(base)) =
+                module_scope.binding(scope.text(base), class.start_byte(), self.deadline)?
+            else {
+                return Ok(None);
+            };
+            if field(base, "superclasses").is_some() {
+                return Ok(None);
+            }
+            self.class_method(scope, base, name)?
+        } else {
+            local
+        };
+        Ok(function.and_then(|function| {
+            let target = Scope::at(scope.path, scope.module, field(function, "body")?)?;
+            Some((target, function, 0))
+        }))
+    }
+
     fn target(
         &self,
         scope: Scope<'a>,
         callee: Node<'a>,
     ) -> Result<Option<(Scope<'a>, Node<'a>, usize)>> {
         let attribute = field(callee, "attribute").map(|name| scope.text(name));
+        if let Some((object, name)) = field(callee, "object").zip(attribute)
+            && self.method_receiver(scope, object)?
+        {
+            return self.dispatched_method(scope, object, name);
+        }
         let mut object = field(callee, "object").unwrap_or(callee);
         let qualified = (object.kind() == "attribute").then(|| scope.text(object));
         while object.kind() == "attribute" {
@@ -2078,10 +3368,19 @@ impl<'a> Flow<'a> {
                 | ("asyncio", "create_subprocess_shell" | "create_subprocess_exec"),
             ) => return Ok(Some(Family::Command)),
             Some(("builtins" | "io", "open")) => return Ok(Some(Family::Path)),
-            Some((module, name)) if python_file_api(module, name) => return Ok(Some(Family::Path)),
+            Some((module, name))
+                if python_file_api(module, name)
+                    || additional_python_path(module, name).is_some()
+                    || module == "os" && os_file_paths(name).is_some() =>
+            {
+                return Ok(Some(Family::Path));
+            }
             _ => {}
         }
-        if self.git_constructor(scope, callee)?.is_some() || self.git_path_method(scope, callee)? {
+        if self.git_constructor(scope, callee)?.is_some()
+            || self.git_path_method(scope, callee)?
+            || self.file_method_argument(scope, callee)?.is_some()
+        {
             return Ok(Some(Family::Path));
         }
         if let (Some(receiver), Some(attribute)) =
@@ -2122,7 +3421,7 @@ impl<'a> Flow<'a> {
         {
             return Ok(true);
         }
-        for method in ["resolve", "is_relative_to"] {
+        for method in ["resolve", "is_relative_to", "relative_to"] {
             if let Some(receiver) = Self::method(scope, call, method)
                 && self.path_value(scope, receiver)?.is_some()
             {
@@ -2158,6 +3457,51 @@ impl<'a> Flow<'a> {
             self.record(Class::Inconclusive, Vec::new);
             return Ok(());
         };
+        if self.family == Family::Path
+            && self.git_path_method(scope, callee)?
+            && field(callee, "object")
+                .and_then(|object| field(object, "attribute"))
+                .is_some_and(|receiver| scope.text(receiver) == "git")
+            && let Some(arguments) = field(call, "arguments")
+        {
+            let args: Vec<_> = children(arguments)
+                .filter(|node| node.kind() != "comment")
+                .collect();
+            let sentinel = args.first().is_some_and(|first| {
+                first.kind() == "string" && simple_python_key(scope.text(*first)) == Some("--")
+            }) && !args
+                .iter()
+                .any(|arg| matches!(arg.kind(), "keyword_argument" | "dictionary_splat"));
+            let mut class = if sentinel {
+                Class::GuardedOrBenignCandidate
+            } else {
+                Class::Inconclusive
+            };
+            if !sentinel {
+                for arg in args {
+                    let value = match arg.kind() {
+                        "list_splat" | "dictionary_splat" => children(arg).next().unwrap_or(arg),
+                        "keyword_argument" => field(arg, "value").unwrap_or(arg),
+                        _ => arg,
+                    };
+                    if matches!(
+                        self.value(scope, value, values, 0)?,
+                        Value::Input
+                            | Value::Sequence { tainted: true, .. }
+                            | Value::Dict { tainted: true, .. }
+                    ) {
+                        class = Class::CorroboratedSinkFlow;
+                        break;
+                    }
+                }
+            }
+            self.record(class, || {
+                let mut steps = chain.to_vec();
+                steps.push(scope.step(callee));
+                steps
+            });
+            return Ok(());
+        }
         let Some(args) = Args::read(scope, call, self.deadline)? else {
             self.record(Class::Inconclusive, Vec::new);
             return Ok(());
@@ -2188,13 +3532,28 @@ impl<'a> Flow<'a> {
             self.record(Class::Inconclusive, Vec::new);
             return Ok(());
         }
-        if decorated(function) {
+        let receiver = python_receiver(target.module, function);
+        if receiver.is_some() && self.active.len() >= 2 {
+            self.record(Class::Inconclusive, Vec::new);
+            return Ok(());
+        }
+        if decorated(function) && receiver.is_none() {
             self.uncertain = true;
         }
         let mut forwarded = values.clone();
         let mut keywords = args.keywords.clone();
         let mut position = 0;
-        for param in parameters(function).filter(|n| n.kind() != "comment") {
+        if let Some(receiver) = receiver {
+            if keywords.contains_key(target.text(receiver)) {
+                self.record(Class::Inconclusive, Vec::new);
+                return Ok(());
+            }
+            forwarded.insert((function.id(), target.text(receiver)), Value::SelfReceiver);
+        }
+        for param in parameters(function)
+            .filter(|n| n.kind() != "comment")
+            .skip(usize::from(receiver.is_some()))
+        {
             self.deadline.check()?;
             let Some((name, default)) = parameter(param) else {
                 self.record(Class::Inconclusive, Vec::new);
@@ -2222,6 +3581,7 @@ impl<'a> Flow<'a> {
         }
         let target_scope = Scope {
             function: Some(function),
+            class: python_method_class(function),
             ..target
         };
         let mut chain = chain.to_vec();
@@ -2300,6 +3660,7 @@ pub(super) fn classify(
         path: &slice.entry,
         module: &slice.files[&slice.entry],
         function: None,
+        class: None,
     };
     flow.calls(scope, Some(line), &Values::new(), max_hops, &[])?;
     deadline.check()?;

@@ -239,6 +239,11 @@ def score_mode(document, locators, with_semgrep, deletion=None):
             or (not with_semgrep and "semgrep" not in document.get("missing", []))):
         return {"error": "unexpected_engines", "exit": document["exit"]}
     if document.get("run_status") != "complete" or any(run.get("complete") is not True for run in runs):
+        error = engines.get("tree-sitter-static", {}).get("parse_error")
+        if isinstance(error, str):
+            detail = escape(" ".join(error[:384].split())).replace("|", "&#124;")
+            if detail:
+                return {"error": f"incomplete_engine_run ({detail})", "exit": document["exit"]}
         return {"error": "incomplete_engine_run", "exit": document["exit"]}
     findings = document["findings"]
     attributed = [finding for finding in findings if not with_semgrep
@@ -399,7 +404,12 @@ def evaluate(args, manifest):
                "PATH": str(home / "base"), "LC_ALL": "C", "VETTALON_SCAN_PATH_ONLY": "1"}
         version = tool_version(cli, env, wrapper)
         require_version(version, tool_version(oracle, env, wrapper))
-        print("# EXP-v018-DEV-03" if manifest["split"] == "dev" else "# Historical MCP holdout")
+        experiment = manifest.get("experiment")
+        if experiment is not None and (not isinstance(experiment, str)
+                                       or not re.fullmatch(r"EXP-[A-Za-z0-9-]+", experiment)):
+            raise ValueError("invalid experiment identifier")
+        print("# " + (experiment or ("EXP-v018-DEV-03" if manifest["split"] == "dev"
+                                     else "Historical MCP holdout")))
         print(f"\nvettalon {version} · split={manifest['split']} · CLI SHA-256 `{digest(cli)}` · adapter SHA-256 `{digest(oracle)}`")
         print(f"\nManifest SHA-256 `{digest(args.manifest)}` · "
               + (f"Semgrep SHA-256 `{digest(semgrep)}`" if semgrep else "Semgrep unavailable"))

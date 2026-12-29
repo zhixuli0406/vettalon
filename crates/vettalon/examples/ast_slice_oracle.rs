@@ -124,7 +124,7 @@ async fn run() -> Result<u8, &'static str> {
             };
             let home = std::env::var_os("VETTALON_HOME")
                 .ok_or("scan mode requires an isolated VETTALON_HOME")?;
-            let report = audit::run_scan(Path::new(&home), &quick(root, mode))
+            let report = audit::run_scan(Path::new(&home), &quick(root.clone(), mode))
                 .await
                 .map_err(|_| "scan failed")?;
             let rc = audit::final_scan_exit(
@@ -148,6 +148,11 @@ async fn run() -> Result<u8, &'static str> {
                     json!({
                         "engine": run.engine, "count": run.findings_count,
                         "complete": run.parse_error.is_none() && !run.timed_out,
+                        "parse_error": (run.engine == "tree-sitter-static")
+                            .then(|| run.parse_error.as_deref().map(|detail| {
+                                detail.replace(&root.display().to_string(), ".")
+                                    .chars().take(384).collect::<String>()
+                            })).flatten(),
                     })
                 })
                 .collect::<Vec<_>>();

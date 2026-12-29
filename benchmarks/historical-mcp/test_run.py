@@ -142,6 +142,13 @@ class ScoringTests(unittest.TestCase):
         with_semgrep["engines"][1]["complete"] = False
         self.assertEqual(run.score_mode(with_semgrep, PRE[:1], True)["error"], "incomplete_engine_run")
 
+    def test_static_engine_diagnostic_is_bounded_and_markdown_safe(self):
+        report = document([], status="incomplete", complete=False)
+        report["engines"][0]["parse_error"] = "limit | <files>\n" + "x" * 1000
+        result = run.score_mode(report, PRE, False)
+        self.assertIn("limit &#124; &lt;files&gt;", result["error"])
+        self.assertLess(len(result["error"]), 450)
+
     def test_strict_static_engine_exit_is_incomplete_and_unscored(self):
         failed = document([], status="incomplete", complete=False) | {"exit": 2}
         strict = run.score_mode(failed, PRE, False)
