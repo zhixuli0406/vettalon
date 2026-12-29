@@ -49,8 +49,8 @@ impl Default for AstSliceLimits {
             max_files_per_slice: 32,
             max_import_hops: 4,
             max_slice: Duration::from_millis(150),
-            max_scan: Duration::from_secs(3),
-            max_total_bytes_per_scan: 16 * 1024 * 1024,
+            max_scan: Duration::from_secs(15),
+            max_total_bytes_per_scan: 64 * 1024 * 1024,
         }
     }
 }
@@ -223,7 +223,7 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
     let mut inventory: Vec<_> = findings.iter().map(|f| (f, inventory(f))).collect();
     inventory.sort_by(|(a, _), (b, _)| (&a.file, a.line, &a.id).cmp(&(&b.file, b.line, &b.id)));
     let mut report = Report::default();
-    let mut remaining = limits.max_total_bytes_per_scan;
+    let mut cache = source::ModuleCache::new(limits.max_total_bytes_per_scan);
     for (finding, entry) in inventory {
         if let Some(previous) = report.by_finding.get_mut(&finding.id) {
             previous.outcome = Outcome::Incomplete {
@@ -248,7 +248,7 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
                             line as usize,
                             limits,
                             deadline,
-                            &mut remaining,
+                            &mut cache,
                         )
                     })
                     .and_then(|slice| match slice.language {

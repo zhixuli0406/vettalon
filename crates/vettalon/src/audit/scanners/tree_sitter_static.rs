@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tree_sitter::{Node, ParseOptions, Parser, Tree};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::audit::intake::{RootIgnoredDirs, is_os_metadata_file};
 use crate::audit::schema::{
@@ -69,20 +69,20 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            files: 25_000,
-            entries: 200_000,
-            depth: 16,
-            file_bytes: 2 * 1024 * 1024,
-            total_bytes: 96 * 1024 * 1024,
-            candidates: 10_000,
-            time: Duration::from_secs(15),
+            files: 50_000,
+            entries: 400_000,
+            depth: 24,
+            file_bytes: 4 * 1024 * 1024,
+            total_bytes: 192 * 1024 * 1024,
+            candidates: 25_000,
+            time: Duration::from_secs(45),
         }
     }
 }
 
 #[derive(Debug)]
 enum Failure {
-    Budget(&'static str),
+    Budget(&'static str, Option<String>),
     Cancelled,
     File(String),
 }
@@ -90,7 +90,10 @@ enum Failure {
 impl Failure {
     fn detail(&self) -> String {
         match self {
-            Self::Budget(limit) => format!("static scan exceeded {limit}"),
+            Self::Budget(limit, path) => {
+                let location = path.as_deref().unwrap_or_default();
+                format!("static scan exceeded {limit}{location}")
+            }
             Self::Cancelled => "static scan cancelled".into(),
             Self::File(message) => message.clone(),
         }
@@ -107,6 +110,8 @@ struct Scan<'a> {
     entries: usize,
     bytes: usize,
     findings: Vec<Finding>,
+    parsers: HashMap<tree_sitter::Language, Parser>,
+    candidates: usize,
 }
 
 pub(super) fn run(root: &Path, cancelled: &AtomicBool) -> (EngineRun, Vec<Finding>) {
@@ -129,6 +134,8 @@ fn run_with_limits(
         entries: 0,
         bytes: 0,
         findings: Vec::new(),
+        parsers: HashMap::new(),
+        candidates: 0,
     };
     let error = scan.directory(root, 0).and_then(|()| scan.check()).err();
     if error.is_some() {
@@ -138,8 +145,17 @@ fn run_with_limits(
         engine: ENGINE_NAME.into(),
         findings_count: scan.findings.len(),
         duration_ms: start.elapsed().as_millis(),
-        timed_out: matches!(error, Some(Failure::Budget("wall-clock budget"))),
-        parse_error: error.as_ref().map(Failure::detail),
+        timed_out: matches!(error, Some(Failure::Budget("wall-clock budget", _))),
+        parse_error: error.as_ref().map(|failure| {
+            format!(
+                "{} [files={}, entries={}, bytes={}, candidates={}]",
+                failure.detail(),
+                scan.files,
+                scan.entries,
+                scan.bytes,
+                scan.candidates
+            )
+        }),
     };
     (run, scan.findings)
 }
@@ -154,7 +170,7 @@ impl Scan<'_> {
             return Err(Failure::Cancelled);
         }
         if Instant::now() >= self.deadline {
-            return Err(Failure::Budget("wall-clock budget"));
+            return Err(Failure::Budget("wall-clock budget", None));
         }
         Ok(())
     }
@@ -162,7 +178,7 @@ impl Scan<'_> {
     fn directory(&mut self, dir: &Path, depth: usize) -> Result<(), Failure> {
         self.check()?;
         if depth > self.limits.depth {
-            return Err(Failure::Budget("directory depth cap"));
+            return Err(Failure::Budget("directory depth cap", None));
         }
         if dir.canonicalize().ok().as_deref() != Some(dir) || !dir.starts_with(self.root) {
             return Err(file_error(dir, "directory changed or escaped repository"));
@@ -172,7 +188,7 @@ impl Scan<'_> {
             self.check()?;
             self.entries += 1;
             if self.entries > self.limits.entries {
-                return Err(Failure::Budget("directory entry cap"));
+                return Err(Failure::Budget("directory entry cap", None));
             }
             entries.push(entry.map_err(|err| file_error(dir, err))?);
         }
@@ -209,7 +225,7 @@ impl Scan<'_> {
     fn file(&mut self, path: &Path, rel: &str) -> Result<(), Failure> {
         self.files += 1;
         if self.files > self.limits.files {
-            return Err(Failure::Budget("source file count cap"));
+            return Err(Failure::Budget("source file count cap", None));
         }
         let source = self.read_source(path)?;
         let tree = self.parse(path, &source)?;
@@ -222,9 +238,10 @@ impl Scan<'_> {
                 let line = node.start_position().row;
                 *calls_per_line.entry(line).or_default() += 1;
                 if let Some(api) = bindings.classify(node) {
-                    if self.findings.len() + candidates.len() >= self.limits.candidates {
-                        return Err(Failure::Budget("candidate count cap"));
+                    if self.candidates >= self.limits.candidates {
+                        return Err(Failure::Budget("candidate count cap", None));
                     }
+                    self.candidates += 1;
                     candidates.push((api, node));
                 }
             }
@@ -251,10 +268,13 @@ impl Scan<'_> {
         let len = file.metadata().map_err(|err| file_error(path, err))?.len();
         let available = self.limits.total_bytes - self.bytes;
         if len > self.limits.file_bytes as u64 {
-            return Err(file_error(path, "per-file source byte cap exceeded"));
+            return Err(Failure::Budget(
+                "per-file source byte cap",
+                Some(format!(" at {path:?}")),
+            ));
         }
         if len > available as u64 {
-            return Err(Failure::Budget("total source byte cap"));
+            return Err(Failure::Budget("total source byte cap", None));
         }
         let mut reader = (&file).take(len + 1);
         let mut source = Vec::with_capacity(len as usize);
@@ -276,26 +296,35 @@ impl Scan<'_> {
         String::from_utf8(source).map_err(|err| file_error(path, err.utf8_error()))
     }
 
-    fn parse(&self, path: &Path, source: &str) -> Result<Tree, Failure> {
-        let mut parser = Parser::new();
+    fn parse(&mut self, path: &Path, source: &str) -> Result<Tree, Failure> {
         let language =
             sink_catalog::grammar(path).ok_or_else(|| file_error(path, "unsupported grammar"))?;
-        parser
-            .set_language(&language)
-            .map_err(|err| file_error(path, err))?;
-        let mut progress = |_: &tree_sitter::ParseState| match self.check() {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(_) => ControlFlow::Break(()),
+        let parser = match self.parsers.entry(language) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut parser = Parser::new();
+                parser
+                    .set_language(entry.key())
+                    .map_err(|err| file_error(path, err))?;
+                entry.insert(parser)
+            }
         };
-        let mut input = |offset, _| source.as_bytes().get(offset..).unwrap_or_default();
-        let tree = parser.parse_with_options(
-            &mut input,
-            None,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
+        let progress = |_: &tree_sitter::ParseState| {
+            if self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let tree = sink_catalog::parse_source(
+            path,
+            source,
+            parser,
+            || !self.cancelled.load(Ordering::Relaxed) && Instant::now() < self.deadline,
+            progress,
         );
         self.check()?;
-        tree.filter(|tree| !tree.root_node().has_error())
-            .ok_or_else(|| file_error(path, "Tree-sitter parse failed"))
+        tree.ok_or_else(|| file_error(path, "Tree-sitter parse failed"))
     }
 }
 
@@ -377,6 +406,144 @@ mod tests {
     }
 
     #[test]
+    fn keeps_yarn_plugins_and_skips_yarn_build_artifacts() {
+        let source = "import {exec} from 'node:child_process'; exec(input);";
+        let directory = fixture(&[
+            (".yarn/plugins/custom.js", source),
+            (".yarn/cache/pkg.js", source),
+            (".yarn/unplugged/pkg.js", source),
+            (".yarn/releases/pkg.js", source),
+        ]);
+        let (run, findings) = scan(&directory);
+        assert!(run.parse_error.is_none());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].file, ".yarn/plugins/custom.js");
+    }
+
+    #[test]
+    fn typescript_declarations_and_lexical_nuls_have_no_runtime_parse_errors() {
+        let directory = fixture(&[
+            ("types.d.ts", "unclosed ("),
+            (
+                "entry.ts",
+                "import {exec} from 'node:child_process';\n// comment \0\nconst name = `${label}\0${key}`;\nexec(input);",
+            ),
+        ]);
+        let (run, hits) = scan(&directory);
+        assert!(run.parse_error.is_none(), "{:?}", run.parse_error);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, Some(4));
+
+        for code in [
+            "let \0input = 'sample';",
+            "let input = (",
+            "const value = '\0';",
+        ] {
+            let directory = fixture(&[("invalid.ts", code)]);
+            let (run, hits) = scan(&directory);
+            assert!(run.parse_error.is_some(), "{code:?}");
+            assert!(hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn typescript_inline_import_array_types_preserve_runtime_spans() {
+        let declaration = "export interface Options { value?: import('./types').Shape[]; }";
+        let runtime = "import {exec} from 'node:child_process';\nexec(input);";
+        let code = format!("{declaration}\n{runtime}");
+        let (run, hits) = scan(&fixture(&[("entry.ts", &code)]));
+        assert!(run.parse_error.is_none(), "{:?}", run.parse_error);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, Some(3));
+        let result = crate::audit::ast_slice::analyze(
+            fixture(&[("entry.ts", &code)]).path(),
+            &hits,
+            Default::default(),
+        );
+        assert!(matches!(
+            result.by_finding[&hits[0].id].outcome,
+            crate::audit::ast_slice::Outcome::Evaluated { .. }
+        ));
+        let invalid = format!("{declaration}\nconst x = ;");
+        let (run, hits) = scan(&fixture(&[("invalid.ts", &invalid)]));
+        assert!(run.parse_error.is_some());
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn typescript_contextual_method_names_and_generic_import_types_parse() {
+        let code = "class Shape { abstract(): string { return 'example'; } }\nconst shape: import('./types').Shape<string> = new Shape();\ninterface Request { run: () => Promise<import('./types').Shape<string>>; }";
+        let (run, _) = scan(&fixture(&[("entry.ts", code)]));
+        assert!(run.parse_error.is_none(), "{:?}", run.parse_error);
+        let broken = "class Shape { abstract(): string { return ( ; } }";
+        let (run, hits) = scan(&fixture(&[("entry.ts", broken)]));
+        assert!(run.parse_error.is_some());
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn discovers_process_wrappers_with_non_forwarding_statements_and_try() {
+        let directory = fixture(&[(
+            "entry.ts",
+            "import {exec} from 'node:child_process';\nfunction launch(value) { console.log('launch'); try { return exec(value); } catch { throw Error(); } }\nlaunch(input);",
+        )]);
+        let (run, hits) = scan(&directory);
+        assert!(run.parse_error.is_none());
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [Some(2), Some(3)]
+        );
+    }
+
+    #[test]
+    fn discovers_file_receivers_and_imported_path_operations() {
+        let cases = [
+            (
+                "entry.py",
+                "import os\nimport tarfile\nfrom zipfile import ZipFile\nfrom openpyxl import load_workbook\nfrom PIL import Image\nimport aiofiles\nimport codecs\nimport sqlite3\nfrom pathlib import Path\ndef inspect(path):\n    os.remove(path)\n    archive = tarfile.open('/tmp/bundle.tar')\n    archive.extractall(path=path)\n    with ZipFile('/tmp/bundle.zip') as bundle:\n        bundle.extract('note', path=path)\n    book = load_workbook(path)\n    book.save(path)\n    Image.open(path).save(path)\n    aiofiles.open(path)\n    codecs.open(path)\n    sqlite3.connect(path)\n    Path(path).touch()\n",
+                &[11_u32, 13, 15, 16, 17, 18, 19, 20, 21, 22][..],
+            ),
+            (
+                "entry.ts",
+                "import fs from 'node:fs';\nimport extra from 'fs-extra';\nimport spawn from 'cross-spawn';\nfs.cp('/tmp/a', path);\nextra.outputFile(path, text);\nspawn(command, []);\n",
+                &[4_u32, 5, 6][..],
+            ),
+            (
+                "shadow.py",
+                "def inspect(book, image, path):\n    book.save(path)\n    image.open(path)\n",
+                &[][..],
+            ),
+        ];
+        for (filename, code, lines) in cases {
+            let dir = fixture(&[(filename, code)]);
+            let (run, hits) = scan(&dir);
+            assert!(!runs_failed(&[run]));
+            let mut found: Vec<_> = hits.iter().filter_map(|hit| hit.line).collect();
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found, lines, "{filename}");
+            let report = crate::audit::ast_slice::analyze(dir.path(), &hits, Default::default());
+            for hit in &hits {
+                let outcome = &report.by_finding[&hit.id].outcome;
+                if hit.line != Some(18) || filename != "entry.py" {
+                    assert!(
+                        matches!(
+                            outcome,
+                            crate::audit::ast_slice::Outcome::Evaluated {
+                                classification:
+                                    crate::audit::ast_slice::Classification::CorroboratedSinkFlow,
+                                ..
+                            }
+                        ),
+                        "{filename}: {:?}: {outcome:?}",
+                        hit.line
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn finds_imported_javascript_and_typescript_sinks() {
         let dir = fixture(&[
             (
@@ -412,6 +579,59 @@ mod tests {
     }
 
     #[test]
+    fn discovers_promisified_and_local_wrapped_sinks_at_exact_callers() {
+        let dir = fixture(&[(
+            "entry.ts",
+            "\
+import {exec} from 'node:child_process';\n\
+import {promisify} from 'node:util';\n\
+import fs from 'node:fs';\n\
+const launch = promisify(exec);\n\
+function inner(cmd: string) { return launch(cmd); }\n\
+const outer = (cmd: string) => inner(cmd);\n\
+outer(input);\n\
+outer('status');\n\
+function alpha(value: string) { return beta(value); }\n\
+function beta(value: string) { return alpha(value); }\n\
+alpha(input);\n\
+class Local {\n\
+  private read(path: string) { return fs.readFile(path); }\n\
+  lookup(path: string) { return this.read(path); }\n\
+}\n\
+function checked(cmd: string) { if (allowed(cmd)) return launch(cmd); }\n\
+checked(input);\n",
+        )]);
+        let (run, hits) = scan(&dir);
+        assert!(run.parse_error.is_none(), "{run:?}");
+        assert_eq!(
+            hits.iter().map(|hit| hit.line.unwrap()).collect::<Vec<_>>(),
+            [5, 6, 7, 13, 14, 16]
+        );
+        let outer = hits.iter().find(|hit| hit.line == Some(7)).unwrap();
+        let span = call_span(outer).unwrap().0;
+        let source = std::fs::read_to_string(dir.path().join("entry.ts")).unwrap();
+        assert_eq!(&source[span.start_byte..span.end_byte], "outer(input)");
+        let report = crate::audit::ast_slice::analyze(dir.path(), &hits, Default::default());
+        for hit in hits
+            .iter()
+            .filter(|hit| matches!(hit.line, Some(5 | 7 | 14)))
+        {
+            let result = &report.by_finding[&hit.id].outcome;
+            assert!(
+                matches!(
+                    result,
+                    crate::audit::ast_slice::Outcome::Evaluated {
+                        classification:
+                            crate::audit::ast_slice::Classification::CorroboratedSinkFlow,
+                        ..
+                    }
+                ),
+                "{hit:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn finds_python_execution_filesystem_and_git_sinks() {
         let dir = fixture(&[(
             "app.py",
@@ -443,6 +663,8 @@ R.clone_from(url, path)
 copies.copy("source", path)
 tarfile.open(path)
 ZipFile(path)
+r.git.add("--", *paths)
+r.git.add("--", "docs")
 "#,
         )]);
         let (run, hits) = scan(&dir);
@@ -451,7 +673,7 @@ ZipFile(path)
         assert_eq!(
             lines,
             [
-                10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 23, 25, 26, 27, 28
+                10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 23, 24, 25, 26, 27, 28, 29
             ]
         );
         assert!(

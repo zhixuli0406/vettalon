@@ -1,4 +1,6 @@
-use std::{collections::BTreeSet, path::Path};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use tree_sitter::Node;
 
@@ -18,6 +20,8 @@ struct Flow<'a> {
     best: (Class, Vec<Step>),
     active: BTreeSet<(&'a Path, usize)>,
     remaining_hops: usize,
+    local_depth: usize,
+    bindings: RefCell<BTreeMap<&'a Path, super::super::sink_catalog::Bindings<'a, 'a>>>,
 }
 
 struct ImportBudget<'a> {
@@ -26,6 +30,14 @@ struct ImportBudget<'a> {
 }
 
 type Result<T> = std::result::Result<T, IncompleteReason>;
+
+#[derive(Clone, Copy)]
+struct LiteralArgument {
+    string: bool,
+    non_shell_binary: bool,
+}
+
+type LiteralArguments<'a> = BTreeMap<&'a str, LiteralArgument>;
 
 fn field<'a>(node: Node<'a>, name: &str) -> Option<Node<'a>> {
     node.child_by_field_name(name)
@@ -161,16 +173,26 @@ fn const_value<'a>(
     } else {
         field(enclosing_function(at)?, "body")?
     };
-    let mut declarations = const_declarations(body, deadline).filter(|d| {
-        d.start_byte() < at.start_byte()
-            && field(*d, "name").is_some_and(|n| module.text(n) == name)
-    });
-    let declaration = declarations.next()?;
-    let value = field(declaration, "value")?;
-    (declarations.next().is_none()
-        && !mutation_or_shadow(module, body, name, Some(declaration), deadline)
-        && (!top || simple_scope(module, at, name, None, deadline)))
-    .then_some(value)
+    let mut scope = at;
+    loop {
+        deadline.check().ok()?;
+        if scope == body || (!top && scope.kind() == "statement_block") {
+            let mut declarations = const_declarations(scope, deadline)
+                .filter(|d| field(*d, "name").is_some_and(|n| module.text(n) == name));
+            if let Some(declaration) = declarations.next() {
+                let value = field(declaration, "value")?;
+                return (value.end_byte() < at.start_byte()
+                    && declarations.next().is_none()
+                    && !mutation_or_shadow(module, body, name, Some(declaration), deadline)
+                    && (!top || simple_scope(module, at, name, None, deadline)))
+                .then_some(value);
+            }
+        }
+        if scope == body {
+            return None;
+        }
+        scope = scope.parent()?;
+    }
 }
 
 fn contains_identifier(module: &Module, node: Node<'_>, name: &str, deadline: Deadline) -> bool {
@@ -236,6 +258,9 @@ fn import_name<'a>(
     name: &str,
     deadline: Deadline,
 ) -> Result<Option<(Node<'a>, &'a str, &'a str)>> {
+    if super::source::js_runtime_imports(statement).is_none() {
+        return Ok(None);
+    }
     let Some(source) = field(statement, "source") else {
         return Ok(None);
     };
@@ -254,6 +279,9 @@ fn import_name<'a>(
             "named_imports" => {
                 for item in children(binding) {
                     deadline.check()?;
+                    if item.child(0).is_some_and(|token| token.kind() == "type") {
+                        continue;
+                    }
                     let Some(imported) = field(item, "name") else {
                         continue;
                     };
@@ -604,8 +632,8 @@ impl<'a> Flow<'a> {
             "function_declaration" | "function_expression" | "arrow_function" => {
                 Ok(Resolution::Resolved(Target::Function(path, module, value)))
             }
-            "identifier" | "shorthand_property_identifier" => {
-                self.symbol(path, module, value, (module.text(value), None), budget)
+            "identifier" | "shorthand_property_identifier" | "call_expression" => {
+                self.resolve_expression(path, module, value, value, budget, 8)
             }
             _ => Ok(Resolution::NotFound),
         }
@@ -709,19 +737,39 @@ impl<'a> Flow<'a> {
         Ok(found)
     }
 
-    fn resolve(
+    fn resolve_expression(
         &self,
         path: &'a Path,
         module: &'a Module,
         at: Node<'a>,
-        callee: Node<'a>,
+        expression: Node<'a>,
+        budget: &mut ImportBudget<'a>,
+        fuel: u8,
     ) -> Result<Resolution<'a>> {
-        let mut budget = ImportBudget {
-            remaining: self.remaining_hops,
-            active: BTreeSet::new(),
+        let Some(fuel) = fuel.checked_sub(1) else {
+            return Ok(Resolution::NotFound);
         };
+        let callee = unwrap_node(expression);
+        if callee.kind() == "call_expression"
+            && let Some(factory) = field(callee, "function")
+            && let [wrapped] = arguments(callee).as_slice()
+            && let Resolution::Resolved(Target::Builtin("util" | "node:util", "promisify")) =
+                self.resolve_expression(path, module, callee, factory, budget, fuel)?
+            && let Resolution::Resolved(target @ Target::Builtin(..)) =
+                self.resolve_expression(path, module, callee, *wrapped, budget, fuel)?
+        {
+            return Ok(Resolution::Resolved(target));
+        }
         if callee.kind() == "identifier" {
-            return self.symbol(path, module, at, (module.text(callee), None), &mut budget);
+            if let Some(value) = stable_const(module, callee, self.deadline)
+                && value.kind() == "call_expression"
+            {
+                let target = self.resolve_expression(path, module, value, value, budget, fuel)?;
+                if !matches!(target, Resolution::NotFound) {
+                    return Ok(target);
+                }
+            }
+            return self.symbol(path, module, at, (module.text(callee), None), budget);
         }
         if callee.kind() == "member_expression"
             && let Some((object, property)) = field(callee, "object").zip(field(callee, "property"))
@@ -733,16 +781,45 @@ impl<'a> Flow<'a> {
                     module,
                     at,
                     (module.text(object), Some(member)),
-                    &mut budget,
+                    budget,
                 );
             }
             if let Some(spec) = required_module(module, object)
                 && simple_scope(module, at, "require", None, self.deadline)
             {
-                return self.follow_spec(path, module, object, spec, member, &mut budget);
+                return self.follow_spec(path, module, object, spec, member, budget);
             }
         }
         Ok(Resolution::NotFound)
+    }
+
+    fn resolve(
+        &self,
+        path: &'a Path,
+        module: &'a Module,
+        at: Node<'a>,
+        callee: Node<'a>,
+    ) -> Result<Resolution<'a>> {
+        if callee.kind() == "identifier"
+            || field(callee, "object").is_some_and(|node| node.kind() == "this")
+        {
+            let mut bindings = self.bindings.borrow_mut();
+            if let std::collections::btree_map::Entry::Vacant(entry) = bindings.entry(path) {
+                entry.insert(super::super::sink_catalog::Bindings::collect(
+                    &module.tree,
+                    &module.text,
+                    || self.deadline.check(),
+                )?);
+            }
+            if let Some(target) = bindings[path].local_callable(callee) {
+                return Ok(Resolution::Resolved(Target::Function(path, module, target)));
+            }
+        }
+        let mut budget = ImportBudget {
+            remaining: self.remaining_hops,
+            active: BTreeSet::new(),
+        };
+        self.resolve_expression(path, module, at, callee, &mut budget, 8)
     }
 
     fn classify_call(
@@ -750,7 +827,7 @@ impl<'a> Flow<'a> {
         path: &'a Path,
         module: &'a Module,
         call: Node<'a>,
-        bound: &BTreeSet<&str>,
+        bound: &LiteralArguments<'_>,
         chain: &[Step],
     ) -> Result<()> {
         self.deadline.check()?;
@@ -777,9 +854,14 @@ impl<'a> Flow<'a> {
                     self.best = (class, chain);
                 }
             }
-            Target::Function(path, target_module, function) => {
+            Target::Function(target_path, target_module, function) => {
+                let local = usize::from(target_path == path);
+                let path = target_path;
                 let key = (path, function.start_byte());
-                if self.active.len() >= 16 || !self.active.insert(key) {
+                if self.local_depth + local > 2
+                    || self.active.len() >= 16
+                    || !self.active.insert(key)
+                {
                     return Ok(());
                 }
                 if let Some(body) = field(function, "body") {
@@ -789,7 +871,7 @@ impl<'a> Flow<'a> {
                             .flat_map(children)
                             .chain(field(function, "parameter"))
                     };
-                    let mut forwarded = BTreeSet::new();
+                    let mut forwarded = LiteralArguments::new();
                     for (param, arg) in params().zip(args.iter().copied()) {
                         self.deadline.check()?;
                         if arg.kind() == "spread_element" {
@@ -817,7 +899,13 @@ impl<'a> Flow<'a> {
                             })
                             && !mutation_or_shadow(target_module, body, name, None, self.deadline)
                         {
-                            forwarded.insert(name);
+                            forwarded.insert(
+                                name,
+                                LiteralArgument {
+                                    string: constant_string(module, arg, bound, self.deadline),
+                                    non_shell_binary: non_shell_literal(module, arg, bound),
+                                },
+                            );
                         }
                     }
                     if let Some(name) = field(function, "name") {
@@ -825,8 +913,10 @@ impl<'a> Flow<'a> {
                     }
                     let previous = self.remaining_hops;
                     self.remaining_hops -= used_hops;
+                    self.local_depth += local;
                     let result =
                         self.walk_calls(path, target_module, body, None, &forwarded, &chain);
+                    self.local_depth -= local;
                     self.remaining_hops = previous;
                     result?;
                 }
@@ -842,7 +932,7 @@ impl<'a> Flow<'a> {
         module: &'a Module,
         root: Node<'a>,
         line: Option<usize>,
-        bound: &BTreeSet<&str>,
+        bound: &LiteralArguments<'_>,
         chain: &[Step],
     ) -> Result<()> {
         self.deadline.check()?;
@@ -876,9 +966,143 @@ impl<'a> Flow<'a> {
     }
 }
 
-fn literal_for(module: &Module, arg: Node<'_>, bound: &BTreeSet<&str>, deadline: Deadline) -> bool {
+fn literal_for(
+    module: &Module,
+    arg: Node<'_>,
+    bound: &LiteralArguments<'_>,
+    deadline: Deadline,
+) -> bool {
     literal(module, arg, deadline)
-        || (arg.kind() == "identifier" && bound.contains(module.text(arg)))
+        || (arg.kind() == "identifier" && bound.contains_key(module.text(arg)))
+}
+
+fn non_shell_literal(module: &Module, node: Node<'_>, bound: &LiteralArguments<'_>) -> bool {
+    let node = unwrap_node(node);
+    specifier(module, node).is_some_and(super::super::sink_catalog::non_shell_binary)
+        || (node.kind() == "identifier"
+            && bound
+                .get(module.text(node))
+                .is_some_and(|arg| arg.non_shell_binary))
+}
+
+fn constant_string(
+    module: &Module,
+    node: Node<'_>,
+    bound: &LiteralArguments<'_>,
+    deadline: Deadline,
+) -> bool {
+    let node = unwrap_node(node);
+    specifier(module, node).is_some()
+        || node.kind() == "identifier"
+            && (bound.get(module.text(node)).is_some_and(|arg| arg.string)
+                && enclosing_function(node)
+                    .is_some_and(|function| !has_dynamic_scope(module, function, deadline))
+                || stable_const(module, node, deadline)
+                    .and_then(|value| specifier(module, unwrap_node(value)))
+                    .is_some())
+}
+
+fn has_dynamic_scope(module: &Module, node: Node<'_>, deadline: Deadline) -> bool {
+    deadline.check().is_err()
+        || node.kind() == "with_statement"
+        || node.kind() == "call_expression"
+            && field(node, "function").is_some_and(|function| {
+                let function = unwrap_node(function);
+                function.kind() == "identifier" && module.text(function) == "eval"
+            })
+        || children(node).any(|child| has_dynamic_scope(module, child, deadline))
+}
+
+fn constant_switch_command(
+    module: &Module,
+    call: Node<'_>,
+    command: Node<'_>,
+    deadline: Deadline,
+) -> bool {
+    if command.kind() != "identifier" {
+        return false;
+    }
+    let Some(statement) = call.parent().filter(|parent| {
+        matches!(parent.kind(), "return_statement" | "expression_statement")
+            && children(*parent).next() == Some(call)
+    }) else {
+        return false;
+    };
+    if statement.parent() != enclosing_function(call).and_then(|f| field(f, "body")) {
+        return false;
+    }
+    let mut preceding = statement;
+    let mut previous = || {
+        loop {
+            deadline.check().ok()?;
+            preceding = preceding.prev_named_sibling()?;
+            if preceding.kind() != "comment" {
+                return Some(preceding);
+            }
+        }
+    };
+    let Some(selection) = previous().filter(|node| node.kind() == "switch_statement") else {
+        return false;
+    };
+    let Some(declaration) = previous().filter(|node| {
+        node.kind() == "lexical_declaration"
+            && node.child(0).is_some_and(|kind| kind.kind() == "let")
+    }) else {
+        return false;
+    };
+    let name = module.text(command);
+    let mut declarations = children(declaration);
+    if !declarations.next().is_some_and(|binding| {
+        field(binding, "value").is_none()
+            && field(binding, "name")
+                .is_some_and(|id| id.kind() == "identifier" && module.text(id) == name)
+    }) || declarations.next().is_some()
+    {
+        return false;
+    }
+    let Some(body) = field(selection, "body") else {
+        return false;
+    };
+    let mut assigned = false;
+    let mut rejected = false;
+    for arm in children(body) {
+        if deadline.check().is_err() {
+            return false;
+        }
+        let mut parts = children(arm);
+        match arm.kind() {
+            "switch_case" => {
+                let (Some(label), Some(statement), Some(exit), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return false;
+                };
+                if specifier(module, label).is_none()
+                    || statement.kind() != "expression_statement"
+                    || exit.kind() != "break_statement"
+                    || children(exit).next().is_some()
+                    || !children(statement).next().is_some_and(|assignment| {
+                        assignment.kind() == "assignment_expression"
+                            && assignment
+                                .child(1)
+                                .is_some_and(|operator| operator.kind() == "=")
+                            && field(assignment, "left").is_some_and(|left| {
+                                left.kind() == "identifier" && module.text(left) == name
+                            })
+                            && field(assignment, "right")
+                                .and_then(|right| specifier(module, right))
+                                .is_some_and(token)
+                    })
+                {
+                    return false;
+                }
+                assigned = true;
+            }
+            "switch_default" if !rejected && parts.next().is_some_and(rejects) => rejected = true,
+            _ => return false,
+        }
+    }
+    assigned && rejected
 }
 
 pub(super) fn classify(
@@ -895,6 +1119,8 @@ pub(super) fn classify(
         best: (Class::Inconclusive, Vec::new()),
         active: BTreeSet::new(),
         remaining_hops: max_hops,
+        local_depth: 0,
+        bindings: RefCell::default(),
     };
     let module = &slice.files[&slice.entry];
     flow.walk_calls(
@@ -902,7 +1128,7 @@ pub(super) fn classify(
         module,
         module.tree.root_node(),
         Some(line),
-        &BTreeSet::new(),
+        &LiteralArguments::new(),
         &[],
     )?;
     deadline.check()?;
@@ -915,13 +1141,6 @@ fn method<'a>(module: &Module, expression: Node<'a>, name: &str) -> Option<Node<
         && callee.kind() == "member_expression"
         && field(callee, "property").is_some_and(|p| module.text(p) == name))
     .then(|| field(callee, "object"))?
-}
-
-fn token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn rejects(node: Node<'_>) -> bool {
@@ -1011,6 +1230,13 @@ fn preceding_guard<'a>(
     Ok(false)
 }
 
+fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 fn literal_switch(module: &Module, call: Node<'_>, argument: Node<'_>, deadline: Deadline) -> bool {
     let Some(function) = enclosing_function(call) else {
         return false;
@@ -1033,6 +1259,7 @@ fn literal_switch(module: &Module, call: Node<'_>, argument: Node<'_>, deadline:
             continue;
         };
         let mut default_rejects = false;
+        let mut has_case = false;
         let mut valid = true;
         for arm in children(switch_body) {
             if deadline.check().is_err() {
@@ -1048,118 +1275,264 @@ fn literal_switch(module: &Module, call: Node<'_>, argument: Node<'_>, deadline:
                             stmt.kind() == "break_statement" && children(stmt).next().is_none()
                         })
                         && items.next().is_none();
+                    has_case = true;
                 }
-                "switch_default" => default_rejects |= children(arm).next().is_some_and(rejects),
+                "switch_default" if !default_rejects => {
+                    default_rejects = children(arm).next().is_some_and(rejects);
+                    valid &= default_rejects;
+                }
                 _ => valid = false,
             }
         }
-        if valid && default_rejects {
+        if valid && has_case && default_rejects {
             return true;
         }
     }
     false
 }
 
-fn constant_switch_mapping(
-    module: &Module,
-    call: Node<'_>,
-    name: &str,
-    deadline: Deadline,
-) -> Option<()> {
-    let function = enclosing_function(call)?;
-    let body = field(function, "body")?;
-    if is_parameter(module, call, name, deadline) {
-        return None;
-    }
-    let mut declaration = None;
-    let mut mapping = None;
-    for statement in children(body) {
-        deadline.check().ok()?;
-        if statement.end_byte() > call.start_byte() {
-            break;
-        }
-        if statement.kind() == "lexical_declaration"
-            && statement
-                .child(0)
-                .is_some_and(|keyword| keyword.kind() == "let")
-        {
-            let mut declarations = children(statement);
-            if let Some(local) = declarations.next()
-                && declarations.next().is_none()
-                && field(local, "value").is_none()
-                && field(local, "name").is_some_and(|node| module.text(node) == name)
-            {
-                if declaration.replace(statement).is_some() {
-                    return None;
-                }
-                continue;
-            }
-        }
-        if statement.kind() == "switch_statement"
-            && declaration.is_some()
-            && mapped_switch_arms(module, field(statement, "body")?, name, deadline)
-        {
-            if mapping.replace(statement).is_some() {
-                return None;
-            }
-            continue;
-        }
-        if mutation_or_shadow(module, statement, name, None, deadline) {
-            return None;
-        }
-    }
-    let containing_statement = children(body)
-        .take_while(|_| deadline.check().is_ok())
-        .find(|statement| statement.byte_range().contains(&call.start_byte()))?;
-    if declaration.is_some()
-        && mapping.is_some()
-        && !mutation_or_shadow(module, containing_statement, name, None, deadline)
-    {
-        Some(())
-    } else {
-        None
-    }
+fn unshadowed_intrinsic(module: &Module, at: Node<'_>, name: &str, deadline: Deadline) -> bool {
+    let root = module.tree.root_node();
+    !is_parameter(module, at, name, deadline)
+        && !mutation_or_shadow(module, root, name, None, deadline)
+        && statements(root)
+            .filter(|node| node.kind() == "import_statement")
+            .all(|statement| matches!(import_name(module, statement, name, deadline), Ok(None)))
 }
 
-fn mapped_switch_arms(module: &Module, body: Node<'_>, name: &str, deadline: Deadline) -> bool {
-    let mut mapped = false;
-    let mut rejected = false;
-    for arm in children(body) {
-        if deadline.check().is_err() {
-            return false;
-        }
-        let mut nodes = children(arm);
-        match arm.kind() {
-            "switch_case" => {
-                let (Some(label), Some(assignment), Some(end)) =
-                    (nodes.next(), nodes.next(), nodes.next())
-                else {
-                    return false;
-                };
-                let assignment = children(assignment).next();
-                if specifier(module, label).is_none()
-                    || end.kind() != "break_statement"
-                    || children(end).next().is_some()
-                    || nodes.next().is_some()
-                    || !assignment.is_some_and(|value| {
-                        value.kind() == "assignment_expression"
-                            && field(value, "left").is_some_and(|id| {
-                                id.kind() == "identifier" && module.text(id) == name
-                            })
-                            && field(value, "right")
-                                .and_then(|value| specifier(module, value))
-                                .is_some_and(token)
-                    })
-                {
-                    return false;
-                }
-                mapped = true;
-            }
-            "switch_default" if !rejected && nodes.next().is_some_and(rejects) => rejected = true,
-            _ => return false,
-        }
+fn url_initializer<'a>(
+    module: &'a Module,
+    at: Node<'a>,
+    object: Node<'a>,
+    deadline: Deadline,
+) -> Option<(Node<'a>, Node<'a>, Option<Node<'a>>)> {
+    if let Some(value) = stable_const(module, object, deadline) {
+        return Some((value, field(value.parent()?, "name")?, None));
     }
-    mapped && rejected
+    let body = field(enclosing_function(at)?, "body")?;
+    let before: Vec<_> = statements(body)
+        .take(9)
+        .take_while(|statement| statement.end_byte() <= at.start_byte())
+        .collect();
+    let [declaration, attempt] = before.windows(2).find(|pair| {
+        children(pair[0]).any(|binding| {
+            field(binding, "name").is_some_and(|name| module.text(name) == module.text(object))
+        })
+    })?
+    else {
+        return None;
+    };
+    let (declaration, attempt) = (*declaration, *attempt);
+    if declaration.kind() != "lexical_declaration"
+        || declaration.child(0)?.kind() != "let"
+        || attempt.kind() != "try_statement"
+        || field(attempt, "finalizer").is_some()
+    {
+        return None;
+    }
+    let [binding] = children(declaration).collect::<Vec<_>>().try_into().ok()?;
+    let name = field(binding, "name")?;
+    if name.kind() != "identifier"
+        || module.text(name) != module.text(object)
+        || field(binding, "value").is_some()
+    {
+        return None;
+    }
+    let assignment = only_js_statement(field(attempt, "body")?)?;
+    let expression = children(assignment).next()?;
+    let left = field(expression, "left")?;
+    if assignment.kind() != "expression_statement"
+        || expression.kind() != "assignment_expression"
+        || left.kind() != "identifier"
+        || module.text(left) != module.text(name)
+    {
+        return None;
+    }
+    let reject = only_js_statement(field(field(attempt, "handler")?, "body")?)?;
+    if !url_rejects(module, reject, deadline) {
+        return None;
+    }
+    Some((field(expression, "right")?, name, Some(left)))
+}
+
+fn url_rejects(module: &Module, statement: Node<'_>, deadline: Deadline) -> bool {
+    let Some(statement) = only_js_statement(statement) else {
+        return false;
+    };
+    if statement.kind() == "throw_statement" {
+        return true;
+    }
+    statement.kind() == "expression_statement"
+        && children(statement)
+            .next()
+            .and_then(|call| field(call, "function"))
+            .and_then(|callee| stable_const(module, callee, deadline))
+            .filter(|function| matches!(function.kind(), "arrow_function" | "function_expression"))
+            .and_then(|function| field(function, "body"))
+            .and_then(only_js_statement)
+            .is_some_and(|node| node.kind() == "throw_statement")
+}
+
+fn url_protocol_guard<'a>(
+    module: &'a Module,
+    call: Node<'a>,
+    input: Node<'a>,
+    deadline: Deadline,
+) -> Result<bool> {
+    let input = unwrap_node(input);
+    let Some(object) = field(input, "object").filter(|node| node.kind() == "identifier") else {
+        return Ok(false);
+    };
+    if input.kind() != "member_expression"
+        || field(input, "property").is_none_or(|node| module.text(node) != "href")
+        || !unshadowed_intrinsic(module, call, "URL", deadline)
+    {
+        return Ok(false);
+    }
+    let name = module.text(object);
+    let Some((initializer, declaration, assignment)) =
+        url_initializer(module, call, object, deadline)
+    else {
+        return Ok(false);
+    };
+    if initializer.kind() != "new_expression"
+        || field(initializer, "constructor")
+            .is_none_or(|node| node.kind() != "identifier" || module.text(node) != "URL")
+        || arguments(initializer).len() != 1
+    {
+        return Ok(false);
+    }
+    let mut stable = true;
+    super::super::sink_catalog::walk(&module.tree, |reference| {
+        deadline.check()?;
+        if matches!(
+            reference.kind(),
+            "identifier" | "shorthand_property_identifier"
+        ) && module.text(reference) == name
+            && reference != declaration
+            && Some(reference) != assignment
+        {
+            stable &= reference.parent().is_some_and(|parent| {
+                parent.kind() == "member_expression"
+                    && field(parent, "object") == Some(reference)
+                    && field(parent, "property").is_some_and(|property| {
+                        matches!(module.text(property), "href" | "protocol")
+                    })
+                    && parent.parent().is_some_and(|use_site| {
+                        !matches!(
+                            use_site.kind(),
+                            "assignment_expression"
+                                | "augmented_assignment_expression"
+                                | "update_expression"
+                                | "unary_expression"
+                        )
+                    })
+            });
+        }
+        Ok(())
+    })?;
+    if !stable {
+        return Ok(false);
+    }
+    let property_of = |access: Node<'a>, property: &str| {
+        let access = unwrap_node(access);
+        access.kind() == "member_expression"
+            && field(access, "property").is_some_and(|node| module.text(node) == property)
+            && field(access, "object")
+                .is_some_and(|node| node.kind() == "identifier" && module.text(node) == name)
+    };
+    let protocol = |access| property_of(access, "protocol");
+    let root = module.tree.root_node();
+    let body = enclosing_function(call)
+        .and_then(|function| field(function, "body"))
+        .unwrap_or(root);
+    let shell_safe = preceding_guard(
+        module,
+        call,
+        |test| {
+            let Some(regex) = method(module, test, "test") else {
+                return Ok(false);
+            };
+            // URL serialization preserves some command metacharacters.
+            Ok(regex.kind() == "regex"
+                && matches!(
+                    module.text(regex),
+                    "/^[A-Za-z0-9:/._?=#-]+$/" | "/^[a-z0-9:/._?=#-]+$/i"
+                )
+                && matches!(arguments(test).as_slice(), [value] if property_of(*value, "href")))
+        },
+        deadline,
+    )?;
+    if !shell_safe {
+        return Ok(false);
+    }
+    let allowed = |value| matches!(specifier(module, value), Some("http:" | "https:"));
+    let atom = |test: Node<'a>, operator| {
+        let test = unwrap_node(test);
+        field(test, "operator").is_some_and(|op| op.kind() == operator)
+            && field(test, "left")
+                .zip(field(test, "right"))
+                .is_some_and(|(left, right)| {
+                    (protocol(left) && allowed(right)) || (protocol(right) && allowed(left))
+                })
+    };
+    let collection = |test: Node<'a>| {
+        if let Some(array) = method(module, test, "includes") {
+            return literal_collection(module, array, deadline).is_some_and(|array| {
+                array.kind() == "array"
+                    && children(array).next().is_some()
+                    && children(array).all(allowed)
+            });
+        }
+        let Some(set) =
+            method(module, test, "has").and_then(|node| literal_collection(module, node, deadline))
+        else {
+            return false;
+        };
+        set.kind() == "new_expression"
+            && field(set, "constructor").is_some_and(|node| module.text(node) == "Set")
+            && unshadowed_intrinsic(module, set, "Set", deadline)
+            && matches!(arguments(set).as_slice(), [array] if array.kind() == "array"
+                && children(*array).next().is_some() && children(*array).all(allowed))
+    };
+    let predicate = |test: Node<'a>, accepting| {
+        let op = if accepting { "===" } else { "!==" };
+        let join = if accepting { "||" } else { "&&" };
+        atom(test, op)
+            || (field(test, "operator").is_some_and(|node| node.kind() == join)
+                && field(test, "left")
+                    .zip(field(test, "right"))
+                    .is_some_and(|(left, right)| atom(left, op) && atom(right, op)))
+            || (accepting
+                && collection(test)
+                && matches!(arguments(test).as_slice(), [access] if protocol(*access)))
+    };
+    if preceding_guard(module, call, |test| Ok(predicate(test, true)), deadline)? {
+        return Ok(true);
+    }
+    let mut cursor = call;
+    while let Some(parent) = cursor.parent() {
+        deadline.check()?;
+        if parent.kind() == "statement_block" {
+            for sibling in
+                children(parent).take_while(|node| node.start_byte() < cursor.start_byte())
+            {
+                deadline.check()?;
+                if sibling.kind() == "if_statement"
+                    && field(sibling, "consequence").is_some_and(rejects)
+                    && field(sibling, "condition")
+                        .is_some_and(|test| predicate(unwrap_node(test), false))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if parent == body {
+            break;
+        }
+        cursor = parent;
+    }
+    Ok(false)
 }
 
 fn starts_at_zero(module: &Module, args: &[Node<'_>]) -> bool {
@@ -1208,71 +1581,156 @@ fn captured_const<'a>(module: &'a Module, node: Node<'a>, deadline: Deadline) ->
     }
 }
 
-fn used_only_as_test(module: &Module, name: &str, use_node: Node<'_>, deadline: Deadline) -> bool {
-    let mut cursor = module.tree.walk();
-    loop {
-        if deadline.check().is_err() {
-            return false;
-        }
-        let node = cursor.node();
-        if matches!(
-            node.kind(),
-            "identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ) && module.text(node) == name
-            && node != use_node
-            && !node.parent().is_some_and(|parent| {
-                parent.kind() == "variable_declarator"
-                    && field(parent, "name") == Some(node)
-                    && parent
-                        .parent()
-                        .and_then(|decl| decl.parent())
-                        .is_none_or(|decl| decl.kind() != "export_statement")
-            })
-        {
-            return false;
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return true;
-            }
-        }
-    }
-}
-
 fn shell_option(module: &Module, options: Option<Node<'_>>, deadline: Deadline) -> Option<bool> {
     let Some(options) = options else {
         return Some(false);
     };
+    if matches!(options.kind(), "arrow_function" | "function_expression") {
+        return Some(false);
+    }
     if options.kind() != "object" {
         return None;
     }
-    let mut shell = None;
+    let mut seen = BTreeSet::new();
+    let mut shell = false;
     for pair in children(options) {
         deadline.check().ok()?;
         if pair.kind() != "pair" {
             return None;
         }
         let key = field(pair, "key")?;
-        if !matches!(key.kind(), "property_identifier" | "string") {
+        let name = match key.kind() {
+            "property_identifier" if !module.text(key).contains('\\') => module.text(key),
+            "string" => specifier(module, key)?,
+            _ => return None,
+        };
+        if !seen.insert(name) || name == "__proto__" {
             return None;
         }
-        if module.text(key) == "shell" || specifier(module, key) == Some("shell") {
-            if shell.is_some() {
-                return None;
-            }
-            shell = Some(match field(pair, "value")?.kind() {
-                "false" => false,
-                "true" => true,
-                _ => return None,
-            });
+        let value = field(pair, "value")?;
+        match (name, value.kind()) {
+            ("shell" | "windowsVerbatimArguments", "false") => {}
+            ("shell", "true") => shell = true,
+            ("cwd", "string") if specifier(module, value).is_some() => {}
+            ("env", "object") if literal_environment(module, value, deadline) => {}
+            ("windowsHide" | "detached", "true" | "false") => {}
+            ("timeout" | "maxBuffer" | "uid" | "gid", "number") => {}
+            ("encoding", "string") if specifier(module, value).is_some() => {}
+            _ => return None,
         }
     }
-    Some(shell.unwrap_or(false))
+    Some(shell)
+}
+
+fn literal_environment(module: &Module, object: Node<'_>, deadline: Deadline) -> bool {
+    let mut names = BTreeSet::new();
+    children(object).all(|entry| {
+        deadline.check().is_ok()
+            && entry.kind() == "pair"
+            && field(entry, "key").is_some_and(|key| {
+                let key = if key.kind() == "string" {
+                    specifier(module, key)
+                } else if key.kind() == "property_identifier" && !module.text(key).contains('\\') {
+                    Some(module.text(key))
+                } else {
+                    None
+                };
+                key.is_some_and(|key| key != "__proto__" && names.insert(key))
+            })
+            && field(entry, "value").is_some_and(|value| specifier(module, value).is_some())
+    })
+}
+
+fn literal_launcher_url(url: &str) -> bool {
+    url.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b":/._?=#-".contains(&byte))
+        && (url.starts_with("https://") || url.starts_with("http://"))
+        && reqwest::Url::parse(url).is_ok_and(|url| url.has_host())
+}
+
+fn read_only_root_use(module: &Module, reference: Node<'_>) -> bool {
+    let Some(parent) = reference.parent() else {
+        return false;
+    };
+    if parent.kind() == "for_in_statement" {
+        return field(parent, "right") == Some(reference)
+            && field(parent, "operator").is_some_and(|op| op.kind() == "of");
+    }
+    if parent.kind() != "member_expression" || field(parent, "object") != Some(reference) {
+        return false;
+    }
+    let Some(use_site) = parent.parent() else {
+        return false;
+    };
+    match field(parent, "property").map(|node| module.text(node)) {
+        Some("length") => {
+            field(use_site, "left") != Some(parent)
+                && !matches!(use_site.kind(), "update_expression" | "unary_expression")
+        }
+        Some("some") if field(use_site, "function") == Some(parent) => {
+            matches!(arguments(use_site).as_slice(), [callback] if callback.kind() == "arrow_function"
+                && js_parameter_nodes(*callback).count() == 1)
+        }
+        _ => false,
+    }
+}
+
+fn literal_collection<'a>(
+    module: &'a Module,
+    node: Node<'a>,
+    deadline: Deadline,
+) -> Option<Node<'a>> {
+    tracked_collection(module, node, deadline, false)
+}
+
+fn tracked_collection<'a>(
+    module: &'a Module,
+    node: Node<'a>,
+    deadline: Deadline,
+    allow_push: bool,
+) -> Option<Node<'a>> {
+    let node = unwrap_node(node);
+    if matches!(node.kind(), "array" | "new_expression") {
+        return Some(node);
+    }
+    let initializer = stable_const(module, node, deadline)?;
+    let name = module.text(node);
+    let mut stable = true;
+    let checked: Result<()> = super::super::sink_catalog::walk(&module.tree, |reference| {
+        deadline.check()?;
+        if reference != node
+            && matches!(
+                reference.kind(),
+                "identifier" | "shorthand_property_identifier"
+            )
+            && module.text(reference) == name
+        {
+            let push = allow_push
+                && initializer.kind() == "array"
+                && reference.parent().is_some_and(|member| {
+                    member.kind() == "member_expression"
+                        && field(member, "object") == Some(reference)
+                        && field(member, "property")
+                            .is_some_and(|property| module.text(property) == "push")
+                        && member.parent().is_some_and(|call| {
+                            call.kind() == "call_expression"
+                                && field(call, "function") == Some(member)
+                        })
+                });
+            stable &= push
+                || initializer
+                    .parent()
+                    .and_then(|binding| field(binding, "name"))
+                    == Some(reference)
+                    && !reference
+                        .parent()
+                        .and_then(|binding| binding.parent())
+                        .and_then(|decl| decl.parent())
+                        .is_some_and(|statement| statement.kind() == "export_statement");
+        }
+        Ok(())
+    });
+    (checked.is_ok() && stable).then_some(initializer)
 }
 
 impl<'a> Flow<'a> {
@@ -1322,6 +1780,54 @@ impl<'a> Flow<'a> {
         Ok(false)
     }
 
+    fn url_sanitizer_return(
+        &self,
+        path: &'a Path,
+        module: &'a Module,
+        argument: Node<'a>,
+    ) -> Result<bool> {
+        let Some((_, target, function, _)) = self.guard_target(path, module, argument, 1)? else {
+            return Ok(false);
+        };
+        let Some(body) = field(function, "body").filter(|body| body.kind() == "statement_block")
+        else {
+            return Ok(false);
+        };
+        if async_function(function) {
+            return Ok(false);
+        }
+        let statements: Vec<_> = statements(body).take(9).collect();
+        let Some((last, prefix)) = statements.split_last() else {
+            return Ok(false);
+        };
+        if statements.len() > 8 {
+            return Ok(false);
+        }
+        for statement in prefix {
+            match statement.kind() {
+                "lexical_declaration" | "try_statement" => {}
+                "if_statement"
+                    if field(*statement, "alternative").is_none()
+                        && field(*statement, "consequence")
+                            .is_some_and(|branch| url_rejects(target, branch, self.deadline)) => {}
+                _ => return Ok(false),
+            }
+        }
+        let Some(value) = returned(*last) else {
+            return Ok(false);
+        };
+        // An early return, including one in a try or catch, cannot bypass the proof.
+        let mut count = 0;
+        super::super::sink_catalog::walk(&target.tree, |node| {
+            self.deadline.check()?;
+            if node.kind() == "return_statement" && enclosing_function(node) == Some(function) {
+                count += 1;
+            }
+            Ok(())
+        })?;
+        Ok(count == 1 && url_protocol_guard(target, *last, value, self.deadline)?)
+    }
+
     fn sink_class(
         &self,
         path: &'a Path,
@@ -1329,7 +1835,7 @@ impl<'a> Flow<'a> {
         call: Node<'a>,
         (spec, name): (&str, &str),
         args: &[Node<'a>],
-        bound: &BTreeSet<&str>,
+        bound: &LiteralArguments<'_>,
     ) -> Result<Class> {
         let Some(&first) = args.first() else {
             return Ok(Class::Inconclusive);
@@ -1348,84 +1854,104 @@ impl<'a> Flow<'a> {
         }
         let spec = spec.strip_prefix("node:").unwrap_or(spec);
         Ok(match self.family {
-            Family::Command if spec == "child_process" => {
-                let command_literal = literal_for(module, first, bound, self.deadline);
+            Family::Command if matches!(spec, "child_process" | "cross-spawn" | "execa") => {
+                let name = match (spec, name) {
+                    ("cross-spawn", "default" | "spawn") => "spawn",
+                    ("cross-spawn", "sync") => "spawnSync",
+                    ("execa", "default" | "execa" | "execaSync") => "spawn",
+                    ("execa", "execaCommand" | "execaCommandSync") => "exec",
+                    ("cross-spawn" | "execa", _) => return Ok(Class::Inconclusive),
+                    (_, name) => name,
+                };
+                let command_literal = constant_string(module, first, bound, self.deadline)
+                    || constant_switch_command(module, call, first, self.deadline);
+                let command_guarded = command_literal || self.command_guard(module, call, first)?;
                 match name {
-                    "exec" | "execSync" if !command_literal => {
-                        if self.command_guard(module, call, first)? {
-                            Class::GuardedOrBenignCandidate
-                        } else {
-                            Class::CorroboratedSinkFlow
-                        }
+                    "exec" | "execSync"
+                        if command_guarded
+                            && (args.len() == 1
+                                || args.len() == 2
+                                    && args[1].kind() == "object"
+                                    && shell_option(
+                                        module,
+                                        args.get(1).copied(),
+                                        self.deadline,
+                                    )
+                                    .is_some()) =>
+                    {
+                        Class::GuardedOrBenignCandidate
                     }
+                    "exec" | "execSync" if !command_guarded => Class::CorroboratedSinkFlow,
                     "exec" | "execSync" => Class::Inconclusive,
                     "spawn" | "spawnSync" | "execFile" | "execFileSync" => {
-                        let mut rest = args.iter().skip(1).copied();
-                        let second = rest.next();
-                        // The options overload has the options object in slot two.
-                        let (args, options) = match second {
-                            Some(node) if node.kind() == "array" => (Some(node), rest.next()),
-                            Some(node) if node.kind() == "object" => (None, Some(node)),
-                            Some(node)
-                                if args
-                                    .get(2)
-                                    .is_some_and(|options| options.kind() == "object") =>
-                            {
-                                (Some(node), rest.next())
-                            }
-                            None => (None, None),
-                            _ => return Ok(Class::Inconclusive),
-                        };
-                        let args_literal =
-                            args.is_none_or(|args| literal(module, args, self.deadline));
+                        let argv = args.get(1).copied().filter(|node| {
+                            node.kind() != "object" && node.kind() != "spread_element"
+                        });
+                        let options = if argv.is_some() {
+                            args.get(2)
+                        } else {
+                            args.get(1)
+                        }
+                        .copied();
+                        let constant_argv = argv.map(unwrap_node).is_some_and(|arg| {
+                            arg.kind() == "array" && literal(module, arg, self.deadline)
+                        });
+                        let dynamic = !command_guarded || argv.is_some() && !constant_argv;
+                        let safe_binary = non_shell_literal(module, first, bound);
                         match shell_option(module, options, self.deadline) {
-                            Some(false) if command_literal && args_literal => {
+                            Some(_)
+                                if command_guarded
+                                    && constant_argv
+                                    && (args.len() == 2
+                                        || args.len() == 3
+                                            && options
+                                                .is_some_and(|node| node.kind() == "object")) =>
+                            {
                                 Class::GuardedOrBenignCandidate
                             }
-                            Some(true)
-                                if !args_literal
-                                    || (!command_literal
-                                        && !self.command_guard(module, call, first)?) =>
+                            Some(false)
+                                if safe_binary
+                                    && (args.len() == 2
+                                        || args.len() == 3
+                                            && options
+                                                .is_some_and(|node| node.kind() == "object"))
+                                    && argv.is_some_and(|arg| {
+                                        tracked_collection(module, arg, self.deadline, true)
+                                            .is_some_and(|value| value.kind() == "array")
+                                    }) =>
                             {
-                                Class::CorroboratedSinkFlow
+                                Class::GuardedOrBenignCandidate
                             }
-                            Some(true) if !command_literal => Class::GuardedOrBenignCandidate,
+                            Some(_) if dynamic => Class::CorroboratedSinkFlow,
                             _ => Class::Inconclusive,
                         }
                     }
                     _ => Class::Inconclusive,
                 }
             }
-            Family::Command
-                if matches!(
-                    (spec, name),
-                    ("open", "default" | "openApp")
-                        | (
-                            "execa",
-                            "default" | "execa" | "execaCommand" | "execaSync" | "execaCommandSync"
-                        )
-                ) =>
-            {
-                if literal_for(module, first, bound, self.deadline) {
+            Family::Command if spec == "open" && matches!(name, "default" | "openApp") => {
+                if args.len() == 1
+                    && (specifier(module, first).is_some_and(literal_launcher_url)
+                        || url_protocol_guard(module, call, first, self.deadline)?
+                        || self.url_sanitizer_return(path, module, first)?)
+                {
                     Class::GuardedOrBenignCandidate
                 } else {
                     Class::CorroboratedSinkFlow
                 }
             }
-            Family::Path
-                if matches!(spec, "fs" | "fs/promises")
-                    && super::super::sink_catalog::node_fs(name, true, true).is_some() =>
-            {
+            Family::Path => {
+                let Some(paths) = super::super::sink_catalog::js_file_paths(spec, name) else {
+                    return Ok(Class::Inconclusive);
+                };
                 let safe = |argument| -> Result<bool> {
                     Ok(specifier(module, argument).is_some()
                         || literal_for(module, argument, bound, self.deadline)
                         || self.path_guard(path, module, call, argument)?)
                 };
-                let second_path =
-                    matches!(name, "rename" | "renameSync" | "copyFile" | "copyFileSync");
                 if !safe(first)? {
                     Class::CorroboratedSinkFlow
-                } else if !second_path {
+                } else if paths == 1 {
                     Class::GuardedOrBenignCandidate
                 } else if let Some(second) = args.get(1) {
                     if safe(*second)? {
@@ -1442,18 +1968,15 @@ impl<'a> Flow<'a> {
     }
 
     fn command_guard(&self, module: &Module, call: Node<'_>, arg: Node<'_>) -> Result<bool> {
-        if arg.kind() == "identifier"
-            && constant_switch_mapping(module, call, module.text(arg), self.deadline).is_some()
-        {
-            return Ok(true);
-        }
+        let Some(function) = enclosing_function(call) else {
+            return Ok(false);
+        };
         if arg.kind() != "identifier"
             || !is_parameter(module, call, module.text(arg), self.deadline)
-            || enclosing_function(call)
-                .and_then(|f| field(f, "body"))
-                .is_none_or(|body| {
-                    mutation_or_shadow(module, body, module.text(arg), None, self.deadline)
-                })
+            || has_dynamic_scope(module, function, self.deadline)
+            || field(function, "body").is_none_or(|body| {
+                mutation_or_shadow(module, body, module.text(arg), None, self.deadline)
+            })
         {
             return Ok(false);
         }
@@ -1469,34 +1992,10 @@ impl<'a> Flow<'a> {
                     return Ok(false);
                 }
                 if let Some(allowlist) = method(module, test, "includes") {
-                    let list = if allowlist.kind() == "array" {
-                        Some(allowlist)
-                    } else if allowlist.kind() == "identifier" {
-                        let value =
-                            const_value(module, call, module.text(allowlist), false, self.deadline)
-                                .or_else(|| {
-                                    const_value(
-                                        module,
-                                        call,
-                                        module.text(allowlist),
-                                        true,
-                                        self.deadline,
-                                    )
-                                });
-                        value.filter(|&v| {
-                            v.kind() == "array"
-                                && used_only_as_test(
-                                    module,
-                                    module.text(allowlist),
-                                    allowlist,
-                                    self.deadline,
-                                )
-                        })
-                    } else {
-                        None
-                    };
+                    let list = literal_collection(module, allowlist, self.deadline);
                     return Ok(list.is_some_and(|list| {
                         list.kind() == "array"
+                            && children(list).next().is_some()
                             && children(list).all(|value| {
                                 self.deadline.check().is_ok()
                                     && specifier(module, value).is_some_and(token)
@@ -1508,12 +2007,12 @@ impl<'a> Flow<'a> {
                     return Ok(false);
                 };
                 // An anchored finite alternation with no flags or metacharacters
-                // in its members is equivalent to the literal command list.
+                // in its members is equivalent to a closed literal token allowlist.
                 Ok(module
                     .text(regex)
                     .strip_prefix("/^(?:")
                     .and_then(|s| s.strip_suffix(")$/"))
-                    .is_some_and(|s| s.split('|').all(token)))
+                    .is_some_and(|s| !s.is_empty() && s.split('|').all(token)))
             },
             self.deadline,
         )
@@ -1530,7 +2029,7 @@ impl<'a> Flow<'a> {
         let Some(callee) = callee else {
             return Ok(false);
         };
-        let at = if name == "sep"
+        let at = if matches!(name, "sep" | "relative" | "isAbsolute")
             && let Some(callback) = enclosing_function(at)
             && callback.kind() == "arrow_function"
             && enclosing_function(callback).is_some()
@@ -1554,6 +2053,44 @@ impl<'a> Flow<'a> {
                 target.binding(),
                 Binding::Builtin("path" | "node:path", member) if member == name
             )
+        }))
+    }
+
+    fn normalized_path_call(
+        &self,
+        path: &'a Path,
+        module: &'a Module,
+        expression: Node<'a>,
+    ) -> Result<Option<Node<'a>>> {
+        let awaited = expression.kind() == "await_expression";
+        let call = if awaited {
+            children(expression)
+                .next()
+                .map(unwrap_node)
+                .unwrap_or(expression)
+        } else {
+            expression
+        };
+        let Some(callee) = field(call, "function") else {
+            return Ok(None);
+        };
+        if !awaited && self.path_builtin(path, module, call, Some(callee), "resolve")? {
+            return Ok(Some(call));
+        }
+        if arguments(call).len() != 1 {
+            return Ok(None);
+        }
+        let resolved = self.resolve(path, module, call, callee)?.target()?;
+        Ok(resolved.and_then(|target| {
+            matches!(
+                (awaited, target.binding()),
+                (false, Binding::Builtin("fs" | "node:fs", "realpathSync"))
+                    | (
+                        true,
+                        Binding::Builtin("fs/promises" | "node:fs/promises", "realpath")
+                    )
+            )
+            .then_some(call)
         }))
     }
 
@@ -1643,6 +2180,76 @@ impl<'a> Flow<'a> {
             && self.path_builtin(path, module, base, field(base, "function"), "resolve")?)
     }
 
+    fn class_path_list(&self, module: &'a Module, roots: Node<'a>) -> Result<Option<Node<'a>>> {
+        if roots.kind() != "member_expression"
+            || field(roots, "object").is_none_or(|object| object.kind() != "this")
+        {
+            return Ok(None);
+        }
+        let Some(property) = field(roots, "property") else {
+            return Ok(None);
+        };
+        let name = module.text(property);
+        let Some(class) = std::iter::successors(roots.parent(), Node::parent)
+            .find(|node| node.kind() == "class_body")
+        else {
+            return Ok(None);
+        };
+        let mut declarations = children(class)
+            .filter(|node| field(*node, "name").is_some_and(|key| module.text(key) == name));
+        let Some(declaration) = declarations.next() else {
+            return Ok(None);
+        };
+        if declarations.next().is_some() || declaration.kind() != "public_field_definition" {
+            return Ok(None);
+        }
+        let mut cursor = declaration.walk();
+        let modifiers: BTreeSet<_> = declaration
+            .children(&mut cursor)
+            .map(|node| module.text(node))
+            .collect();
+        if !modifiers.contains("readonly")
+            || !(modifiers.contains("private") || property.kind() == "private_property_identifier")
+            || modifiers.contains("static")
+            || field(declaration, "decorator").is_some()
+        {
+            return Ok(None);
+        }
+        let mut stable = true;
+        super::super::sink_catalog::walk(&module.tree, |node| {
+            self.deadline.check()?;
+            if let Some(parent) = node.parent() {
+                if node.kind() == "this" && parent.kind() != "member_expression" {
+                    stable = false;
+                }
+                if node.kind() == "subscript_expression"
+                    && field(node, "index")
+                        .is_none_or(|index| specifier(module, index).is_none_or(|key| key == name))
+                {
+                    stable = false;
+                }
+                if node != property
+                    && matches!(
+                        node.kind(),
+                        "property_identifier" | "private_property_identifier"
+                    )
+                    && module.text(node) == name
+                    && parent != declaration
+                {
+                    stable &= parent.kind() == "member_expression"
+                        && field(parent, "object").is_some_and(|obj| obj.kind() == "this")
+                        && read_only_root_use(module, parent);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(if stable {
+            field(declaration, "value")
+        } else {
+            None
+        })
+    }
+
     fn trusted_path_list(
         &self,
         path: &'a Path,
@@ -1655,6 +2262,11 @@ impl<'a> Flow<'a> {
                 return Ok(false);
             };
             value
+        } else if roots.kind() == "member_expression" {
+            let Some(value) = self.class_path_list(module, roots)? else {
+                return Ok(false);
+            };
+            value
         } else {
             roots
         };
@@ -1663,13 +2275,7 @@ impl<'a> Flow<'a> {
             && let Some(object) = field(callee, "object")
             && module.text(object) == "Object"
             && field(callee, "property").is_some_and(|name| module.text(name) == "freeze")
-            && !mutation_or_shadow(
-                module,
-                module.tree.root_node(),
-                "Object",
-                None,
-                self.deadline,
-            )
+            && unshadowed_intrinsic(module, roots, "Object", self.deadline)
             && let [array] = arguments(roots).as_slice()
             && array.kind() == "array"
         {
@@ -1692,17 +2298,7 @@ impl<'a> Flow<'a> {
                                 .parent()
                                 .and_then(|declaration| declaration.parent())
                                 .is_none_or(|statement| statement.kind() != "export_statement")
-                            || parent.kind() == "for_in_statement"
-                                && field(parent, "right") == Some(node)
-                                && field(parent, "operator").is_some_and(|op| op.kind() == "of")
-                            || parent.kind() == "member_expression"
-                                && field(parent, "object") == Some(node)
-                                && field(parent, "property")
-                                    .is_some_and(|property| module.text(property) == "length")
-                                && !parent.parent().is_some_and(|use_site| {
-                                    field(use_site, "left") == Some(parent)
-                                        || use_site.kind() == "update_expression"
-                                })
+                            || read_only_root_use(module, node)
                     });
                 }
                 Ok(())
@@ -1713,13 +2309,13 @@ impl<'a> Flow<'a> {
         }
         if roots.kind() == "new_expression"
             && field(roots, "constructor").is_some_and(|ctor| module.text(ctor) == "Set")
-            && !mutation_or_shadow(module, module.tree.root_node(), "Set", None, self.deadline)
+            && unshadowed_intrinsic(module, roots, "Set", self.deadline)
             && let [array] = arguments(roots).as_slice()
         {
             roots = *array;
         }
         if roots.kind() != "array" {
-            return Ok(false);
+            return self.startup_roots(path, module, roots);
         }
         let mut saw_root = false;
         for root in children(roots) {
@@ -1729,6 +2325,91 @@ impl<'a> Flow<'a> {
             saw_root = true;
         }
         Ok(saw_root)
+    }
+
+    fn startup_roots(&self, path: &'a Path, module: &'a Module, roots: Node<'a>) -> Result<bool> {
+        if enclosing_function(roots).is_some() {
+            return Ok(false);
+        }
+        let awaited = roots.kind() == "await_expression";
+        let mapping = if awaited {
+            let Some(all) = children(roots).next() else {
+                return Ok(false);
+            };
+            let args = arguments(all);
+            let [mapping] = args.as_slice() else {
+                return Ok(false);
+            };
+            if method(module, all, "all").is_none_or(|object| module.text(object) != "Promise")
+                || !unshadowed_intrinsic(module, all, "Promise", self.deadline)
+            {
+                return Ok(false);
+            }
+            *mapping
+        } else {
+            roots
+        };
+        let Some(input) = method(module, mapping, "map") else {
+            return Ok(false);
+        };
+        let source = stable_const(module, input, self.deadline).unwrap_or(input);
+        if source != input {
+            let declaration = source.parent().and_then(|node| field(node, "name"));
+            let mut stable = true;
+            super::super::sink_catalog::walk(&module.tree, |node| {
+                self.deadline.check()?;
+                if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+                    && module.text(node) == module.text(input)
+                {
+                    stable &= node == input
+                        || Some(node) == declaration
+                            && node
+                                .parent()
+                                .and_then(|node| node.parent())
+                                .and_then(|node| node.parent())
+                                .is_none_or(|node| node.kind() != "export_statement");
+                }
+                Ok(())
+            })?;
+            if !stable {
+                return Ok(false);
+            }
+        }
+        let Some(argv) = method(module, source, "slice") else {
+            return Ok(false);
+        };
+        if argv.kind() != "member_expression"
+            || field(argv, "object").is_none_or(|node| module.text(node) != "process")
+            || field(argv, "property").is_none_or(|node| module.text(node) != "argv")
+            || !unshadowed_intrinsic(module, argv, "process", self.deadline)
+            || !matches!(arguments(source).as_slice(), [offset] if
+                offset.kind() == "number" && module.text(*offset).parse::<usize>().is_ok_and(|n| n >= 2))
+        {
+            return Ok(false);
+        }
+        let callbacks = arguments(mapping);
+        let [callback] = callbacks.as_slice() else {
+            return Ok(false);
+        };
+        let Some(argument) = js_parameter_nodes(*callback)
+            .next()
+            .and_then(simple_parameter)
+        else {
+            return Ok(false);
+        };
+        let Some(body) = field(*callback, "body") else {
+            return Ok(false);
+        };
+        let Some(normalizer) = self.normalized_path_call(path, module, body)? else {
+            return Ok(false);
+        };
+        Ok(callback.kind() == "arrow_function"
+            && (!async_function(*callback) || awaited)
+            && (body.kind() != "await_expression" || async_function(*callback))
+            && js_parameter_nodes(*callback).count() == 1
+            && argument.kind() == "identifier"
+            && matches!(arguments(normalizer).as_slice(), [value] if
+                value.kind() == "identifier" && module.text(*value) == module.text(argument)))
     }
 
     fn guard_target(
@@ -1791,6 +2472,35 @@ impl<'a> Flow<'a> {
             }
         }
         Some(bound)
+    }
+
+    fn normalize_alias_source(
+        &self,
+        path: &'a Path,
+        module: &'a Module,
+        expression: Node<'a>,
+    ) -> Result<Option<Node<'a>>> {
+        if !self.path_builtin(
+            path,
+            module,
+            expression,
+            field(expression, "function"),
+            "resolve",
+        )? {
+            return Ok(None);
+        }
+        let args = arguments(expression);
+        let [value] = args.as_slice() else {
+            return Ok(None);
+        };
+        if self.path_builtin(path, module, *value, field(*value, "function"), "normalize")? {
+            let args = arguments(*value);
+            return Ok(match args.as_slice() {
+                [original] => Some(*original),
+                _ => None,
+            });
+        }
+        Ok(Some(*value))
     }
 
     fn imported_path_guard(
@@ -1863,8 +2573,56 @@ impl<'a> Flow<'a> {
                 |result| result.kind() == "true",
             );
         }
+        if statements.len() > 12 {
+            return Ok(false);
+        }
+        let mut prefix = 0;
+        for statement in &statements[..statements.len() - 1] {
+            if statement.kind() != "if_statement"
+                || field(*statement, "alternative").is_some()
+                || !field(*statement, "consequence")
+                    .and_then(only_js_statement)
+                    .and_then(returned)
+                    .is_some_and(|value| value.kind() == "false")
+            {
+                break;
+            }
+            let Some(test) = field(*statement, "condition").map(unwrap_node) else {
+                return Ok(false);
+            };
+            let argument = field(test, "argument")
+                .filter(|_| field(test, "operator").is_some_and(|operator| operator.kind() == "!"));
+            let test = argument.map(unwrap_node).unwrap_or(test);
+            let simple = matches!(test.kind(), "identifier" | "true" | "false")
+                || (test.kind() == "binary_expression"
+                    && field(test, "operator")
+                        .is_some_and(|op| matches!(op.kind(), "===" | "!=="))
+                    && field(test, "left").zip(field(test, "right")).is_some_and(
+                        |(left, right)| {
+                            [left, right].into_iter().all(|node| {
+                                matches!(
+                                    node.kind(),
+                                    "identifier" | "string" | "number" | "true" | "false" | "null"
+                                )
+                            })
+                        },
+                    ));
+            if !simple
+                && !(self.path_builtin(
+                    target_path,
+                    target_module,
+                    test,
+                    field(test, "function"),
+                    "isAbsolute",
+                )? && matches!(arguments(test).as_slice(), [arg] if is_path(*arg)))
+            {
+                return Ok(false);
+            }
+            prefix += 1;
+        }
+        let statements = &statements[prefix..];
         let result = guard_expression(target_module, result, self.deadline);
-        match statements.as_slice() {
+        match statements {
             [_] => self.membership_predicate(
                 target_path,
                 target_module,
@@ -1889,6 +2647,23 @@ impl<'a> Flow<'a> {
                 )? {
                     return Ok(true);
                 }
+                if let Some(alias) = (children(*declaration).count() == 1)
+                    .then(|| children(*declaration).next())
+                    .flatten()
+                    .and_then(|node| field(node, "value"))
+                    && let Some(original) =
+                        self.normalize_alias_source(target_path, target_module, alias)?
+                    && is_path(original)
+                {
+                    return self.membership_predicate(
+                        target_path,
+                        target_module,
+                        result,
+                        &|node| captured_const(target_module, node, self.deadline) == Some(alias),
+                        &trusted,
+                        &trusted_list,
+                    );
+                }
                 let mut declarations = children(*declaration);
                 if let (Some(alias), None) = (declarations.next(), declarations.next())
                     && field(alias, "value") == Some(result)
@@ -1903,6 +2678,63 @@ impl<'a> Flow<'a> {
                     );
                 }
                 Ok(false)
+            }
+            [declaration, attempt, _]
+                if declaration.kind() == "lexical_declaration"
+                    && declaration
+                        .child(0)
+                        .is_some_and(|node| node.kind() == "let")
+                    && attempt.kind() == "try_statement"
+                    && field(*attempt, "finalizer").is_none()
+                    && field(*attempt, "handler")
+                        .and_then(|handler| field(handler, "body"))
+                        .and_then(only_js_statement)
+                        .and_then(returned)
+                        .is_some_and(|result| result.kind() == "false") =>
+            {
+                let mut bindings = children(*declaration);
+                let Some(binding) = bindings.next().filter(|_| bindings.next().is_none()) else {
+                    return Ok(false);
+                };
+                let Some(name) = field(binding, "name").filter(|name| {
+                    name.kind() == "identifier" && field(binding, "value").is_none()
+                }) else {
+                    return Ok(false);
+                };
+                let Some(assignment) = field(*attempt, "body")
+                    .and_then(only_js_statement)
+                    .filter(|node| node.kind() == "expression_statement")
+                    .and_then(|node| children(node).next())
+                    .filter(|node| node.kind() == "assignment_expression")
+                else {
+                    return Ok(false);
+                };
+                let Some((left, right)) = field(assignment, "left").zip(field(assignment, "right"))
+                else {
+                    return Ok(false);
+                };
+                let name = target_module.text(name);
+                if left.kind() != "identifier"
+                    || target_module.text(left) != name
+                    || children(body).any(|node| {
+                        node != *declaration
+                            && node != *attempt
+                            && mutation_or_shadow(target_module, node, name, None, self.deadline)
+                    })
+                    || !self
+                        .normalize_alias_source(target_path, target_module, right)?
+                        .is_some_and(is_path)
+                {
+                    return Ok(false);
+                }
+                self.membership_predicate(
+                    target_path,
+                    target_module,
+                    result,
+                    &|node| node.kind() == "identifier" && target_module.text(node) == name,
+                    &trusted,
+                    &trusted_list,
+                )
             }
             _ => Ok(false),
         }
@@ -1932,23 +2764,40 @@ impl<'a> Flow<'a> {
             })
             && !async_function(*callback)
             && let Some(body) = field(*callback, "body")
-            && let Some(predicate) = if body.kind() == "statement_block" {
-                let mut statements = children(body);
-                match (statements.next(), statements.next()) {
-                    (Some(statement), None) => returned(statement),
+            && binding.kind() == "identifier"
+            && !mutation_or_shadow(module, body, module.text(binding), None, self.deadline)
+            && trusted_list(roots)?
+        {
+            let element = |node: Node<'a>| {
+                Ok(node.kind() == "identifier" && module.text(node) == module.text(binding))
+            };
+            let predicate = if body.kind() == "statement_block" {
+                let mut statements =
+                    children(body).filter(|statement| statement.kind() != "comment");
+                match (statements.next(), statements.next(), statements.next()) {
+                    (Some(statement), None, None) => returned(statement),
+                    (Some(declaration), Some(statement), None)
+                        if const_js_statement(declaration) =>
+                    {
+                        return if let Some(test) = returned(statement) {
+                            self.imported_relative_guard(
+                                path,
+                                module,
+                                declaration,
+                                unwrap_node(test),
+                                is_path,
+                                &element,
+                            )
+                        } else {
+                            Ok(false)
+                        };
+                    }
                     _ => None,
                 }
             } else {
                 Some(body)
-            }
-            && binding.kind() == "identifier"
-            && !mutation_or_shadow(module, predicate, module.text(binding), None, self.deadline)
-        {
-            let trusted_list = trusted_list(roots)?;
-            if trusted_list {
-                let element = |node: Node<'a>| {
-                    Ok(node.kind() == "identifier" && module.text(node) == module.text(binding))
-                };
+            };
+            if let Some(predicate) = predicate {
                 return self.path_predicate(
                     path,
                     module,
@@ -2042,23 +2891,31 @@ impl<'a> Flow<'a> {
                     && self.normalized_from_parameter(path, module, body, b, params, fuel - 1)?,
             );
         }
-        if arguments(expression)
-            .iter()
-            .any(|arg| arg.kind() != "identifier" && specifier(module, *arg).is_none())
-        {
+        let Some(call) = self.normalized_path_call(path, module, expression)? else {
             return Ok(false);
+        };
+        let mut related = false;
+        for arg in arguments(call) {
+            let value = stable_const(module, arg, self.deadline).unwrap_or(arg);
+            let normalized_arg;
+            let original =
+                if self.path_builtin(path, module, value, field(value, "function"), "normalize")? {
+                    normalized_arg = arguments(value);
+                    let [original] = normalized_arg.as_slice() else {
+                        return Ok(false);
+                    };
+                    *original
+                } else {
+                    arg
+                };
+            if original.kind() != "identifier" && specifier(module, original).is_none() {
+                return Ok(false);
+            }
+            related |= original.kind() == "identifier"
+                && params.contains_key(module.text(original))
+                && !mutation_or_shadow(module, body, module.text(original), None, self.deadline);
         }
-        Ok(self.path_builtin(
-            path,
-            module,
-            expression,
-            field(expression, "function"),
-            "resolve",
-        )? && arguments(expression).iter().any(|arg| {
-            arg.kind() == "identifier"
-                && params.contains_key(module.text(*arg))
-                && !mutation_or_shadow(module, body, module.text(*arg), None, self.deadline)
-        }))
+        Ok(related)
     }
 
     fn sanitizer_prelude(
@@ -2134,6 +2991,24 @@ impl<'a> Flow<'a> {
             return self.sanitizer_return(target_path, target_module, body, remaining);
         }
         let statements: Vec<_> = children(body).take(13).collect();
+        if statements.len() > 12 {
+            return Ok(false);
+        }
+        let statements = if let [attempt] = statements.as_slice()
+            && attempt.kind() == "try_statement"
+            && field(*attempt, "finalizer").is_none()
+            && field(*attempt, "handler")
+                .and_then(|handler| field(handler, "body"))
+                .and_then(only_js_statement)
+                .is_some_and(|statement| statement.kind() == "throw_statement")
+        {
+            let Some(attempt_body) = field(*attempt, "body") else {
+                return Ok(false);
+            };
+            children(attempt_body).take(13).collect::<Vec<_>>()
+        } else {
+            statements
+        };
         if statements.len() > 12 {
             return Ok(false);
         }
@@ -2465,26 +3340,49 @@ impl<'a> Flow<'a> {
         else {
             return Ok(false);
         };
-        let resolved_args = arguments(resolved);
-        if resolved_args.is_empty()
-            || !self.path_builtin(
-                path,
-                module,
-                resolved,
-                field(resolved, "function"),
-                "resolve",
-            )?
-        {
-            return Ok(false);
+        let resolved = unwrap_node(resolved);
+        let normalizer = self.normalized_path_call(path, module, resolved)?;
+        if normalizer.is_none() {
+            let Some((a, b)) = field(resolved, "consequence")
+                .zip(field(resolved, "alternative"))
+                .filter(|_| resolved.kind() == "ternary_expression")
+            else {
+                return Ok(false);
+            };
+            if self
+                .normalized_path_call(path, module, unwrap_node(a))?
+                .is_none()
+                || self
+                    .normalized_path_call(path, module, unwrap_node(b))?
+                    .is_none()
+            {
+                return Ok(false);
+            }
         }
         if preceding_guard(
             module,
             call,
-            |test| self.imported_path_guard(path, module, test, resolved),
+            |test| {
+                if self.imported_path_guard(path, module, test, resolved)? {
+                    return Ok(true);
+                }
+                self.membership_predicate(
+                    path,
+                    module,
+                    test,
+                    &|reference| captured_const(module, reference, self.deadline) == Some(resolved),
+                    &|base| self.trusted_path_base(path, module, base),
+                    &|roots| self.trusted_path_list(path, module, roots),
+                )
+            },
             self.deadline,
         )? {
             return Ok(true);
         }
+        let Some(normalizer) = normalizer else {
+            return Ok(false);
+        };
+        let resolved_args = arguments(normalizer);
         let [base, _] = resolved_args.as_slice() else {
             return Ok(false);
         };

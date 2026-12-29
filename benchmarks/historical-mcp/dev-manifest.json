@@ -215,6 +215,271 @@
           }
         ]
       }
+    },
+    {
+      "cve": "CVE-2025-54073",
+      "advisory": "https://github.com/advisories/GHSA-vf9j-h32g-2764",
+      "repo": "sammcj/mcp-package-docs",
+      "cwe": "CWE-77",
+      "scopes": {
+        "subpackage": ".",
+        "full": "."
+      },
+      "pre": {
+        "sha": "8e9bd31f77cf731a15383577326ae777f52bf425",
+        "locations": [
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 339
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 359
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 414
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 470
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 584
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 763
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 1596
+          }
+        ]
+      },
+      "post": {
+        "sha": "cb4ad49615275379fd6f2f1cf1ec4731eec56eb9",
+        "locations": [
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 54
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 62
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 69
+          },
+          {
+            "file": "src/package-docs-server.ts",
+            "line": 622
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-59834",
+      "advisory": "https://github.com/advisories/GHSA-54j7-grvr-9xwg",
+      "repo": "srmorete/adb-mcp",
+      "cwe": "CWE-77",
+      "scopes": {
+        "subpackage": ".",
+        "full": "."
+      },
+      "pre": {
+        "sha": "d7e6cf007a590be44a6d812c55314d2876595644",
+        "locations": [
+          {
+            "file": "src/index.ts",
+            "line": 185
+          },
+          {
+            "file": "src/index.ts",
+            "line": 284
+          },
+          {
+            "file": "src/index.ts",
+            "line": 311
+          },
+          {
+            "file": "src/index.ts",
+            "line": 342
+          },
+          {
+            "file": "src/index.ts",
+            "line": 361
+          },
+          {
+            "file": "src/index.ts",
+            "line": 365
+          },
+          {
+            "file": "src/index.ts",
+            "line": 368
+          },
+          {
+            "file": "src/index.ts",
+            "line": 414
+          },
+          {
+            "file": "src/index.ts",
+            "line": 431
+          },
+          {
+            "file": "src/index.ts",
+            "line": 460
+          },
+          {
+            "file": "src/index.ts",
+            "line": 478
+          },
+          {
+            "file": "src/index.ts",
+            "line": 532
+          },
+          {
+            "file": "src/index.ts",
+            "line": 567
+          },
+          {
+            "file": "src/index.ts",
+            "line": 571
+          },
+          {
+            "file": "src/index.ts",
+            "line": 574
+          },
+          {
+            "file": "src/index.ts",
+            "line": 622
+          },
+          {
+            "file": "src/index.ts",
+            "line": 642
+          },
+          {
+            "file": "src/index.ts",
+            "line": 658
+          }
+        ]
+      },
+      "post": {
+        "sha": "041729c0b25432df3199ff71b3163a307cf4c28c",
+        "locations": [
+          {
+            "file": "src/index.ts",
+            "line": 67
+          },
+          {
+            "file": "src/index.ts",
+            "line": 415
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-67534",
+      "advisory": "https://github.com/advisories/GHSA-h8wf-g76c-wjwg",
+      "repo": "agentfront/frontmcp",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "libs/cli",
+        "full": "."
+      },
+      "pre": {
+        "sha": "744897ad0333e5fa5e449d5b8b7abe4f00470e08",
+        "locations": [
+          {
+            "file": "libs/cli/src/commands/package/install.ts",
+            "line": 179
+          }
+        ]
+      },
+      "post": {
+        "sha": "209cddd19a8d4db0777f725b527818da7df6f67f",
+        "locations": [
+          {
+            "file": "libs/cli/src/commands/package/install.ts",
+            "line": 213
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-77271",
+      "advisory": "https://github.com/advisories/GHSA-6vmq-24h2-pj7j",
+      "repo": "sooperset/mcp-atlassian",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/mcp_atlassian",
+        "full": "."
+      },
+      "pre": {
+        "sha": "4067d1db4097755cc6add87f95fe3f0746c98c0b",
+        "locations": [
+          {
+            "file": "src/mcp_atlassian/confluence/attachments.py",
+            "line": 638
+          },
+          {
+            "file": "src/mcp_atlassian/jira/attachments.py",
+            "line": 55
+          },
+          {
+            "file": "src/mcp_atlassian/jira/attachments.py",
+            "line": 386
+          }
+        ]
+      },
+      "post": {
+        "sha": "b041733473f95119dd539542a43c280737a8e460",
+        "locations": [
+          {
+            "file": "src/mcp_atlassian/confluence/attachments.py",
+            "line": 639
+          },
+          {
+            "file": "src/mcp_atlassian/jira/attachments.py",
+            "line": 66
+          },
+          {
+            "file": "src/mcp_atlassian/jira/attachments.py",
+            "line": 398
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-40576",
+      "advisory": "https://github.com/advisories/GHSA-j98m-w3xp-9f56",
+      "repo": "haris-musa/excel-mcp-server",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/excel_mcp",
+        "full": "."
+      },
+      "pre": {
+        "sha": "de4dc75f6ba629ccd2e097f5963235846be622e6",
+        "locations": [
+          {
+            "file": "src/excel_mcp/server.py",
+            "line": 94
+          }
+        ]
+      },
+      "post": {
+        "sha": "f51340ecd5778952405044b203d3a2d4c8a46833",
+        "locations": [
+          {
+            "file": "src/excel_mcp/server.py",
+            "line": 108
+          }
+        ]
+      }
     }
-  ]
+  ],
+  "experiment": "EXP-v019-DEV2-04"
 }

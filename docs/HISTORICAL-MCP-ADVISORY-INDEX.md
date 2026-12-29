@@ -44,3 +44,7 @@ check and an open.
 - **Path containment (CWE-22).** Use a trusted explicit base and reject paths
   outside it. When filesystem state can change concurrently, enforce
   containment at the I/O operation with platform-appropriate primitives.
+
+Dev-2 combines seven Dev-1 cases and five former Holdout-1 cases. The pinned
+revision pairs and source locators are stored in the Dev-2 manifest. Holdout-2
+remains a separate split.

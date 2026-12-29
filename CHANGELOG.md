@@ -4,6 +4,13 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.19.0]
+
+### Changed
+
+- Raised static scanning budgets and shared parsed modules across findings.
+- Expanded JavaScript, TypeScript, and Python command and file I/O evidence.
+
 ## [0.18.0]
 
 ### Added

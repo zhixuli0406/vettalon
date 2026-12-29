@@ -39,6 +39,16 @@ const SKIP_DIR_NAMES: &[&str] = &[
     ".tox",
     ".gradle",
     ".terraform",
+    ".turbo",
+    ".nx",
+    ".cache",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".docusaurus",
+    "storybook-static",
+    ".pnpm-store",
+    ".ruff_cache",
+    ".nox",
 ];
 
 /// Files the operating system drops into folders (Finder, Explorer). Never
@@ -132,6 +142,8 @@ impl RootIgnoredDirs {
     pub(super) fn reads_dir(&self, root: &Path, rel: &str) -> bool {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         !SKIP_DIR_NAMES.contains(&name)
+            && !(matches!(name, "cache" | "unplugged" | "releases")
+                && rel.rsplit('/').nth(1) == Some(".yarn"))
             && !root.join(rel).join(".git").is_dir()
             && !self.matches(rel)
     }

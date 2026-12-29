@@ -512,6 +512,7 @@ fn clean_room() {
 }
 
 fn assert_clean_room(root: &Path) {
+    let mut contract_failures = Vec::new();
     for group in ["tuning", "holdout"] {
         let dir = root.join(group);
         let data = std::fs::read(dir.join("ground-truth.json")).unwrap();
@@ -589,19 +590,19 @@ fn assert_clean_room(root: &Path) {
             percent(tp, tp + fn_),
             percent(preserved, positives)
         );
-        assert_eq!(inconclusive, 0, "{group}: {mismatches:?}");
-        assert!(incomplete.is_empty(), "{group}: {incomplete:?}");
         assert_eq!(labels.len(), 8);
         assert!(labels.values().all(|&n| n == 3));
         if group == "holdout" {
             assert_eq!(cwes.into_iter().collect::<Vec<_>>(), [22, 77, 78]);
         }
-        assert_eq!(
-            (tp, fp, fn_, tn, preserved, positives, missing),
-            (12, 0, 0, 12, 12, 12, 0),
-            "{group}: {mismatches:?}"
-        );
+        if inconclusive != 0
+            || !incomplete.is_empty()
+            || (tp, fp, fn_, tn, preserved, positives, missing) != (12, 0, 0, 12, 12, 12, 0)
+        {
+            contract_failures.push(format!("{group}: {mismatches:?}"));
+        }
     }
+    assert!(contract_failures.is_empty(), "{contract_failures:?}");
 }
 
 use super::Classification as Class;
@@ -866,7 +867,7 @@ fn forwarded_literals_and_path_guards_require_stable_lexical_bindings() {
 #[test]
 fn symbol_resolution_handles_explicit_exports_conflicts_and_final_cjs_binding() {
     let entry = "import {show} from './hub.js';\nshow(input);";
-    let safe = "import { spawn as run } from 'node:child_process'; export const show = (value) => run('preview', [], {shell: false});";
+    let safe = "import { spawn as run } from 'node:child_process'; export const show = (value) => run('git', [], {shell: false});";
     let dynamic = "import { exec as run } from 'node:child_process'; export const show = (value) => run(value);";
     let cases = [
         ("export * from './a.js'; export * from './b.js';", None),
@@ -907,7 +908,7 @@ fn symbol_resolution_handles_explicit_exports_conflicts_and_final_cjs_binding() 
     let entry = "const {show} = require('./hub.cjs');\nshow(input);";
     let hub = "const {exec, spawn} = require('node:child_process');
                exports.show = value => exec(value);
-               module.exports = {show: value => spawn('preview', [])};
+               module.exports = {show: value => spawn('git', [])};
                exports.show = value => exec(value);";
     assert!(matches!(
         source_case(&[("entry.cjs", entry), ("hub.cjs", hub)], 2, 78),
@@ -941,7 +942,7 @@ fn symbol_resolution_handles_explicit_exports_conflicts_and_final_cjs_binding() 
 fn cross_file_exports_follow_only_proven_final_bindings() {
     let entry = "import {show} from './hub.js';\nshow(input);";
     let hub = "import {exec, spawn} from 'node:child_process';
-               export let show = value => spawn('preview', []);
+               export let show = value => spawn('git', []);
                show = value => exec(value);";
     assert!(matches!(
         source_case(&[("entry.js", entry), ("hub.js", hub)], 2, 78),
@@ -953,18 +954,18 @@ fn cross_file_exports_follow_only_proven_final_bindings() {
 
     let entry = "const {show} = require('./hub.cjs');\nshow(input);";
     let hub = "const {exec, spawn} = require('node:child_process');
-               exports.show = value => spawn('preview', []);
-               module.exports = {show: value => spawn('inventory', [])};
+               exports.show = value => spawn('git', []);
+               module.exports = {show: value => spawn('git', [])};
                exports.show = value => exec(value);
                module.exports = exports;";
     for (final_write, expected) in [
         ("", Class::CorroboratedSinkFlow),
         (
-            "exports.show = value => spawn('preview', []);",
+            "exports.show = value => spawn('git', []);",
             Class::GuardedOrBenignCandidate,
         ),
         (
-            "module.exports.show = value => spawn('preview', []);",
+            "module.exports.show = value => spawn('git', []);",
             Class::GuardedOrBenignCandidate,
         ),
         ("exports[key] = replacement;", Class::Inconclusive),
@@ -973,11 +974,11 @@ fn cross_file_exports_follow_only_proven_final_bindings() {
             Class::Inconclusive,
         ),
         (
-            "if (preview) exports.show = value => spawn('preview', []);",
+            "if (preview) exports.show = value => spawn('git', []);",
             Class::Inconclusive,
         ),
         (
-            "const alias = exports; alias.show = value => spawn('preview', []);",
+            "const alias = exports; alias.show = value => spawn('git', []);",
             Class::Inconclusive,
         ),
     ] {
@@ -991,11 +992,19 @@ fn cross_file_exports_follow_only_proven_final_bindings() {
 }
 
 #[test]
-fn switch_mapping_rejects_later_mutation_and_unmapped_arms() {
+fn only_a_total_switch_assignment_produces_a_constant_command() {
     for (mapping, expected) in [
         (
             "case 'list': cmd = 'list-notes'; break; default: throw Error();",
             Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "case 'list': cmd += 'list-notes'; break; default: throw Error();",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "case 'list': cmd = 'list-notes'; break; default: break;",
+            Class::CorroboratedSinkFlow,
         ),
         (
             "case 'list': cmd = input; break; default: throw Error();",
@@ -1007,6 +1016,18 @@ fn switch_mapping_rejects_later_mutation_and_unmapped_arms() {
         ),
         (
             "case 'list': cmd = 'list-notes'; break; default: throw Error(); } cmd = input; switch(input) { default: break;",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "case 'list': cmd = 'ok;id'; break; default: throw Error();",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "case 'list': cmd = 'ok\\nid'; break; default: throw Error();",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "case 'list': cmd = 'ok\x07id'; break; default: throw Error();",
             Class::CorroboratedSinkFlow,
         ),
     ] {
@@ -1022,49 +1043,73 @@ fn switch_mapping_rejects_later_mutation_and_unmapped_arms() {
 }
 
 #[test]
-fn cumulative_budget_charges_rereads_and_failed_decoding_at_sixteen_mib() {
+fn cumulative_budget_charges_unique_paths_and_failed_decoding() {
     let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        AstSliceLimits::default().max_total_bytes_per_scan,
+        64 * 1024 * 1024
+    );
+    let source = "import {exec, execFile} from 'node:child_process';\nexec(user);\nexecFile('git', [user]);\n";
+    let invalid = [0xff, b'\n'];
     let limits = AstSliceLimits {
-        max_slice: Duration::from_secs(10),
-        max_scan: Duration::from_secs(45),
+        max_total_bytes_per_scan: source.len() + invalid.len(),
         ..Default::default()
     };
-    assert_eq!(limits.max_total_bytes_per_scan, 16 * 1024 * 1024);
-    let bytes = vec![b' '; limits.max_file_bytes];
-    std::fs::write(dir.path().join("a.js"), &bytes).unwrap();
-    let mut bad = bytes.clone();
-    bad[0] = 0xff;
-    std::fs::write(dir.path().join("b.js"), bad).unwrap();
+    std::fs::write(dir.path().join("a.js"), source).unwrap();
+    std::fs::write(dir.path().join("b.js"), invalid).unwrap();
     std::fs::write(dir.path().join("z.js"), " ").unwrap();
-    let mut findings: Vec<_> = (1..=30).map(|n| fixture("a.js", n, 78)).collect();
-    let failed = fixture("b.js", 1, 78);
-    findings.push(failed.clone());
-    for (last, delta) in [
-        (limits.max_file_bytes - 1, -1),
-        (limits.max_file_bytes, 0),
-        (limits.max_file_bytes, 1),
-    ] {
-        std::fs::write(dir.path().join("c.js"), &bytes[..last]).unwrap();
-        let mut current = findings.clone();
-        current.push(fixture("c.js", 1, 78));
-        if delta > 0 {
-            current.push(fixture("z.js", 1, 78));
-        }
-        let report = analyze(dir.path(), &current, limits);
-        assert_eq!(report.summary.total_units, current.len());
-        assert_eq!(report.summary.evaluated, 31);
-        assert_eq!(
-            report.by_finding[&failed.id].outcome,
+    let entries = [
+        (
+            fixture("a.js", 2, 78),
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                chain: Vec::new(),
+            },
+        ),
+        (
+            fixture("./a.js", 3, 78),
+            Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                chain: Vec::new(),
+            },
+        ),
+        (
+            fixture("b.js", 1, 78),
             Outcome::Incomplete {
-                reason: IncompleteReason::EncodingError
-            }
-        );
-        assert_eq!(report.summary.incomplete, if delta > 0 { 2 } else { 1 });
-        if delta > 0 {
-            assert_eq!(
-                report.summary.incomplete_reasons[&IncompleteReason::ScanBudgetExhausted],
-                1
-            );
+                reason: IncompleteReason::EncodingError,
+            },
+        ),
+        (
+            fixture("b.js", 2, 78),
+            Outcome::Incomplete {
+                reason: IncompleteReason::EncodingError,
+            },
+        ),
+        (
+            fixture("z.js", 1, 78),
+            Outcome::Incomplete {
+                reason: IncompleteReason::ScanBudgetExhausted,
+            },
+        ),
+    ];
+    let findings = entries
+        .iter()
+        .map(|(finding, _)| finding.clone())
+        .collect::<Vec<_>>();
+    let report = analyze(dir.path(), &findings, limits);
+    assert_eq!(report.summary.total_units, 5);
+    assert_eq!(report.summary.evaluated, 2);
+    for (finding, expected) in entries {
+        let result = &report.by_finding[&finding.id].outcome;
+        match (result, expected) {
+            (
+                Outcome::Evaluated { classification, .. },
+                Outcome::Evaluated {
+                    classification: expected,
+                    ..
+                },
+            ) => assert_eq!(*classification, expected),
+            (_, expected) => assert_eq!(*result, expected),
         }
     }
 }
@@ -1337,6 +1382,42 @@ fn python_guards_and_wrapper_bindings() {
         4,
         78,
     );
+    for (command, expected) in [
+        (
+            "subprocess.run(['/bin/sh', '-c', 'echo ' + shlex.quote(label)], shell=True)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['/bin/sh', '-c', 'echo ' + label], shell=False)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "subprocess.run(['/bin/sh', '-c', 'echo ' + shlex.quote(label)], shell=False, env={'PATH': label})",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['/bin/sh', '-c', 'echo ' + shlex.quote(label)], shell=False, cwd=label)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['/bin/sh', '-c', 'echo ' + shlex.quote(label)], shell=False, input=label)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['/bin/sh', '-c', 'echo ' + shlex.quote(label)], shell=False, unsupported=True)",
+            Class::Inconclusive,
+        ),
+    ] {
+        let code = format!("import shlex\nimport subprocess\ndef display(label):\n    {command}\n");
+        let outcome = source_case(&[("entry.py", &code)], 4, 78);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{code}: {outcome:?}"
+        );
+    }
     let helper = "import subprocess\ndef display(label='card'):\n    return subprocess.run(label, shell=True)\n";
     safe(
         &[
@@ -1572,9 +1653,9 @@ fn python_global_mutations_invalidate_module_bindings() {
         Class::Inconclusive,
     );
     check(
-        "import os\nCMD = 'echo ok'\ndef other(user_cmd):\n    CMD = user_cmd\n    return CMD\ndef run():\n    os.system(CMD)\n",
-        7,
-        78,
+        "FILE = 'notes.txt'\ndef other(user_file):\n    FILE = user_file\n    return FILE\ndef run():\n    open(FILE)\n",
+        6,
+        22,
         Class::GuardedOrBenignCandidate,
     );
     check(
@@ -1680,24 +1761,27 @@ fn python_decorators_and_lexical_captures() {
             }
         ));
     }
-    for (code, line, expected) in [
+    for (code, line, cwe, expected) in [
         (
-            "import os\ndef outer(command):\n    def inner(command):\n        os.system(command)\n    inner('status')\n",
-            5,
+            "def outer(path):\n    def inner(path):\n        open(path)\n    inner('notes.txt')\n",
+            4,
+            22,
             Class::GuardedOrBenignCandidate,
         ),
         (
             "import os\ndef outer(command):\n    def inner():\n        os.system(command)\n    return 'marker'\nouter('status')\n",
             6,
+            78,
             Class::Inconclusive,
         ),
         (
             "import os\ndef outer(command):\n    def inner():\n        os.system(unknown)\n    return inner\n",
             4,
+            78,
             Class::Inconclusive,
         ),
     ] {
-        assert!(matches!(source_case(&[("entry.py", code)], line, 78),
+        assert!(matches!(source_case(&[("entry.py", code)], line, cwe),
             Outcome::Evaluated { classification, .. } if classification == expected));
     }
 }
@@ -1711,7 +1795,7 @@ fn python_containers_distinguish_shell_input_from_data_arguments() {
         ),
         (
             "sp.run(['git', value], stdin=None, stdout=None)",
-            Class::Inconclusive,
+            Class::GuardedOrBenignCandidate,
         ),
         ("sp.run((value, 'status'))", Class::CorroboratedSinkFlow),
         (
@@ -2323,4 +2407,1681 @@ fn zero_python_file_budget_precedes_reading_or_decoding_the_entry() {
             reason: IncompleteReason::FileLimitExceeded
         }
     );
+}
+
+#[test]
+fn zero_js_file_budget_precedes_reading_or_decoding_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("entry.js"), [0xff_u8]).unwrap();
+    assert_eq!(
+        outcome(
+            dir.path(),
+            "entry.js",
+            AstSliceLimits {
+                max_files_per_slice: 0,
+                ..AstSliceLimits::default()
+            }
+        ),
+        Outcome::Incomplete {
+            reason: IncompleteReason::FileLimitExceeded
+        }
+    );
+}
+
+#[test]
+fn js_non_shell_apis_keep_interpreters_dynamic_binaries_and_unsafe_options_unproven() {
+    for (statement, expected) in [
+        ("execFile('git', [value])", Class::GuardedOrBenignCandidate),
+        (
+            "execFileSync('/usr/bin/git', [value])",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "spawn('git', [value], {shell: false})",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "const args = [value]; spawnSync('git', args)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "execFile('bash', ['-c', value])",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "execFile('node', ['-e', value])",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "execFile('C:/Tools/NODE.EXE', [value])",
+            Class::CorroboratedSinkFlow,
+        ),
+        ("execFile(value, [])", Class::CorroboratedSinkFlow),
+        (
+            "const args = ['status']; args.push(value); spawn('git', args)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("spawn('nohup', [value])", Class::CorroboratedSinkFlow),
+        ("spawn('npx', [value])", Class::CorroboratedSinkFlow),
+        ("spawn('osascript', [value])", Class::CorroboratedSinkFlow),
+        (
+            "spawn('git', [value], {shell: true})",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "spawn('git', [value], {windowsVerbatimArguments: true})",
+            Class::Inconclusive,
+        ),
+        ("spawn('git', [value], {...options})", Class::Inconclusive),
+        ("spawn('git', value)", Class::CorroboratedSinkFlow),
+        ("spawn('git')", Class::Inconclusive),
+    ] {
+        let code = format!(
+            "import {{execFile, execFileSync, spawn, spawnSync}} from 'node:child_process';\nfunction run(value, options) {{ {statement}; }}"
+        );
+        let result = source_case(&[("entry.ts", &code)], 2, 78);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{statement}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_non_shell_sequence_tracking_rejects_interpreters_and_tainted_context() {
+    for (body, line, expected) in [
+        (
+            "subprocess.run(['git', user])",
+            3,
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "subprocess.Popen(('git', user), shell=False, cwd='/tmp', env={'LANG': 'C'})",
+            3,
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "subprocess.run(['sh', '-c', user])",
+            3,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "subprocess.run(['/usr/bin/PYTHON3.12', '-c', user])",
+            3,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "subprocess.run(user, shell=True)",
+            3,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "subprocess.run(['git', user], cwd=user)",
+            3,
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['git', user], env={'PATH': user})",
+            3,
+            Class::Inconclusive,
+        ),
+        (
+            "args = ['git']\n    args.append(user)\n    subprocess.run(args, shell=True)",
+            5,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "args = []\n    args.extend(['git', user])\n    subprocess.run(args)",
+            5,
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "args = ['git']\n    args.extend(user)\n    subprocess.run(args, shell=True)",
+            5,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "args = ['git']\n    if flag: args[0] = user\n    subprocess.run(args)",
+            5,
+            Class::Inconclusive,
+        ),
+    ] {
+        let code = format!("import subprocess\ndef run(user, flag):\n    {body}\n");
+        let result = source_case(&[("entry.py", &code)], line, 78);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_launcher_requires_dominating_protocol_allowlist_of_the_same_input() {
+    for (body, expected) in [
+        (
+            "const p = new URL(input); if (!(p.protocol === 'http:' || p.protocol === 'https:')) throw Error(); open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); if (p.protocol !== 'https:' && p.protocol !== 'http:') return; open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); if (['http:', 'https:'].includes(p.protocol)) { open(input); }",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); const safe = new Set(['http:', 'https:']); if (!safe.has(p.protocol)) throw Error(); open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); const safe = new Set(['https:']); safe.add(other); if (!safe.has(p.protocol)) return; open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        ("open(input);", Class::CorroboratedSinkFlow),
+        (
+            "const p = new URL(other); if (p.protocol !== 'https:') return; open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); if (p.protocol !== 'https:') return; input = other; open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); if (p.protocol !== 'https:') log(p); open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const p = new URL(input); if (p.protocol !== 'https:' && p.protocol !== 'file:') return; open(input);",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let code = format!("import open from 'open';\nfunction run(input, other) {{ {body} }}");
+        let result = source_case(&[("entry.js", &code)], 2, 78);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_dynamic_import_inventory_follows_reachable_functions_and_module_initialization() {
+    for (prefix, invoke, expected) in [
+        ("function unused(name) { import(name); }", "", None),
+        ("const unused = name => require(name);", "", None),
+        (
+            "function used(name) { require(name); }",
+            "used(input);",
+            Some(IncompleteReason::DynamicImportUnresolved),
+        ),
+        (
+            "function second(name) { import(name); }\nconst first = name => second(name);",
+            "first(input);",
+            Some(IncompleteReason::DynamicImportUnresolved),
+        ),
+        (
+            "import(dynamicName);",
+            "",
+            Some(IncompleteReason::DynamicImportUnresolved),
+        ),
+    ] {
+        let code = format!(
+            "import {{exec}} from 'node:child_process';\n{prefix}\nfunction entry(input) {{ {invoke} exec(input); }}"
+        );
+        let result = source_case(&[("entry.ts", &code)], code.lines().count() as u32, 78);
+        match expected {
+            Some(reason) => assert_eq!(result, Outcome::Incomplete { reason }),
+            None => assert!(
+                matches!(
+                    result,
+                    Outcome::Evaluated {
+                        classification: Class::CorroboratedSinkFlow,
+                        ..
+                    }
+                ),
+                "{prefix}: {result:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn js_promisify_aliases_use_builtin_provenance_across_modules() {
+    for helper in [
+        "import {exec} from 'node:child_process'; import {promisify as wrap} from 'util'; export const launch = wrap(exec);",
+        "import * as cp from 'node:child_process'; import * as util from 'node:util'; export const launch = util.promisify(cp.exec);",
+    ] {
+        let result = source_case(
+            &[
+                (
+                    "entry.ts",
+                    "import {launch} from './helper.js';\nlaunch(input);",
+                ),
+                ("helper.ts", helper),
+            ],
+            2,
+            78,
+        );
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+    }
+    let code = "import {exec} from 'node:child_process';\nfunction f(promisify, value) { const launch = promisify(exec); launch(value); }";
+    assert!(matches!(
+        source_case(&[("entry.js", code)], 2, 78),
+        Outcome::Evaluated {
+            classification: Class::Inconclusive,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn js_private_readonly_roots_require_normalization_and_no_mutation() {
+    for (modifier, mutation, separator, expected) in [
+        (
+            "private readonly",
+            "",
+            "path.sep",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("private", "", "path.sep", Class::CorroboratedSinkFlow),
+        (
+            "private readonly",
+            "this.roots.push('/other');",
+            "path.sep",
+            Class::CorroboratedSinkFlow,
+        ),
+        ("private readonly", "", "''", Class::CorroboratedSinkFlow),
+    ] {
+        let code = format!(
+            "import path from 'node:path';\nimport fs from 'node:fs';\nclass Service {{\n{modifier} roots = ['/trusted'];\nprivate normalize(input: string) {{\nconst resolved = path.resolve(input);\nif (!this.roots.some(base => resolved === base || resolved.startsWith(base + {separator}))) throw Error();\nreturn resolved;\n}}\nmutate() {{ {mutation} }}\nserve(input: string) {{ fs.readFile(this.normalize(input)); }}\n}}"
+        );
+        let result = source_case(&[("entry.ts", &code)], 11, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_private_module_roots_guard_realpath_with_no_list_mutation() {
+    for (declaration, mutation, expected) in [
+        ("const SAFE", "", Class::GuardedOrBenignCandidate),
+        ("export const SAFE", "", Class::CorroboratedSinkFlow),
+        (
+            "const SAFE",
+            "SAFE.push('/foreign');",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let code = format!(
+            "import path from 'node:path';\nimport fs from 'node:fs';\n{declaration} = ['/trusted'];\n{mutation}\nfunction run(input) {{\nconst resolved = fs.realpathSync(input);\nif (!SAFE.some(base => resolved === base || resolved.startsWith(base + path.sep))) throw Error();\nfs.readFileSync(resolved);\n}}"
+        );
+        let result = source_case(&[("entry.ts", &code)], 8, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_method_evidence_stays_inconclusive_on_dispatch_ambiguity() {
+    for (callee, override_code) in [
+        (
+            "this.send",
+            "class Other extends Local { send(value) { return replacement(value); } }",
+        ),
+        (
+            "this.send",
+            "const target = new Local(); target.send = replacement;",
+        ),
+        ("this[name]", ""),
+    ] {
+        let code = format!(
+            "import {{execFile}} from 'node:child_process';\nclass Local {{\nsend(input) {{ return execFile('git', [input]); }}\nforward(input, name) {{ return {callee}(input); }}\n}}\n{override_code}"
+        );
+        let result = source_case(&[("entry.js", &code)], 4, 78);
+        if callee == "this[name]" {
+            assert_eq!(
+                result,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved
+                }
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Outcome::Evaluated {
+                        classification: Class::Inconclusive,
+                        ..
+                    }
+                ),
+                "{code}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn js_root_list_relative_predicate_requires_parent_and_absolute_rejection() {
+    for (absolute_check, expected) in [
+        (" && !path.isAbsolute(rel)", Class::GuardedOrBenignCandidate),
+        ("", Class::CorroboratedSinkFlow),
+    ] {
+        let code = format!(
+            "import path from 'node:path';\nimport fs from 'node:fs';\nconst roots = ['/trusted'];\nfunction run(input) {{\nconst resolved = path.resolve(input);\nif (!roots.some(base => {{ const rel = path.relative(base, resolved); return rel !== '..' && !rel.startsWith('..' + path.sep){absolute_check}; }})) throw Error();\nfs.readFileSync(resolved);\n}}"
+        );
+        let result = source_case(&[("entry.ts", &code)], 7, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_method_receivers_and_raising_path_guards() {
+    for (setup, body, expected) in [
+        (
+            "",
+            "        return self.relay(name)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "ROOT = Path('/srv/data').resolve()\n",
+            "        self.check(name)\n        try:\n            with open(name) as stream:\n                return stream.read()\n        except OSError:\n            return None",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "ROOT = Path('/srv/data').resolve()\n",
+            "        self.check(name)\n        name = replacement\n        return open(name)",
+            Class::Inconclusive,
+        ),
+    ] {
+        let code = format!(
+            "from pathlib import Path\n{setup}class Reader:\n    def check(self, name):\n        Path(name).resolve().relative_to(ROOT)\n    def relay(self, name):\n        return self.read(name)\n    def read(self, name):\n        return open(name)\n    def public(self, name, replacement):\n{body}\n"
+        );
+        let line = code
+            .lines()
+            .enumerate()
+            .find(|(_, line)| {
+                line.contains("return self.relay")
+                    || line.contains("with open(name)")
+                    || line.starts_with("        return open(name)")
+                        && code.contains("name = replacement")
+            })
+            .map(|(line, _)| line as u32 + 1)
+            .unwrap();
+        let line = if body.contains("name = replacement") {
+            code.lines().count() as u32
+        } else {
+            line
+        };
+        let result = source_case(&[("entry.py", &code)], line, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_path_prefix_guard_requires_a_separator_and_stable_inputs() {
+    for (suffix, intervening, expected) in [
+        (
+            " + os.sep",
+            "    log = 'validated'\n",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("", "", Class::CorroboratedSinkFlow),
+        (" + os.sep", "    checked = other\n", Class::Inconclusive),
+    ] {
+        let code = format!(
+            "import os\nROOT = '/srv/data'\ndef read(name, other):\n    checked = os.path.realpath(name)\n    if not (checked == ROOT or checked.startswith(ROOT{suffix})):\n        raise ValueError()\n{intervening}    return open(checked)\n"
+        );
+        let result = source_case(&[("entry.py", &code)], code.lines().count() as u32, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+    let conditional = "import os\nROOT = '/srv/data'\ndef read(name, enabled):\n    checked = os.path.realpath(name)\n    if not checked.startswith(ROOT + os.sep) and enabled:\n        raise ValueError()\n    return open(checked)\n";
+    assert!(matches!(
+        source_case(&[("entry.py", conditional)], 7, 22),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn python_private_constructor_root_and_mutation() {
+    for (value, update, expected) in [
+        (
+            "Path('/srv/data').resolve()",
+            "",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("Path(root).resolve()", "", Class::CorroboratedSinkFlow),
+        (
+            "Path('/srv/data').resolve()",
+            "    def reset(self, root):\n        self.root = root\n",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let code = format!(
+            "from pathlib import Path\nclass Reader:\n    def __init__(self, root):\n        self.root = {value}\n{update}    def read(self, name):\n        checked = Path(name).resolve()\n        checked.relative_to(self.root)\n        return open(checked)\n"
+        );
+        let result = source_case(&[("entry.py", &code)], code.lines().count() as u32, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_validated_iterables_and_decorated_dispatch() {
+    for (body, expected) in [
+        (
+            "    for item in files:\n        check(item)\n    for item in files:\n        open(item)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "    for item in [normalize(name) for name in files]:\n        open(item)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "    for item in other:\n        check(item)\n    for item in files:\n        open(item)",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let code = format!(
+            "from pathlib import Path\nROOT = Path('/srv/data').resolve()\ndef check(path):\n    Path(path).resolve().relative_to(ROOT)\ndef normalize(path):\n    checked = Path(path).resolve()\n    if not checked.is_relative_to(ROOT):\n        raise ValueError()\n    return checked\ndef read(files, other):\n{body}\n"
+        );
+        let result = source_case(&[("entry.py", &code)], code.lines().count() as u32, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{body}: {result:?}"
+        );
+    }
+    let code = "class Reader:\n    @classmethod\n    def relay(cls, name):\n        return cls.read(name)\n    @classmethod\n    def read(cls, name):\n        return open(name)\n";
+    assert!(matches!(
+        source_case(&[("entry.py", code)], 4, 22),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    let dynamic = "class Reader:\n    @registered()\n    def relay(self, name):\n        self.read(name)\n    def read(self, name):\n        import importlib\n        return importlib.import_module(name)\n";
+    assert_eq!(
+        source_case(&[("entry.py", dynamic)], 4, 22),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn python_one_base_is_resolved_without_dynamic_override() {
+    for (base, member, expected) in [
+        ("Parent", "", Class::CorroboratedSinkFlow),
+        ("Parent, Other", "", Class::Inconclusive),
+        (
+            "Parent",
+            "    def read(self, name): return name\n",
+            Class::Inconclusive,
+        ),
+    ] {
+        let code = format!(
+            "class Parent:\n    def read(self, name): return open(name)\nclass Other: pass\nclass Child({base}):\n{member}    def relay(self, name):\n        return self.read(name)\n"
+        );
+        let result = source_case(&[("entry.py", &code)], code.lines().count() as u32, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_inline_relative_to_validates_the_same_path_and_resolved_root() {
+    for (selected, expected) in [
+        ("name", Class::GuardedOrBenignCandidate),
+        ("other", Class::CorroboratedSinkFlow),
+    ] {
+        let code = format!(
+            "from pathlib import Path\nROOT = Path('/srv/data')\ndef read(name, other):\n    Path({selected}).resolve().relative_to(ROOT.resolve())\n    return open(name)\n"
+        );
+        let result = source_case(&[("entry.py", &code)], 5, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn runtime_imports_check_initialization_even_with_unused_bindings() {
+    let entry = "import type Tag from './missing';\nimport {type A, type B} from './missing';\nimport {unused} from './helper';\nimport {exec} from 'node:child_process';\nfunction run(input) { exec(input); }";
+    let unused = "export function unused(name) { require(name); }";
+    assert!(matches!(
+        source_case(&[("entry.ts", entry), ("helper.ts", unused)], 5, 78),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    let initializer = format!("require(process.env.MODULE);\n{unused}");
+    assert_eq!(
+        source_case(&[("entry.ts", entry), ("helper.ts", &initializer)], 5, 78),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn imported_named_callables_defer_unreachable_siblings() {
+    let entry = "import {run as launch} from './helper';\nfunction start(value) { launch(value); }";
+    let helper = "import {exec} from 'node:child_process';\nexport function run(value) { exec(value); }\nexport function unused(value) { require(value); }";
+    assert!(matches!(
+        source_case(&[("entry.js", entry), ("helper.js", helper)], 2, 78),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    let used = helper.replace("exec(value);", "unused(value); exec(value);");
+    assert_eq!(
+        source_case(&[("entry.js", entry), ("helper.js", &used)], 2, 78),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn js_typescript_path_mapping_stays_under_root() {
+    let entry = "import {run} from '@helpers/process';
+function start(input) { run(input); }";
+    let helper = "import {exec} from 'node:child_process';
+export function run(input) { exec(input); }";
+    for (mapping, expected) in [("helpers/*", true), ("../helpers/*", false)] {
+        let config =
+            format!(r#"{{"compilerOptions": {{"paths": {{"@helpers/*": ["{mapping}"]}}}}}}"#);
+        let result = source_case(
+            &[
+                ("entry.ts", entry),
+                ("tsconfig.json", &config),
+                ("helpers/process.ts", helper),
+            ],
+            2,
+            78,
+        );
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ),
+            expected,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_launcher_sanitizer_rejects_protocol_and_metacharacters() {
+    let entry = "import open from 'open';
+import {sanitize} from './policy.js';
+function run(input) { open(sanitize(input)); }";
+    for (reject, scheme, validate, expected) in [
+        ("throw Error()", "http:", true, true),
+        ("abort()", "http:", true, true),
+        ("return raw", "http:", true, false),
+        ("throw Error()", "file:", true, false),
+        ("throw Error()", "http:", false, false),
+    ] {
+        let safe = if validate {
+            r#"if (!/^[A-Za-z0-9:/._?=#-]+$/.test(url.href)) throw Error();"#
+        } else {
+            ""
+        };
+        let helper = format!(
+            "export function sanitize(raw) {{ const abort = () => {{ throw Error(); }}; let url; try {{ url = new URL(raw); }} catch {{ {reject}; }} if (url.protocol !== 'https:' && url.protocol !== '{scheme}') throw Error(); {safe} return url.href; }}"
+        );
+        let result = source_case(&[("entry.js", entry), ("policy.js", &helper)], 3, 77);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            expected,
+            "{helper}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_git_add_requires_leading_option_terminator() {
+    for (args, expected) in [
+        ("path", Class::CorroboratedSinkFlow),
+        ("*paths", Class::CorroboratedSinkFlow),
+        ("'--', *paths", Class::GuardedOrBenignCandidate),
+        ("path, '--'", Class::CorroboratedSinkFlow),
+    ] {
+        let code = format!(
+            "from git import Repo
+def run(path, paths):
+    repo = Repo('/tmp/worktree')
+    repo.git.add({args})
+"
+        );
+        let result = source_case(&[("entry.py", &code)], 4, 22);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{args}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_argv_evaluation_across_conditional_updates_and_try() {
+    for (update, expected) in [
+        ("argv.append(value)", Class::GuardedOrBenignCandidate),
+        ("argv.extend([value])", Class::GuardedOrBenignCandidate),
+        ("argv.clear()", Class::Inconclusive),
+        ("mutate(argv)", Class::Inconclusive),
+    ] {
+        let code = format!(
+            "import subprocess
+def run(value):
+    argv = ['git']
+    if value:
+        {update}
+    try:
+        subprocess.run(argv)
+    except OSError:
+        raise
+"
+        );
+        let result = source_case(&[("entry.py", &code)], 7, 78);
+        assert!(
+            matches!(result, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{update}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_normalizers_keep_incoming_taint_and_reject_optional_bypass() {
+    let prefix = "import os
+from pathlib import Path
+";
+    let case = format!(
+        "{prefix}def run(p):
+    if not os.path.isabs(p):
+        p = os.path.abspath(p)
+    open(p)
+"
+    );
+    let result = source_case(&[("entry.py", &case)], 6, 22);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    for (default, expected) in [("base = os.getcwd()", true), ("return path", false)] {
+        let case = format!(
+            "{prefix}def checked(path, base=None):
+    if base is None:
+        {default}
+    root = Path(base).resolve(strict=False)
+    result = Path(path).resolve(strict=True)
+    if not result.is_relative_to(root):
+        raise ValueError()
+    return result
+def run(path):
+    path = str(checked(path))
+    open(path)
+"
+        );
+        let result = source_case(&[("entry.py", &case)], 13, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            expected,
+            "{case}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_ternary_realpath_and_trusted_startup_roots_require_confinement() {
+    for (visibility, change, startup, expected) in [
+        (
+            "",
+            "",
+            "process.argv.slice(2).map(value => path.resolve(value))",
+            true,
+        ),
+        (
+            "",
+            "",
+            "await Promise.all(process.argv.slice(2).map(async value => path.resolve(value)))",
+            true,
+        ),
+        (
+            "export ",
+            "",
+            "process.argv.slice(2).map(value => path.resolve(value))",
+            false,
+        ),
+        (
+            "",
+            "roots.push(input);",
+            "process.argv.slice(2).map(value => path.resolve(value))",
+            false,
+        ),
+    ] {
+        let code = format!("import path from 'node:path';
+import {{readFileSync}} from 'node:fs';
+{visibility}const roots = {startup};
+function run(input) {{
+  const resolved = path.isAbsolute(input) ? path.resolve(input) : path.resolve('/work', path.normalize(input));
+  {change}
+  if (!roots.some(root => resolved === root || resolved.startsWith(root + path.sep))) throw Error();
+  readFileSync(resolved);
+}}");
+        let result = source_case(&[("entry.js", &code)], 8, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            expected,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_path_sanitizer_requires_every_catch_to_preserve_confinement() {
+    for (catch, expected) in [("throw Error()", true), ("return input", false)] {
+        let code = format!(
+            "import path from 'node:path';
+import {{realpath}} from 'node:fs/promises';
+import {{readFileSync}} from 'node:fs';
+async function checked(input) {{
+  try {{
+    const result = await realpath(input);
+    const root = '/work';
+    if (!(result === root || result.startsWith(root + path.sep))) throw Error();
+    return result;
+  }} catch {{ {catch}; }}
+}}
+async function run(input) {{\n  const validated = await checked(input);\n  readFileSync(validated);\n}}"
+        );
+        let result = source_case(&[("entry.js", &code)], 14, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            expected,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_boolean_validator_normalizes_only_a_proven_path_and_rejects_catch() {
+    let entry = "import path from 'node:path';
+import {readFileSync} from 'node:fs';
+import {allowed} from './policy.js';
+function run(input) {
+  const resolved = path.resolve(input);
+  if (!allowed(resolved)) throw Error();
+  readFileSync(resolved);
+}";
+    for (catch, expected) in [("false", true), ("true", false)] {
+        let helper = format!(
+            "import path from 'node:path';
+const roots = ['/work'];
+export function allowed(input) {{
+  if (!path.isAbsolute(input)) return false;
+  let normalized;
+  try {{ normalized = path.resolve(path.normalize(input)); }} catch {{ return {catch}; }}
+  return roots.some(root => normalized === root || normalized.startsWith(root + path.sep));
+}}"
+        );
+        let result = source_case(&[("entry.js", entry), ("policy.js", &helper)], 7, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            expected,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_private_path_sink_checks_every_local_caller() {
+    for (extra, expected) in [
+        ("", true),
+        (
+            "        self._read(raw)
+",
+            false,
+        ),
+        (
+            "        callback = self._read
+",
+            false,
+        ),
+    ] {
+        let code = format!(
+            "from pathlib import Path
+def validate(raw):
+    path = Path(raw).resolve(strict=False)
+    root = Path('/work').resolve()
+    if not path.is_relative_to(root):
+        raise ValueError()
+    return path
+class Reader:
+    def _read(self, path):
+        open(path)
+    def read(self, raw):
+        self._read(validate(raw))
+{extra}"
+        );
+        let result = source_case(&[("entry.py", &code)], 10, 22);
+        assert_eq!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::GuardedOrBenignCandidate,
+                    ..
+                }
+            ),
+            expected,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn strict_node_process_options_require_literal_context_and_known_keys() {
+    for (options, expected) in [
+        (
+            "{env: {LANG: 'C'}, cwd: '/tmp', shell: false}",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("{env: value}", Class::Inconclusive),
+        ("{env: {PATH: value}}", Class::Inconclusive),
+        ("{env: {LANG: 1}}", Class::Inconclusive),
+        ("{cwd: value}", Class::Inconclusive),
+        ("{unknown: false}", Class::Inconclusive),
+    ] {
+        for (import, launch) in [
+            (
+                "import {spawn as launch} from 'node:child_process';",
+                "launch",
+            ),
+            ("import launch from 'cross-spawn';", "launch"),
+        ] {
+            let code =
+                format!("{import}\nfunction run(value) {{ {launch}('git', [value], {options}); }}");
+            let result = source_case(&[("entry.ts", &code)], 2, 78);
+            assert!(
+                matches!(
+                    result,
+                    Outcome::Evaluated { classification, .. } if classification == expected
+                ),
+                "{code}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn process_apis_never_guard_runtime_shell_commands_or_interpreter_argv() {
+    for (js, expected) in [
+        (
+            "import {spawn} from 'node:child_process';\nfunction run(input) { switch (input) { case 'status': return spawn(input, [], {shell: true}); default: throw Error(); } }",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {spawn} from 'node:child_process';\nfunction run(cmd, arg) { switch (cmd) { case 'status': break; default: throw Error(); } return spawn(cmd, [arg], {shell: true}); }",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {execFileSync} from 'node:child_process';\nfunction run(cmd, arg) { switch (cmd) { case 'status': break; default: throw Error(); } return execFileSync(cmd, ['--flag'], {shell: true, cwd: arg}); }",
+            Class::Inconclusive,
+        ),
+        (
+            "import {execFileSync} from 'node:child_process';\nfunction run(cmd, arg) { switch (cmd) { case 'status': break; default: throw Error(); } return execFileSync(cmd, ['--flag'], {shell: true, env: {PATH: arg}}); }",
+            Class::Inconclusive,
+        ),
+        (
+            "import {execFileSync} from 'node:child_process';\nfunction run(cmd) { switch (cmd) { case 'status; id': break; default: throw Error(); } return execFileSync(cmd, ['--flag'], {shell: true}); }",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let result = source_case(&[("entry.ts", js)], 2, 78);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{js}: {result:?}"
+        );
+    }
+    for (command, expected) in [
+        ("value, shell=True", Class::CorroboratedSinkFlow),
+        ("value", Class::CorroboratedSinkFlow),
+        ("['sh', '-c', value]", Class::CorroboratedSinkFlow),
+        ("['git', value], shell=True", Class::CorroboratedSinkFlow),
+        (
+            "'git status', shell=True, env={'PATH': value}",
+            Class::Inconclusive,
+        ),
+        ("'git status', shell=True, cwd=value", Class::Inconclusive),
+        ("'git status', shell=True, input=value", Class::Inconclusive),
+    ] {
+        let code = format!("import subprocess\ndef run(value):\n    subprocess.run({command})\n");
+        let result = source_case(&[("entry.py", &code)], 3, 78);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn executable_allowlist_accepts_only_bare_known_names() {
+    use super::super::sink_catalog::non_shell_binary;
+    for name in [
+        "nodejs",
+        "pythonw",
+        "pythonw3.12",
+        "pypy3",
+        "mawk",
+        "nawk",
+        "rbash",
+        "mksh",
+        "pdksh",
+        "doas",
+        "pkexec",
+        "bunx",
+        "pnpx",
+        "foo.vbs",
+        "foo.cjs",
+        "foo.com",
+        "missing-binary",
+        "/usr/bin/git",
+        "bin\\git",
+        "xcrun",
+        "swift",
+    ] {
+        assert!(!non_shell_binary(name), "{name}");
+    }
+    for name in ["git", "GIT.EXE", "go", "adb", "kubectl", "helm"] {
+        assert!(non_shell_binary(name), "{name}");
+    }
+    let swift_js = "import {execFile} from 'node:child_process';\nfunction run(value) { execFile('swift', [value]); }";
+    let result = source_case(&[("entry.ts", swift_js)], 2, 78);
+    assert!(
+        matches!(
+            result,
+            Outcome::Evaluated {
+                classification: Class::CorroboratedSinkFlow,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn launchers_validate_literal_urls_and_execa_checks_argv_and_options() {
+    for (import, call, expected) in [
+        (
+            "import launch from 'open';",
+            "launch('https://example.com/path')",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "import launch from 'open';",
+            "launch('file:///tmp/example')",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import launch from 'open';",
+            "launch('https://example.com/?foo=a&bar=b')",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {openApp as launch} from 'open';",
+            "launch('javascript:void(0)')",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {execa as launch} from 'execa';",
+            "launch('git', [value], {shell: false})",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "import {execa as launch} from 'execa';",
+            "launch('git', [value], {shell: true})",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {execa as launch} from 'execa';",
+            "launch('git', value)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {execa as launch} from 'execa';",
+            "launch('git', [value], {cwd: value})",
+            Class::Inconclusive,
+        ),
+        (
+            "import {execaCommand as launch} from 'execa';",
+            "launch(value)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {execaCommand as launch} from 'execa';",
+            "launch('git status')",
+            Class::GuardedOrBenignCandidate,
+        ),
+    ] {
+        let code = format!("{import}\nfunction run(value) {{ {call}; }}");
+        let result = source_case(&[("entry.ts", &code)], 2, 78);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_constructors_and_computed_calls_cannot_hide_dynamic_imports() {
+    for (class, invoke, incomplete) in [
+        (
+            "class Service { constructor(name) { require(name); } }",
+            "new Service(input);",
+            true,
+        ),
+        (
+            "class Service { ['constructor'](name) { import(name); } }",
+            "new Service(input);",
+            false,
+        ),
+        (
+            "class Service { ['constructor'](name) { import(name); } }",
+            "const obj = new Service(); obj[\"constructor\"]();",
+            true,
+        ),
+        (
+            "class Service { static constructor(name) { import(name); } }",
+            "new Service(input);",
+            false,
+        ),
+        (
+            "class Service { static constructor(name) { import(name); } }",
+            "Service.constructor(input);",
+            true,
+        ),
+        (
+            "class Service { run(name) { import(name); } }",
+            "const obj = new Service(); (obj[\"run\"])();",
+            true,
+        ),
+        (
+            "class Service { run(name) { import(name); } }",
+            "const obj = new Service(); (((obj[\"run\"])))();",
+            true,
+        ),
+        (
+            "class Service { run(name) { require(name); } }",
+            "new Service()['run'](input);",
+            true,
+        ),
+        (
+            "class Service { ['run'](name) { import(name); } }",
+            "new Service()['run'](input);",
+            true,
+        ),
+        (
+            "class Service { ['run'](name) { import(name); } }",
+            "new Service().run(input);",
+            true,
+        ),
+        (
+            "const KEY = 'run'; class Service { [KEY](name) { import(name); } safe() {} }",
+            "new Service().safe();",
+            true,
+        ),
+        (
+            "class Service { run(name) { require(name); } }",
+            "new Service()[input]();",
+            true,
+        ),
+        (
+            "class Service { run(name) { require(name); } safe() {} }",
+            "new Service()['safe']();",
+            false,
+        ),
+        (
+            "class Unused { constructor(name) { import(name); } } class Safe { constructor() {} }",
+            "new Safe();",
+            false,
+        ),
+        (
+            "class Unused { constructor(name) { import(name); } } class Safe { constructor() {} }",
+            "new Unused(input);",
+            true,
+        ),
+        (
+            "class Base { constructor(name) { import(name); } } class Child extends Base {}",
+            "new Child(input);",
+            true,
+        ),
+        (
+            "class Unused { constructor(name) { import(name); } }",
+            "new Error('ok');",
+            false,
+        ),
+    ] {
+        let code = format!(
+            "import {{exec}} from 'node:child_process';\n{class}\nfunction run(input) {{ {invoke} exec(input); }}"
+        );
+        let result = source_case(&[("entry.js", &code)], 3, 78);
+        if incomplete {
+            assert_eq!(
+                result,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved
+                },
+                "{code}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Outcome::Evaluated {
+                        classification: Class::CorroboratedSinkFlow,
+                        ..
+                    }
+                ),
+                "{code}: {result:?}"
+            );
+        }
+    }
+    let dynamic_new = "import {exec} from 'node:child_process';\nclass Unused { constructor(name) { import(name); } }\nfunction run(Ctor, input) { new Ctor(input); exec(input); }";
+    assert_eq!(
+        source_case(&[("entry.js", dynamic_new)], 3, 78),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn js_new_resolves_constructor_bindings_in_lexical_scope() {
+    for (declarations, params, body, incomplete) in [
+        ("class SafeClass {}", "SafeClass", "new SafeClass();", true),
+        (
+            "class SafeClass {}",
+            "factory",
+            "{ const [SafeClass] = [factory]; new SafeClass(); }",
+            true,
+        ),
+        ("", "factory", "new factory();", true),
+        ("", "input", "new factory();", true),
+        ("", "obj", "new obj.Factory();", true),
+        ("", "obj", "new obj['Factory']();", true),
+        (
+            "",
+            "input",
+            "new TypeError('invalid'); new WeakMap();",
+            false,
+        ),
+        ("", "TypeError", "new TypeError();", true),
+        ("", "input", "new Function();", true),
+        ("", "input", "new AsyncFunction();", true),
+        ("", "input", "new Proxy();", true),
+        ("", "URL", "new URL('https://example.com');", true),
+        ("", "input", "new URL('https://example.com');", false),
+        ("class SafeClass {}", "input", "new SafeClass();", false),
+        (
+            "class SafeClass {}",
+            "input",
+            "{ const SafeClass = input; } new SafeClass();",
+            false,
+        ),
+        (
+            "class Base { constructor(name) { import(name); } } const Root = Base;",
+            "input",
+            "class Child extends Root {} new Child(input);",
+            true,
+        ),
+        (
+            "class SafeClass {}",
+            "input",
+            "const Alias = SafeClass; { const SafeClass = input; new Alias(); }",
+            false,
+        ),
+        (
+            "class SafeClass {}",
+            "input",
+            "let Alias = SafeClass; Alias = input; new Alias();",
+            true,
+        ),
+        (
+            "class SafeClass {}",
+            "SafeClass",
+            "class Inner extends SafeClass {} new Inner();",
+            true,
+        ),
+        (
+            "",
+            "factory",
+            "new factory(); var factory = class {};",
+            true,
+        ),
+        (
+            "import { SafeClass as Imported } from './class.js';",
+            "input",
+            "new Imported();",
+            false,
+        ),
+    ] {
+        let code = format!("{declarations}\nfunction run({params}) {{ {body} }}");
+        let result = source_case(
+            &[
+                ("entry.js", &code),
+                ("class.js", "export class SafeClass {}"),
+            ],
+            2,
+            78,
+        );
+        if incomplete {
+            assert_eq!(
+                result,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved
+                },
+                "{code}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Outcome::Evaluated { .. }),
+                "{code}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn js_new_requires_a_static_imported_constructor() {
+    for (import, barrel, definition, incomplete) in [
+        (
+            "import { Dyn as Ctor } from './class.js';",
+            "",
+            "export const Dyn = makeClass();",
+            true,
+        ),
+        (
+            "import Ctor from './class.js';",
+            "",
+            "export default makeClass();",
+            true,
+        ),
+        (
+            "import Ctor from './class.js';",
+            "",
+            "export default class {};",
+            false,
+        ),
+        (
+            "import { Public as Ctor } from './barrel.js';",
+            "export { Alias as Public } from './class.js';",
+            "class Base {} const Local = Base; export { Local as Alias };",
+            false,
+        ),
+        (
+            "import { Public as Ctor } from './barrel.js';",
+            "import { Alias } from './class.js'; export { Alias as Public };",
+            "export const Alias = class {};",
+            false,
+        ),
+        (
+            "import { Public as Ctor } from './barrel.js';",
+            "export * from './class.js';",
+            "export class Public {}",
+            false,
+        ),
+        (
+            "import { Public as Ctor } from './barrel.js';",
+            "export { Public } from './class.js';",
+            "export { Public } from './barrel.js';",
+            true,
+        ),
+        (
+            "import { Public as Ctor } from './barrel.js';",
+            "export { Public } from './class.js';",
+            "export class Public { constructor(name) { import(name); } }",
+            true,
+        ),
+        (
+            "import { Ctor } from './class.js';",
+            "",
+            "export class Ctor {} Ctor = makeClass();",
+            true,
+        ),
+        (
+            "import { Ctor } from './class.js';",
+            "",
+            "export class Other {}",
+            true,
+        ),
+        ("import Ctor from './missing.js';", "", "", true),
+        ("import Ctor from 'unknown-package';", "", "", true),
+        ("import { URL as Ctor } from 'node:url';", "", "", false),
+        (
+            "import { URLSearchParams as Ctor } from 'url';",
+            "",
+            "",
+            false,
+        ),
+        (
+            "import { Buffer as Ctor } from 'node:buffer';",
+            "",
+            "",
+            false,
+        ),
+        ("import { TextDecoder as Ctor } from 'util';", "", "", false),
+        (
+            "import { EventEmitter as Ctor } from 'events';",
+            "",
+            "",
+            false,
+        ),
+        ("import Ctor from 'node:events';", "", "", false),
+        ("import { parse as Ctor } from 'node:url';", "", "", true),
+    ] {
+        let code = format!("{import}\nfunction run() {{ new Ctor(); }}");
+        let result = source_case(
+            &[
+                ("entry.js", &code),
+                ("barrel.js", barrel),
+                ("class.js", definition),
+            ],
+            2,
+            78,
+        );
+        if incomplete {
+            assert_eq!(
+                result,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved
+                },
+                "{import} {barrel} {definition}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Outcome::Evaluated { .. }),
+                "{import} {barrel} {definition}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn git_add_requires_option_termination_even_for_a_checked_path() {
+    let prefix = "from pathlib import Path\nfrom git import Repo\ndef run(value):\n    repo = Repo('/tmp/project')\n    path = Path(value).resolve()\n    if not path.is_relative_to(Path('/tmp/project').resolve()):\n        raise ValueError()\n";
+    for (args, expected) in [
+        ("path", Class::CorroboratedSinkFlow),
+        ("'--', *value", Class::GuardedOrBenignCandidate),
+    ] {
+        let code = format!("{prefix}    repo.git.add({args})\n");
+        let result = source_case(&[("entry.py", &code)], 8, 22);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn python_constructor_root_is_invalidated_by_module_and_loop_writes() {
+    for (mutation, expected) in [
+        ("", Class::GuardedOrBenignCandidate),
+        (
+            "item = Reader()\nitem.root = Path('/untrusted')\n",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "item = Reader()\nbuiltins.setattr(item, 'root', Path('/untrusted'))\n",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "    def mutate(self, values):\n        for self.root in values:\n            pass\n",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let code = format!(
+            "import builtins\nfrom pathlib import Path\nclass Reader:\n    def __init__(self):\n        self.root = Path('/work')\n    def read(self, value):\n        path = Path(value).resolve()\n        if not path.is_relative_to(self.root.resolve()):\n            raise ValueError()\n        open(path)\n{mutation}"
+        );
+        let result = source_case(&[("entry.py", &code)], 10, 22);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn process_constant_arguments_do_not_override_option_checks() {
+    for (command, expected) in [
+        ("exec('git status')", Class::GuardedOrBenignCandidate),
+        (
+            "exec('git status', {cwd: '/tmp'})",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("exec('git status', {cwd: input})", Class::Inconclusive),
+        (
+            "exec('git status', {unsupported: true})",
+            Class::Inconclusive,
+        ),
+        (
+            "exec('git status', {env: {PATH: input}})",
+            Class::Inconclusive,
+        ),
+        (
+            "execFile('local-report', ['status'], {shell: false})",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "execFile('local-report', [input], {shell: false})",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "execFile('local-report', ['status'], {cwd: input})",
+            Class::Inconclusive,
+        ),
+        (
+            "execFile('local-report', ['status'], {unsupported: true})",
+            Class::Inconclusive,
+        ),
+        (
+            "const args = ['status']; args.push(input); execFile('local-report', args)",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "const program = 'local-report'; execFile(program, ['status'])",
+            Class::GuardedOrBenignCandidate,
+        ),
+    ] {
+        let code = format!(
+            "import {{exec, execFile}} from 'node:child_process';\nfunction run(input) {{ {command}; }}"
+        );
+        let outcome = source_case(&[("entry.js", &code)], 2, 78);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{code}: {outcome:?}"
+        );
+    }
+
+    for (command, expected) in [
+        (
+            "subprocess.run('git status', shell=True)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "subprocess.run(['local-report', 'status'], env={'LANG': 'C'}, cwd='/tmp')",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "subprocess.run(['local-report', value], cwd='/tmp')",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "subprocess.run(['git', 'status'], input=value)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['git', value], input=value)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['git', value], env=value)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run(['git', value], cwd=value)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run('git status', shell=True, cwd=value)",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run('git status', shell=True, env={'PATH': value})",
+            Class::Inconclusive,
+        ),
+        (
+            "subprocess.run('git status', shell=True, unsupported=True)",
+            Class::Inconclusive,
+        ),
+        ("os.system('git status')", Class::GuardedOrBenignCandidate),
+        ("os.system(value)", Class::CorroboratedSinkFlow),
+    ] {
+        let code = format!("import os\nimport subprocess\ndef run(value):\n    {command}\n");
+        let outcome = source_case(&[("entry.py", &code)], 4, 78);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{code}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn commands_validated_at_runtime_still_do_not_have_constant_operands() {
+    for (source, expected) in [
+        (
+            "import {exec} from 'node:child_process';\nfunction run(input) { if (!['status'].includes(input)) return; exec(input); }",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "import {exec} from 'node:child_process';\nfunction run(input) { if (!['status; id'].includes(input)) return; exec(input); }",
+            Class::CorroboratedSinkFlow,
+        ),
+        (
+            "import {exec} from 'node:child_process';\nfunction run(input, arg) { if (!['status'].includes(input)) return; exec(input, {cwd: arg}); }",
+            Class::Inconclusive,
+        ),
+        (
+            "import {exec} from 'node:child_process';\nfunction run(input, arg) { if (!['status'].includes(input)) return; exec(input, {env: {PATH: arg}}); }",
+            Class::Inconclusive,
+        ),
+        (
+            "import {exec} from 'node:child_process';\nfunction run(input) { if (!['status'].includes(input)) return; exec(input, {unknown: true}); }",
+            Class::Inconclusive,
+        ),
+        (
+            "import {execFile} from 'node:child_process';\nfunction run(cmd, arg) { if (!['status'].includes(cmd)) return; execFile(cmd, [arg], {shell: true}); }",
+            Class::CorroboratedSinkFlow,
+        ),
+    ] {
+        let outcome = source_case(&[("entry.js", source)], 2, 78);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Evaluated { classification, .. } if classification == expected
+            ),
+            "{source}: {outcome:?}"
+        );
+    }
 }
