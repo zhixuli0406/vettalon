@@ -4,6 +4,27 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-30
+
+### Fixed
+
+- Synchronized the public changelog with the 0.20.0 changes so GitHub can extract release notes for the published version.
+- The open-source export now requires a heading for the workspace version in the source and exported changelogs, using the same parser as the release workflow. CLI scan and analyzer behavior is unchanged from 0.20.0.
+
+## [0.20.0] - 2026-12-30
+
+### Changed
+
+- JavaScript and TypeScript AST evidence distinguishes local, opaque external, and unresolved constructors, including supported static member chains. Opaque constructors preserve corroborated sink evidence.
+- Python AST evidence resolves statically analyzable local relative wildcard imports.
+- Reduced repeated AST traversal and module resolution work and reused indexes during analysis.
+- Expanded the historical MCP Dev-3 benchmark to 18 cases across 14 repositories.
+
+### Fixed
+
+- Two-hop Python path-guard forwarding now analyzes the second helper in its own function scope.
+- Quick scans retain findings from parseable files and show `[partial]` or `[部分解析]` when syntax errors cause files to be skipped. Default Strict exits with code `2` when any source file remains unparsed.
+
 ## [0.19.0]
 
 ### Changed
