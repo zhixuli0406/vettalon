@@ -235,16 +235,25 @@ def score_mode(document, locators, with_semgrep, deletion=None):
     runs = document.get("engines", [])
     engines = {engine["engine"]: engine for engine in runs}
     expected = {"tree-sitter-static", "semgrep"} if with_semgrep else {"tree-sitter-static"}
+    static = engines.get("tree-sitter-static", {})
+    unparsed_files = static.get("unparsed_files", [])
+    source_coverage = static.get("source_coverage")
+    if source_coverage is None and unparsed_files:
+        source_coverage = "partial_syntax"
+    evidence = {"unparsed_files": unparsed_files, "source_coverage": source_coverage}
     if (set(engines) != expected or len(runs) != len(expected)
             or (not with_semgrep and "semgrep" not in document.get("missing", []))):
-        return {"error": "unexpected_engines", "exit": document["exit"]}
+        return {"error": "unexpected_engines", "stage": "engine_inventory",
+                "exit": document["exit"], **evidence}
     if document.get("run_status") != "complete" or any(run.get("complete") is not True for run in runs):
-        error = engines.get("tree-sitter-static", {}).get("parse_error")
+        error = static.get("parse_error")
+        failure = {"error": "incomplete_engine_run", "stage": "engine",
+                   "exit": document["exit"], **evidence}
         if isinstance(error, str):
             detail = escape(" ".join(error[:384].split())).replace("|", "&#124;")
             if detail:
-                return {"error": f"incomplete_engine_run ({detail})", "exit": document["exit"]}
-        return {"error": "incomplete_engine_run", "exit": document["exit"]}
+                failure["error"] = f"incomplete_engine_run ({detail})"
+        return failure
     findings = document["findings"]
     attributed = [finding for finding in findings if not with_semgrep
                   or finding["engine"] == "semgrep" or finding.get("semgrep_provenance") is True]
@@ -259,6 +268,7 @@ def score_mode(document, locators, with_semgrep, deletion=None):
     return {
         "exit": document["exit"], "status": document["run_status"], "count": len(attributed),
         "combined": len(findings), "expected": len(matched), "matched": matched,
+        **evidence,
         "target": sum(len(states) == 1 for states in matched.values()),
         "target_matches": sum(len(states) for states in matched.values()), "residual": residual,
         "merged": sum(finding["engine"] == "tree-sitter-static" and finding.get("semgrep_provenance") is True
@@ -274,34 +284,52 @@ def lane(cli, oracle, root, locators, env, wrapper, with_semgrep, version, delet
     results = {}
     for mode in MODES:
         flags = {"quick": [], "shadow": ["--ast-slice"], "strict": ["--ast-slice-strict"]}[mode]
-        try:
-            execution = subprocess.run(
-                [*wrapper, str(cli), "scan", str(root), "--profile", "quick", *flags],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            results[mode] = {"error": "cli_timeout_or_unavailable", "exit": "-"}
-            continue
-        document = subprocess_json([oracle, root, "--scan", mode], env, wrapper)
+        with tempfile.TemporaryDirectory(dir=env.get("TMPDIR"), prefix="scan-") as run_dir:
+            report = Path(run_dir) / "summary.json"
+            try:
+                execution = subprocess.run(
+                    [*wrapper, str(cli), "scan", str(root), "--profile", "quick",
+                     "--report", str(report), *flags],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                results[mode] = {"error": "cli_timeout_or_unavailable", "stage": "cli", "exit": "-"}
+                continue
+            document = subprocess_json([oracle, root, f"--report-{mode}", report], env, wrapper)
         if document.get("error"):
-            results[mode] = {"error": document["error"], "exit": execution.returncode}
+            results[mode] = {"error": document["error"], "stage": "metadata",
+                             "exit": execution.returncode}
             continue
         require_version(version, document.get("version"))
         if document.get("exit") != execution.returncode:
-            results[mode] = {"error": "metadata_adapter_exit_mismatch", "exit": execution.returncode}
+            results[mode] = {"error": "metadata_adapter_exit_mismatch", "stage": "exit_parity",
+                             "exit": execution.returncode}
             continue
         results[mode] = score_mode(document, locators, with_semgrep, deletion)
     return results
 
 
 def lane_text(lanes):
-    return "<br>".join(
-        f"{mode} rc={result['exit']} {result['error']}"
-        if "error" in result else
-        f"{mode} rc={result['exit']} {result['status']} targets={result['target']}/{result['expected']}"
-        f" attributed={result['count']} combined={result['combined']} raw={result['raw']} merged={result['merged']}"
-        for mode, result in lanes.items()
-    )
+    lines = []
+    for mode in MODES:
+        result = lanes.get(mode)
+        if result is None:
+            lines.append(f"{mode} rc=- unavailable coverage=unknown")
+            continue
+        if "error" in result:
+            stage = result.get("stage", "unknown")
+            detail = f"{result['error']} stage={stage}"
+        else:
+            detail = (f"{result['status']} targets={result['target']}/{result['expected']}"
+                      f" attributed={result['count']} combined={result['combined']}"
+                      f" raw={result['raw']} merged={result['merged']}")
+            if result["exit"] != 0:
+                detail += " stage=verdict"
+        coverage = result.get("source_coverage") or "unknown"
+        unparsed = result.get("unparsed_files", [])
+        suffix = f" unparsed={len(unparsed)}" if unparsed else ""
+        lines.append(f"{mode} rc={result['exit']} {detail} coverage={coverage}{suffix}")
+    return "<br>".join(lines)
 
 
 def counts_text(counts):
@@ -309,6 +337,8 @@ def counts_text(counts):
 
 
 def post_target_residual(strict):
+    if "slice" not in strict:
+        return None
     return sum(count for classification, count in strict.get("slice", {}).items()
                if classification != "guarded_or_benign_candidate")
 
@@ -316,9 +346,11 @@ def post_target_residual(strict):
 def post_text(lanes):
     strict = lanes["strict"]
     if "error" in strict:
-        return f"strict {strict['error']} rc={strict['exit']}"
-    return (f"strict rc={strict['exit']} {strict['status']} residual={post_target_residual(strict)}"
-            f" affected-range={strict['residual']} ({counts_text(strict['slice'])}) all={counts_text(strict['all_slice'])}"
+        return f"strict {strict['error']} rc={strict['exit']} residual=unknown affected-range=unknown<br>post {lane_text(lanes)}"
+    residual, affected_range = ("unknown", "unknown") if strict["exit"] == 2 else (
+        post_target_residual(strict), strict["residual"])
+    return (f"strict rc={strict['exit']} {strict['status']} residual={residual}"
+            f" affected-range={affected_range} ({counts_text(strict['slice'])}) all={counts_text(strict['all_slice'])}"
             f"<br>post {lane_text(lanes)}")
 
 
@@ -413,7 +445,7 @@ def evaluate(args, manifest):
         print(f"\nvettalon {version} · split={manifest['split']} · CLI SHA-256 `{digest(cli)}` · adapter SHA-256 `{digest(oracle)}`")
         print(f"\nManifest SHA-256 `{digest(args.manifest)}` · "
               + (f"Semgrep SHA-256 `{digest(semgrep)}`" if semgrep else "Semgrep unavailable"))
-        print("\nEach CLI run discards stdout and stderr; an isolated second run through the production scan pipeline supplies metadata and checks exit parity.")
+        print("\nEach CLI scan writes a private transient report. The metadata adapter calculates the expected exit and projects metadata from that same report.")
         print("\n| No external scanner | Pinned Semgrep | Oracle AST | Paired post-patch residual and completeness |")
         print("| --- | --- | --- | --- |")
         summary = Counter()

@@ -105,30 +105,111 @@ pub fn read_canonical_regular_capped(path: &Path, cap: u64, label: &str) -> Resu
 }
 
 pub(crate) fn open_canonical_regular(path: &Path) -> Result<std::fs::File, String> {
+    open_canonical_regular_with_metadata(path).map(|(file, _)| file)
+}
+
+fn open_canonical_regular_with_metadata(
+    path: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata), String> {
     #[cfg(unix)]
-    let file = {
-        use std::os::fd::{AsRawFd, FromRawFd};
+    {
         let (parent, leaf) = absolute_output_parent(path)?;
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        // SAFETY: parent is open and leaf is a NUL-terminated name.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags) };
-        if fd < 0 {
-            return Err("cannot open canonical regular file".into());
-        }
-        // SAFETY: openat returned a new descriptor.
-        unsafe { std::fs::File::from_raw_fd(fd) }
-    };
+        open_regular_at(&parent, &leaf)
+    }
     #[cfg(not(unix))]
-    let file = {
+    {
         if path.canonicalize().ok().as_deref() != Some(path) {
             return Err("regular file path changed while resolving".into());
         }
-        std::fs::File::open(path).map_err(|_| "cannot open canonical regular file")?
-    };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        checked_regular(
+            std::fs::File::open(path).map_err(|_| "cannot open canonical regular file")?,
+        )
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_at(
+    parent: &std::fs::File,
+    leaf: &std::ffi::CStr,
+) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: parent is open and leaf is a NUL-terminated name.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags) };
+    if fd < 0 {
+        return Err("cannot open canonical regular file".into());
+    }
+    // SAFETY: openat returned a new descriptor.
+    checked_regular(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn checked_regular(file: std::fs::File) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| "input must be a regular file")?;
+    if !metadata.is_file() {
         return Err("input must be a regular file".into());
     }
-    Ok(file)
+    Ok((file, metadata))
+}
+
+pub(crate) struct CanonicalReadRoot {
+    root: PathBuf,
+    #[cfg(unix)]
+    directory: std::fs::File,
+}
+
+impl CanonicalReadRoot {
+    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        let (directory, _) = absolute_output_parent(&root.join("source"))?;
+        Ok(Self {
+            root: root.to_owned(),
+            #[cfg(unix)]
+            directory,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        if self.root.canonicalize().ok().as_deref() != Some(self.path()) {
+            return Err("scan root changed while reading".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let pinned = self.directory.metadata().map_err(|e| e.to_string())?;
+            let current = self.root.symlink_metadata().map_err(|e| e.to_string())?;
+            if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+                return Err("scan root changed while reading".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn file(&self, path: &Path) -> Result<(std::fs::File, std::fs::Metadata), String> {
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| "source escaped scan root")?;
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("source has an unsafe relative path".into());
+        }
+        #[cfg(unix)]
+        {
+            let directory = self.directory.try_clone().map_err(|e| e.to_string())?;
+            let (parent, leaf) = output_parent_from(directory, relative)?;
+            open_regular_at(&parent, &leaf)
+        }
+        #[cfg(not(unix))]
+        open_canonical_regular_with_metadata(path)
+    }
 }
 
 /// Canonicalize the command's repository and require it to be the report's
@@ -519,10 +600,9 @@ impl NewOutput {
 pub(crate) fn absolute_output_parent(
     path: &Path,
 ) -> Result<(std::fs::File, std::ffi::CString), String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut dir = std::fs::OpenOptions::new()
+    let dir = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags)
         .open("/")
@@ -530,6 +610,17 @@ pub(crate) fn absolute_output_parent(
     let relative = path
         .strip_prefix("/")
         .map_err(|_| "output must be absolute")?;
+    output_parent_from(dir, relative)
+}
+
+#[cfg(unix)]
+fn output_parent_from(
+    mut dir: std::fs::File,
+    relative: &Path,
+) -> Result<(std::fs::File, std::ffi::CString), String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let mut parts = relative.components().peekable();
     while let Some(part) = parts.next() {
         if !matches!(part, std::path::Component::Normal(_)) {

@@ -85,6 +85,7 @@ enum Failure {
     Budget(&'static str, Option<String>),
     Cancelled,
     File(String),
+    Syntax(String),
 }
 
 impl Failure {
@@ -95,18 +96,20 @@ impl Failure {
                 format!("static scan exceeded {limit}{location}")
             }
             Self::Cancelled => "static scan cancelled".into(),
-            Self::File(message) => message.clone(),
+            Self::File(message) | Self::Syntax(message) => message.clone(),
         }
     }
 }
 
 struct Scan<'a> {
     root: &'a Path,
+    read_root: Result<crate::remediation::CanonicalReadRoot, String>,
     cancelled: &'a AtomicBool,
     deadline: Instant,
     limits: Limits,
     ignored: RootIgnoredDirs,
     files: usize,
+    unparsed_files: Vec<String>,
     entries: usize,
     bytes: usize,
     findings: Vec<Finding>,
@@ -126,22 +129,44 @@ fn run_with_limits(
     let start = Instant::now();
     let mut scan = Scan {
         root,
+        read_root: crate::remediation::CanonicalReadRoot::open(root),
         cancelled,
         deadline: start + limits.time,
         limits,
         ignored: RootIgnoredDirs::load(root),
         files: 0,
+        unparsed_files: Vec::new(),
         entries: 0,
         bytes: 0,
         findings: Vec::new(),
         parsers: HashMap::new(),
         candidates: 0,
     };
-    let error = scan.directory(root, 0).and_then(|()| scan.check()).err();
+    let error = scan
+        .directory(root, 0)
+        .and_then(|()| {
+            scan.read_root
+                .as_ref()
+                .map_err(|err| file_error(root, err))?
+                .verify()
+                .map_err(|err| file_error(root, err))
+        })
+        .and_then(|()| scan.check())
+        .err()
+        .or_else(|| {
+            if scan.files == scan.unparsed_files.len() {
+                scan.unparsed_files
+                    .first()
+                    .map(|path| Failure::Syntax(format!("{path:?}: Tree-sitter parse failed")))
+            } else {
+                None
+            }
+        });
     if error.is_some() {
         scan.findings.clear();
     }
     let run = EngineRun {
+        unparsed_files: scan.unparsed_files,
         engine: ENGINE_NAME.into(),
         findings_count: scan.findings.len(),
         duration_ms: start.elapsed().as_millis(),
@@ -190,14 +215,19 @@ impl Scan<'_> {
             if self.entries > self.limits.entries {
                 return Err(Failure::Budget("directory entry cap", None));
             }
-            entries.push(entry.map_err(|err| file_error(dir, err))?);
+            let entry = entry.map_err(|err| file_error(dir, err))?;
+            entries.push((entry.file_name(), entry));
         }
-        entries.sort_unstable_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (name, entry) in entries {
             self.check()?;
             let path = entry.path();
             let kind = entry.file_type().map_err(|err| file_error(&path, err))?;
-            if !kind.is_dir() && (!kind.is_file() || sink_catalog::grammar(&path).is_none()) {
+            let language = kind
+                .is_file()
+                .then(|| sink_catalog::grammar(&path))
+                .flatten();
+            if !kind.is_dir() && language.is_none() {
                 continue;
             }
             let rel = path
@@ -215,20 +245,37 @@ impl Scan<'_> {
                 if self.ignored.reads_dir(self.root, rel) {
                     self.directory(&path, depth + 1)?;
                 }
-            } else if !is_os_metadata_file(entry.file_name().to_str().unwrap_or_default()) {
-                self.file(&path, rel)?;
+            } else if let Some(language) = language
+                && !is_os_metadata_file(name.to_str().unwrap_or_default())
+            {
+                self.file(&path, rel, language)?;
             }
         }
         Ok(())
     }
 
-    fn file(&mut self, path: &Path, rel: &str) -> Result<(), Failure> {
+    fn file(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        language: tree_sitter::Language,
+    ) -> Result<(), Failure> {
         self.files += 1;
         if self.files > self.limits.files {
             return Err(Failure::Budget("source file count cap", None));
         }
         let source = self.read_source(path)?;
-        let tree = self.parse(path, &source)?;
+        let tree = match self.parse(path, &source, language) {
+            Ok(tree) => tree,
+            Err(Failure::Syntax(_)) => {
+                if self.unparsed_files.len() == 128 {
+                    return Err(Failure::Budget("unparsed file count cap", None));
+                }
+                self.unparsed_files.push(rel.to_owned());
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let bindings = Bindings::collect(&tree, &source, || self.check())?;
         let mut candidates = Vec::new();
         let mut calls_per_line: HashMap<_, usize> = HashMap::new();
@@ -263,9 +310,13 @@ impl Scan<'_> {
     }
 
     fn read_source(&mut self, path: &Path) -> Result<String, Failure> {
-        let file = crate::remediation::open_canonical_regular(path)
+        let (file, metadata) = self
+            .read_root
+            .as_ref()
+            .map_err(|err| file_error(self.root, err))?
+            .file(path)
             .map_err(|err| file_error(path, err))?;
-        let len = file.metadata().map_err(|err| file_error(path, err))?.len();
+        let len = metadata.len();
         let available = self.limits.total_bytes - self.bytes;
         if len > self.limits.file_bytes as u64 {
             return Err(Failure::Budget(
@@ -296,9 +347,12 @@ impl Scan<'_> {
         String::from_utf8(source).map_err(|err| file_error(path, err.utf8_error()))
     }
 
-    fn parse(&mut self, path: &Path, source: &str) -> Result<Tree, Failure> {
-        let language =
-            sink_catalog::grammar(path).ok_or_else(|| file_error(path, "unsupported grammar"))?;
+    fn parse(
+        &mut self,
+        path: &Path,
+        source: &str,
+        language: tree_sitter::Language,
+    ) -> Result<Tree, Failure> {
         let parser = match self.parsers.entry(language) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -324,7 +378,7 @@ impl Scan<'_> {
             progress,
         );
         self.check()?;
-        tree.ok_or_else(|| file_error(path, "Tree-sitter parse failed"))
+        tree.ok_or_else(|| Failure::Syntax(format!("{path:?}: Tree-sitter parse failed")))
     }
 }
 
@@ -406,6 +460,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn ast_slice_static_read_root_rejects_links_and_replaced_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(base.join("outside.py"), "open(value)\n").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.py"), root.join("link.py")).unwrap();
+        let reader = crate::remediation::CanonicalReadRoot::open(&root).unwrap();
+        assert!(reader.file(&root.join("link.py")).is_err());
+        assert!(reader.file(&base.join("outside.py")).is_err());
+        std::fs::rename(&root, base.join("old-repo")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(reader.verify().is_err());
+    }
+
+    #[test]
+    fn ast_slice_syntax_errors_retain_candidates_in_other_files() {
+        let directory = fixture(&[
+            ("a-broken.py", "def missing(\n"),
+            ("b-valid.py", "def read(path):\n    return open(path)\n"),
+        ]);
+        let (scan, findings) = run(
+            &directory.path().canonicalize().unwrap(),
+            &AtomicBool::new(false),
+        );
+        assert!(scan.parse_error.is_none());
+        assert_eq!(scan.unparsed_files, ["a-broken.py"]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].file, "b-valid.py");
+    }
+
+    #[test]
     fn keeps_yarn_plugins_and_skips_yarn_build_artifacts() {
         let source = "import {exec} from 'node:child_process'; exec(input);";
         let directory = fixture(&[
@@ -482,10 +569,10 @@ mod tests {
     }
 
     #[test]
-    fn discovers_process_wrappers_with_non_forwarding_statements_and_try() {
+    fn ast_slice_discovers_process_wrappers_with_non_forwarding_statements_and_try() {
         let directory = fixture(&[(
             "entry.ts",
-            "import {exec} from 'node:child_process';\nfunction launch(value) { console.log('launch'); try { return exec(value); } catch { throw Error(); } }\nlaunch(input);",
+            "import {exec} from 'node:child_process';\nasync function launch(value) { console.log('launch'); try { const {stdout} = await exec(value); return stdout; } catch { throw Error(); } }\nlaunch(input);",
         )]);
         let (run, hits) = scan(&directory);
         assert!(run.parse_error.is_none());
@@ -838,11 +925,31 @@ def other():
         let (run, _) = run(&root, &AtomicBool::new(true));
         assert!(run.parse_error.as_ref().unwrap().contains("cancelled"));
         std::fs::write(root.join("bad.py"), "open(").unwrap();
-        let (run, _) = scan(&dir);
-        assert!(run.parse_error.as_ref().unwrap().contains("parse failed"));
+        let (run, hits) = scan(&dir);
+        assert!(run.parse_error.is_none());
+        assert_eq!(run.unparsed_files, ["bad.py"]);
+        assert_eq!(run.findings_count, 2);
+        assert_eq!(
+            hits.iter().map(|hit| hit.file.as_str()).collect::<Vec<_>>(),
+            ["a.py", "sub/b.py"]
+        );
         std::fs::write(root.join("bad.py"), [0xff]).unwrap();
         let (run, _) = scan(&dir);
         assert!(run.parse_error.as_ref().unwrap().contains("utf-8"));
+    }
+
+    #[test]
+    fn all_syntax_errors_fail_the_run_without_findings() {
+        let dir = fixture(&[("a.py", "open("), ("b.py", "def read(\n")]);
+        let (run, hits) = scan(&dir);
+        assert!(
+            run.parse_error
+                .as_deref()
+                .is_some_and(|error| error.contains("parse failed"))
+        );
+        assert_eq!(run.unparsed_files, ["a.py", "b.py"]);
+        assert_eq!(run.findings_count, 0);
+        assert!(hits.is_empty());
     }
 
     #[cfg(unix)]

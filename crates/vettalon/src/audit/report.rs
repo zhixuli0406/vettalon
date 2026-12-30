@@ -172,6 +172,15 @@ pub(super) fn render_scan_summary_with_policy(
                 run.engine,
                 detail
             ));
+        } else if !run.unparsed_files.is_empty() {
+            out.push_str(&tr!(
+                "  [部分解析] {} — {} 個發現（{} ms），略過 {} 個語法解析失敗的檔案\n",
+                "  [partial] {} — {} findings ({} ms), files skipped due to syntax errors: {}\n",
+                run.engine,
+                run.findings_count,
+                run.duration_ms,
+                run.unparsed_files.len()
+            ));
         } else {
             out.push_str(&tr!(
                 "  [完成] {} — {} 個發現（{} ms）\n",
@@ -1022,6 +1031,7 @@ mod tests {
                 intake: None,
             },
             engines_run: vec![EngineRun {
+                unparsed_files: Vec::new(),
                 engine: "gitleaks".to_string(),
                 findings_count: findings.len(),
                 duration_ms: 10,
@@ -1252,6 +1262,7 @@ mod tests {
     fn render_summary_marks_engine_parse_error() {
         let mut report = base_report(vec![]);
         report.engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: "cargo-audit".to_string(),
             findings_count: 0,
             duration_ms: 5,
@@ -1389,6 +1400,32 @@ mod tests {
         let text = with(Lang::En, || render_summary(&clean, Severity::High));
         assert!(text.contains("Result: PASS"));
         assert!(!has_cjk(&text), "Chinese text in English summary:\n{text}");
+    }
+
+    #[test]
+    fn render_summary_reports_partial_parse_coverage_in_both_languages() {
+        use crate::lang::{Lang, with};
+        let mut report = base_report(vec![]);
+        report.engines_run[0] = EngineRun {
+            engine: "tree-sitter-static".to_string(),
+            findings_count: 3,
+            duration_ms: 17,
+            parse_error: None,
+            timed_out: false,
+            unparsed_files: vec!["broken.py".to_string(), "broken.ts".to_string()],
+        };
+
+        let english = with(Lang::En, || render_summary(&report, Severity::High));
+        assert!(english.contains(
+            "[partial] tree-sitter-static — 3 findings (17 ms), files skipped due to syntax errors: 2"
+        ));
+        assert!(!english.contains("[done]    tree-sitter-static"));
+
+        let chinese = with(Lang::ZhTw, || render_summary(&report, Severity::High));
+        assert!(chinese.contains(
+            "[部分解析] tree-sitter-static — 3 個發現（17 ms），略過 2 個語法解析失敗的檔案"
+        ));
+        assert!(!chinese.contains("[完成] tree-sitter-static"));
     }
 
     #[test]
@@ -1784,6 +1821,7 @@ mod tests {
         let mut r = base_report(findings);
         r.profile.mode = ProfileMode::Deep;
         r.engines_run.extend(ran.iter().map(|m| EngineRun {
+            unparsed_files: Vec::new(),
             engine: format!("ai_audit[{m}]:src"),
             findings_count: 0,
             duration_ms: 5,

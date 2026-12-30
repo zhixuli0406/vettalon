@@ -1167,12 +1167,15 @@ impl<'tree, 'text> Bindings<'tree, 'text> {
                 "statement_block"
                 | "try_statement"
                 | "catch_clause"
+                | "lexical_declaration"
+                | "variable_declaration"
                 | "expression_statement"
                 | "return_statement"
                 | "await_expression"
                 | "parenthesized_expression" => {
                     pending.extend(children(node).filter(|child| child.kind() != "comment"));
                 }
+                "variable_declarator" => pending.extend(node.child_by_field_name("value")),
                 "call_expression" => {
                     if let Some(summary) = self.forwarded_call(node, &params, fuel) {
                         if result
@@ -1496,7 +1499,6 @@ pub(super) fn non_shell_binary(value: &str) -> bool {
             | "mv"
             | "mkdir"
             | "rm"
-            | "tar"
             | "zip"
             | "unzip"
             | "gzip"

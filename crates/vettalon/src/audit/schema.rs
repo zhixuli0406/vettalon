@@ -937,6 +937,9 @@ pub struct ScanProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineRun {
     pub engine: String,
+    /// Repository-relative sources skipped after a syntax error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unparsed_files: Vec<String>,
     pub findings_count: usize,
     pub duration_ms: u128,
     /// Set when the scanner ran but its output could not be parsed/trusted
@@ -2435,6 +2438,7 @@ mod tests {
                 intake: None,
             },
             engines_run: vec![EngineRun {
+                unparsed_files: Vec::new(),
                 engine: "gitleaks".to_string(),
                 findings_count: 0,
                 duration_ms: 10,

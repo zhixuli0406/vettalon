@@ -18,6 +18,13 @@ fn fixture(file: &str, line: u32, cwe: u32) -> Finding {
     f
 }
 
+fn test_limits() -> AstSliceLimits {
+    AstSliceLimits {
+        max_slice: Duration::from_secs(3),
+        ..AstSliceLimits::default()
+    }
+}
+
 fn outcome(root: &Path, file: &str, limits: AstSliceLimits) -> Outcome {
     let report = analyze(root, &[fixture(file, 1, 78)], limits);
     report.by_finding.into_values().next().unwrap().outcome
@@ -143,7 +150,7 @@ fn rejects_symlink_escape() {
     std::fs::write(&external, "0;").unwrap();
     std::os::unix::fs::symlink(&external, root.path().join("entry.js")).unwrap();
     assert_eq!(
-        outcome(root.path(), "entry.js", AstSliceLimits::default()),
+        outcome(root.path(), "entry.js", test_limits()),
         Outcome::Incomplete {
             reason: IncompleteReason::SymlinkEscape,
         }
@@ -161,7 +168,7 @@ fn inventory_is_conserved() {
         fixture("entry.js", 0, 77),
         fixture("entry.js", 1, 999),
     ];
-    let report = analyze(root.path(), &fs, AstSliceLimits::default());
+    let report = analyze(root.path(), &fs, test_limits());
     assert_eq!(
         (
             report.summary.total_units,
@@ -175,8 +182,12 @@ fn inventory_is_conserved() {
 
 #[test]
 fn tracks_exact_resource_boundaries() {
+    assert_eq!(
+        AstSliceLimits::default().max_slice,
+        Duration::from_millis(150)
+    );
     let root = tempfile::tempdir().unwrap();
-    let limits = AstSliceLimits::default();
+    let limits = test_limits();
     let file = root.path().join("entry.js");
     for n in [
         limits.max_file_bytes - 1,
@@ -473,11 +484,7 @@ fn clean_room_retention_distinguishes_output_integrity_from_classification() {
     let mut base = fixture_report(vec![finding]);
     let before = snapshot(&base);
     let root = tempfile::tempdir().unwrap();
-    base.ast_slice = Some(analyze(
-        root.path(),
-        &base.findings,
-        AstSliceLimits::default(),
-    ));
+    base.ast_slice = Some(analyze(root.path(), &base.findings, test_limits()));
     let misclassified = Outcome::Evaluated {
         classification: Class::GuardedOrBenignCandidate,
         chain: vec![],
@@ -546,7 +553,7 @@ fn assert_clean_room(root: &Path) {
             report.ast_slice = Some(analyze(
                 &dir.join(&case.case),
                 &report.findings,
-                AstSliceLimits::default(),
+                test_limits(),
             ));
             if case.positive {
                 positives += 1;
@@ -617,7 +624,7 @@ fn source_case(files: &[(&str, &str)], entry_line: u32, cwe: u32) -> Outcome {
     analyze(
         dir.path(),
         &[fixture(files[0].0, entry_line, cwe)],
-        AstSliceLimits::default(),
+        test_limits(),
     )
     .by_finding
     .into_values()
@@ -723,11 +730,7 @@ fn multiline_path_guard_preserves_cross_file_resolution_errors() {
 
         let mut report = fixture_report(vec![fixture("entry.js", 10, 22)]);
         let id = &report.findings[0].id;
-        report.ast_slice = Some(analyze(
-            dir.path(),
-            &report.findings,
-            AstSliceLimits::default(),
-        ));
+        report.ast_slice = Some(analyze(dir.path(), &report.findings, test_limits()));
         let slice = report.ast_slice.as_ref().unwrap();
         if let Some(reason) = reason {
             assert_eq!(slice.by_finding[id].outcome, Outcome::Incomplete { reason });
@@ -1049,11 +1052,11 @@ fn cumulative_budget_charges_unique_paths_and_failed_decoding() {
         AstSliceLimits::default().max_total_bytes_per_scan,
         64 * 1024 * 1024
     );
-    let source = "import {exec, execFile} from 'node:child_process';\nexec(user);\nexecFile('git', [user]);\n";
+    let source = "import {exec, execFile} from 'node:child_process';\nexec(user);\nexecFile('git', ['status', '--', user]);\n";
     let invalid = [0xff, b'\n'];
     let limits = AstSliceLimits {
         max_total_bytes_per_scan: source.len() + invalid.len(),
-        ..Default::default()
+        ..test_limits()
     };
     std::fs::write(dir.path().join("a.js"), source).unwrap();
     std::fs::write(dir.path().join("b.js"), invalid).unwrap();
@@ -1121,7 +1124,7 @@ fn duplicate_ids_and_saved_summary_mismatches_are_reconciled_independently() {
     let duplicates = analyze(
         dir.path(),
         &[finding.clone(), finding.clone()],
-        AstSliceLimits::default(),
+        test_limits(),
     );
     assert_eq!(duplicates.by_finding.len(), 1);
     assert_eq!(duplicates.summary.total_units, 1);
@@ -1131,11 +1134,7 @@ fn duplicate_ids_and_saved_summary_mismatches_are_reconciled_independently() {
     );
     let mut report = fixture_report(vec![finding]);
     assert!(validate_or_reconcile_ast_slice(&report).is_ok());
-    report.ast_slice = Some(analyze(
-        dir.path(),
-        &report.findings,
-        AstSliceLimits::default(),
-    ));
+    report.ast_slice = Some(analyze(dir.path(), &report.findings, test_limits()));
     assert!(validate_or_reconcile_ast_slice(&report).is_ok());
     for mismatch in 0..3 {
         let mut broken = report.clone();
@@ -1157,11 +1156,7 @@ fn ast_slice_scan_exit_matrix_covers_gate_severity_and_deep_availability() {
     use vettalon_contract::coverage::{IncompleteReason as RunReason, RunStatus};
     let dir = tempfile::tempdir().unwrap();
     let finding = fixture("missing.js", 1, 78);
-    let gap = analyze(
-        dir.path(),
-        std::slice::from_ref(&finding),
-        AstSliceLimits::default(),
-    );
+    let gap = analyze(dir.path(), std::slice::from_ref(&finding), test_limits());
     for mode in [Mode::Off, Mode::Shadow, Mode::Strict] {
         for allow in [false, true] {
             for gate in [None, Some(0), Some(1), Some(2)] {
@@ -1287,7 +1282,7 @@ fn python_inventory_and_import_boundaries() {
         let report = analyze(
             &root.join(directory),
             std::slice::from_ref(&finding),
-            AstSliceLimits::default(),
+            test_limits(),
         );
         assert_eq!(
             report.by_finding[&finding.id].outcome,
@@ -1296,11 +1291,7 @@ fn python_inventory_and_import_boundaries() {
         assert_eq!(exit_code(0, Mode::Strict, Some(&report)), 2);
     }
     let typed = fixture("typing.pyi", 1, 78);
-    let report = analyze(
-        &root,
-        std::slice::from_ref(&typed),
-        AstSliceLimits::default(),
-    );
+    let report = analyze(&root, std::slice::from_ref(&typed), test_limits());
     assert_eq!(
         report.by_finding[&typed.id].outcome,
         Outcome::Skipped {
@@ -1604,7 +1595,7 @@ fn python_intermediate_packages_share_parse_and_strict_gates() {
             }
             let finding = fixture(entry, 1, 22);
             let id = finding.id.clone();
-            let report = analyze(dir.path(), &[finding], AstSliceLimits::default());
+            let report = analyze(dir.path(), &[finding], test_limits());
             assert_eq!(
                 report.by_finding[&id].outcome,
                 Outcome::Incomplete { reason: expected }
@@ -1794,7 +1785,7 @@ fn python_containers_distinguish_shell_input_from_data_arguments() {
             Class::CorroboratedSinkFlow,
         ),
         (
-            "sp.run(['git', value], stdin=None, stdout=None)",
+            "sp.run(['git', 'status', '--', value], stdin=None, stdout=None)",
             Class::GuardedOrBenignCandidate,
         ),
         ("sp.run((value, 'status'))", Class::CorroboratedSinkFlow),
@@ -1970,7 +1961,7 @@ fn python_barrel_checks_relevant_reexports_without_expanding_unrelated_members()
     .unwrap();
     let read = || {
         let f = fixture("entry.py", 3, 22);
-        analyze(root, std::slice::from_ref(&f), AstSliceLimits::default()).by_finding[&f.id]
+        analyze(root, std::slice::from_ref(&f), test_limits()).by_finding[&f.id]
             .outcome
             .clone()
     };
@@ -2053,6 +2044,48 @@ fn imported_guards_accept_immutable_collections_and_relative_boundaries() {
         ),
         "{result:?}"
     );
+}
+
+#[test]
+fn python_two_hop_guard_forwarding_requires_stable_callable_bindings() {
+    let caller = "from guards import check\nfrom pathlib import Path\ndef run(name):\n    root = Path('/data').resolve()\n    file = Path(name).resolve()\n    if not check(file, root):\n        raise ValueError()\n    open(file)\n";
+    let predicate = "def contains(root, file):\n    return file.is_relative_to(root)\n";
+    for (helpers, guarded) in [
+        (
+            format!("{predicate}def check(file, root):\n    return contains(root, file)\n"),
+            true,
+        ),
+        (
+            "from predicate import contains\ndef check(file, root):\n    return contains(file=file, root=root)\n".to_owned(),
+            true,
+        ),
+        (
+            format!("{predicate}contains = unknown\ndef check(file, root):\n    return contains(root, file)\n"),
+            false,
+        ),
+        (
+            format!("{predicate}def relay(file, root):\n    return contains(root, file)\ndef check(file, root):\n    return relay(file, root)\n"),
+            false,
+        ),
+        (
+            "def check(file, root):\n    return unknown(root, file)\n".to_owned(),
+            false,
+        ),
+    ] {
+        let outcome = source_case(
+            &[("entry.py", caller), ("guards.py", &helpers), ("predicate.py", predicate)],
+            8,
+            22,
+        );
+        assert_eq!(
+            matches!(outcome, Outcome::Evaluated {
+                classification: Class::GuardedOrBenignCandidate,
+                ..
+            }),
+            guarded,
+            "{helpers}: {outcome:?}"
+        );
+    }
 }
 
 #[test]
@@ -2400,7 +2433,7 @@ fn zero_python_file_budget_precedes_reading_or_decoding_the_entry() {
             "entry.py",
             AstSliceLimits {
                 max_files_per_slice: 0,
-                ..AstSliceLimits::default()
+                ..test_limits()
             }
         ),
         Outcome::Incomplete {
@@ -2419,7 +2452,7 @@ fn zero_js_file_budget_precedes_reading_or_decoding_the_entry() {
             "entry.js",
             AstSliceLimits {
                 max_files_per_slice: 0,
-                ..AstSliceLimits::default()
+                ..test_limits()
             }
         ),
         Outcome::Incomplete {
@@ -2431,18 +2464,26 @@ fn zero_js_file_budget_precedes_reading_or_decoding_the_entry() {
 #[test]
 fn js_non_shell_apis_keep_interpreters_dynamic_binaries_and_unsafe_options_unproven() {
     for (statement, expected) in [
-        ("execFile('git', [value])", Class::GuardedOrBenignCandidate),
+        (
+            "const args = ['status', '--']; args.push(value); spawn('git', args)",
+            Class::GuardedOrBenignCandidate,
+        ),
+        (
+            "execFile('git', ['status', '--', value])",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("execFile('git', [value])", Class::CorroboratedSinkFlow),
         (
             "execFileSync('/usr/bin/git', [value])",
             Class::CorroboratedSinkFlow,
         ),
         (
             "spawn('git', [value], {shell: false})",
-            Class::GuardedOrBenignCandidate,
+            Class::CorroboratedSinkFlow,
         ),
         (
             "const args = [value]; spawnSync('git', args)",
-            Class::GuardedOrBenignCandidate,
+            Class::CorroboratedSinkFlow,
         ),
         (
             "execFile('bash', ['-c', value])",
@@ -2459,7 +2500,7 @@ fn js_non_shell_apis_keep_interpreters_dynamic_binaries_and_unsafe_options_unpro
         ("execFile(value, [])", Class::CorroboratedSinkFlow),
         (
             "const args = ['status']; args.push(value); spawn('git', args)",
-            Class::GuardedOrBenignCandidate,
+            Class::CorroboratedSinkFlow,
         ),
         ("spawn('nohup', [value])", Class::CorroboratedSinkFlow),
         ("spawn('npx', [value])", Class::CorroboratedSinkFlow),
@@ -2491,14 +2532,19 @@ fn js_non_shell_apis_keep_interpreters_dynamic_binaries_and_unsafe_options_unpro
 fn python_non_shell_sequence_tracking_rejects_interpreters_and_tainted_context() {
     for (body, line, expected) in [
         (
-            "subprocess.run(['git', user])",
+            "subprocess.run(['git', 'status', '--', user])",
             3,
             Class::GuardedOrBenignCandidate,
         ),
         (
+            "subprocess.run(['git', user])",
+            3,
+            Class::CorroboratedSinkFlow,
+        ),
+        (
             "subprocess.Popen(('git', user), shell=False, cwd='/tmp', env={'LANG': 'C'})",
             3,
-            Class::GuardedOrBenignCandidate,
+            Class::CorroboratedSinkFlow,
         ),
         (
             "subprocess.run(['sh', '-c', user])",
@@ -2533,7 +2579,7 @@ fn python_non_shell_sequence_tracking_rejects_interpreters_and_tainted_context()
         (
             "args = []\n    args.extend(['git', user])\n    subprocess.run(args)",
             5,
-            Class::GuardedOrBenignCandidate,
+            Class::CorroboratedSinkFlow,
         ),
         (
             "args = ['git']\n    args.extend(user)\n    subprocess.run(args, shell=True)",
@@ -3115,7 +3161,7 @@ fn python_argv_evaluation_across_conditional_updates_and_try() {
         let code = format!(
             "import subprocess
 def run(value):
-    argv = ['git']
+    argv = ['git', 'status', '--']
     if value:
         {update}
     try:
@@ -3370,8 +3416,9 @@ fn strict_node_process_options_require_literal_context_and_known_keys() {
             ),
             ("import launch from 'cross-spawn';", "launch"),
         ] {
-            let code =
-                format!("{import}\nfunction run(value) {{ {launch}('git', [value], {options}); }}");
+            let code = format!(
+                "{import}\nfunction run(value) {{ {launch}('git', ['status', '--', value], {options}); }}"
+            );
             let result = source_case(&[("entry.ts", &code)], 2, 78);
             assert!(
                 matches!(
@@ -3511,7 +3558,7 @@ fn launchers_validate_literal_urls_and_execa_checks_argv_and_options() {
         ),
         (
             "import {execa as launch} from 'execa';",
-            "launch('git', [value], {shell: false})",
+            "launch('git', ['status', '--', value], {shell: false})",
             Class::GuardedOrBenignCandidate,
         ),
         (
@@ -3526,7 +3573,7 @@ fn launchers_validate_literal_urls_and_execa_checks_argv_and_options() {
         ),
         (
             "import {execa as launch} from 'execa';",
-            "launch('git', [value], {cwd: value})",
+            "launch('git', ['status', '--', value], {cwd: value})",
             Class::Inconclusive,
         ),
         (
@@ -3835,7 +3882,7 @@ fn js_new_requires_a_static_imported_constructor() {
             true,
         ),
         ("import Ctor from './missing.js';", "", "", true),
-        ("import Ctor from 'unknown-package';", "", "", true),
+        ("import Ctor from 'unknown-package';", "", "", false),
         ("import { URL as Ctor } from 'node:url';", "", "", false),
         (
             "import { URLSearchParams as Ctor } from 'url';",
@@ -3884,6 +3931,519 @@ fn js_new_requires_a_static_imported_constructor() {
             );
         }
     }
+}
+
+#[test]
+fn js_opaque_constructor_preserves_independent_and_nested_sink_evidence() {
+    for (import, alias, expression) in [
+        (
+            "import { Widget } from 'external-kit';",
+            "",
+            "new Widget('fixed'); exec(input);",
+        ),
+        (
+            "import Widget from 'external-kit';",
+            "",
+            "new Widget(exec(input));",
+        ),
+        (
+            "import { Widget } from 'external-kit';",
+            "const Ctor = Widget;",
+            "new Ctor(); exec(input);",
+        ),
+        (
+            "import Widget from 'external-kit';",
+            "",
+            "const unused = new Widget(); exec(input);",
+        ),
+    ] {
+        let code = format!(
+            "import {{exec}} from 'node:child_process';\n{import}\n{alias}\nfunction run(input) {{ {expression} }}"
+        );
+        assert!(
+            matches!(
+                source_case(&[("entry.ts", &code)], 4, 78),
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn static_external_member_constructors_preserve_handler_sink_evidence() {
+    for imports in [
+        "import * as Kit from 'external-kit'; const server = new Kit.transports.Widget();",
+        "import Kit from 'external-kit'; const server = new Kit.transports.Widget();",
+        "const Kit = require('external-kit'); const Widget = Kit.Widget; const server = new Widget();",
+    ] {
+        let code = format!(
+            "import {{exec}} from 'node:child_process';\n{imports}\nserver.handle(input => exec(input));"
+        );
+        assert!(
+            matches!(
+                source_case(&[("entry.ts", &code)], 3, 78),
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ),
+            "{code}"
+        );
+    }
+    for construction in [
+        "Kit.transports = alternate; new Kit.transports.Widget();",
+        "Object.defineProperty(Kit, 'Widget', descriptor); new Kit.Widget();",
+        "Reflect.set(Kit.transports, 'Widget', replacement); new Kit.transports.Widget();",
+        "new Kit['Widget']();",
+        "new Kit.Proxy();",
+        r"new Kit.\u0050roxy();",
+    ] {
+        let code = format!("import Kit from 'external-kit';\n{construction}");
+        assert_eq!(
+            source_case(&[("entry.ts", &code)], 2, 78),
+            Outcome::Incomplete {
+                reason: IncompleteReason::DynamicImportUnresolved
+            },
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn local_class_static_field_writes_preserve_the_constructor_binding() {
+    for (write, complete) in [
+        ("Service.instance = new Service();", true),
+        ("Service = other; new Service();", false),
+        ("Service.__proto__ = other; new Service();", false),
+        ("Service[key] = other; new Service();", false),
+        (
+            "Object.setPrototypeOf(Service, other); new Service();",
+            false,
+        ),
+    ] {
+        let entry = format!(
+            "import {{exec}} from 'node:child_process';\nimport Kit from 'external-kit';\nclass Service {{ constructor() {{ new Kit.transports.Widget(); }} }}\n{write}\nexec(input);"
+        );
+        let outcome = source_case(&[("entry.ts", &entry)], 5, 78);
+        if complete {
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Evaluated {
+                        classification: Class::CorroboratedSinkFlow,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved,
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn subpackage_metadata_cannot_supply_a_guard_or_escape_the_scan_root() {
+    for (argument, expected) in [
+        ("input", Class::CorroboratedSinkFlow),
+        ("'fixed-command'", Class::Inconclusive),
+    ] {
+        let entry = format!(
+            "import {{exec}} from 'node:child_process';\nconst pkg = require('../package.json');\nfunction run(input) {{ observe(pkg); return exec({argument}); }}"
+        );
+        let outcome = source_case(&[("entry.js", &entry)], 3, 78);
+        assert!(
+            matches!(outcome, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{outcome:?}"
+        );
+    }
+    let entry = "import Client from 'external-kit';\nnew Client();";
+    assert_eq!(
+        source_case(
+            &[
+                ("entry.ts", entry),
+                ("tsconfig.json", r#"{"extends":"../tsconfig.json"}"#),
+            ],
+            2,
+            78
+        ),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved,
+        }
+    );
+}
+
+#[test]
+fn wrapper_argument_proofs_preserve_argv_and_options_through_two_calls() {
+    let entry = "import {execFile} from 'node:child_process';\nfunction run(program, argv, options) { return execFile(program, argv, options); }\nfunction relay(program, argv, options) { return run(program, argv, options); }\nfunction handler(input) { relay('git', ['status', '--', input], {shell: false}); }";
+    assert!(matches!(
+        source_case(&[("entry.js", entry)], 4, 78),
+        Outcome::Evaluated {
+            classification: Class::GuardedOrBenignCandidate,
+            ..
+        }
+    ));
+    let unsafe_arguments = entry.replace("['status', '--', input]", "[input]");
+    assert!(matches!(
+        source_case(&[("entry.js", &unsafe_arguments)], 4, 78),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    for (arguments, expected) in [
+        (
+            "['git', 'status', '--'] + [value]",
+            Class::GuardedOrBenignCandidate,
+        ),
+        ("['git', value]", Class::CorroboratedSinkFlow),
+    ] {
+        let entry = format!(
+            "import subprocess\ndef run(argv):\n    return subprocess.run(argv, shell=False)\ndef relay(argv):\n    return run(argv)\ndef handler(value):\n    return relay({arguments})\n"
+        );
+        let outcome = source_case(&[("entry.py", &entry)], 7, 78);
+        assert!(
+            matches!(outcome, Outcome::Evaluated { classification, .. } if classification == expected),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn python_relative_wildcard_targets_must_have_static_local_exports() {
+    let entry = "from package import read\ndef run(path):\n    return read(path)\n";
+    let files = [
+        ("entry.py", entry),
+        ("package/__init__.py", "from .values import *\n"),
+        (
+            "package/values.py",
+            "def read(path):\n    return open(path)\n",
+        ),
+    ];
+    assert!(matches!(
+        source_case(&files, 3, 22),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    for module in [
+        "tag = True\n__all__ = list(names)\n",
+        "import importlib as loader\ntag = loader.import_module(name)\n",
+        "from external_package import *\n",
+        "import sys\nsys.path.append(location)\ntag = True\n",
+    ] {
+        let files = [files[0], files[1], ("package/values.py", module)];
+        assert_eq!(
+            source_case(&files, 3, 22),
+            Outcome::Incomplete {
+                reason: IncompleteReason::DynamicImportUnresolved
+            },
+            "{module}"
+        );
+    }
+}
+
+#[test]
+fn js_opaque_constructor_blocks_data_control_and_side_effect_proofs() {
+    for body in [
+        "const value = new Widget(); if (value.ready) exec('fixed');",
+        "const settings = {cwd: '/srv'}; new Widget(settings); execFile('git', ['status'], settings);",
+        "new Widget(); execFile('git', ['status']);",
+        "const value = new Widget(); use(value); execFile('git', ['status']);",
+    ] {
+        let code = format!(
+            "import {{exec, execFile}} from 'node:child_process';\nimport Widget from 'external-kit';\nfunction run() {{ {body} }}"
+        );
+        let result = source_case(&[("entry.ts", &code)], 3, 78);
+        assert!(
+            matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::Inconclusive,
+                    ..
+                }
+            ),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn js_opaque_constructor_requires_proven_external_provenance() {
+    let entry = "import {Widget} from 'external-kit';\nfunction run() { new Widget(); }";
+    let dynamic = "export const Widget = factory();";
+    let unresolved = Outcome::Incomplete {
+        reason: IncompleteReason::DynamicImportUnresolved,
+    };
+    for files in [
+        vec![("tsconfig.json", "{ broken")],
+        vec![("tsconfig.json", r#"{"extends":["settings"]}"#)],
+        vec![("package.json", "{ broken")],
+        vec![
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"external-kit":["local.ts"]}}}"#,
+            ),
+            ("local.ts", dynamic),
+        ],
+        vec![
+            ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#),
+            ("src/external-kit.ts", dynamic),
+        ],
+        vec![
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/kit/package.json",
+                r#"{"name":"external-kit","exports":"./index.ts"}"#,
+            ),
+            ("packages/kit/index.ts", dynamic),
+        ],
+        vec![
+            (
+                "package.json",
+                r#"{"name":"external-kit","exports":"./index.ts"}"#,
+            ),
+            ("index.ts", dynamic),
+        ],
+        vec![("node_modules/external-kit/index.ts", dynamic)],
+        vec![
+            (
+                "package.json",
+                r#"{"dependencies":{"external-kit":"file:./kit"}}"#,
+            ),
+            ("kit/index.ts", dynamic),
+        ],
+    ] {
+        let mut fixture = vec![("entry.ts", entry)];
+        fixture.extend(files);
+        assert_eq!(source_case(&fixture, 2, 78), unresolved, "{fixture:?}");
+    }
+    let package = r#"{"workspaces":["packages/*"]}"#;
+    let member = r#"{"name":"external-kit","exports":"./index.ts"}"#;
+    assert!(matches!(
+        source_case(
+            &[
+                ("entry.ts", entry),
+                ("package.json", package),
+                ("packages/kit/package.json", member),
+                ("packages/kit/index.ts", "export class Widget {}"),
+            ],
+            2,
+            78
+        ),
+        Outcome::Evaluated { .. }
+    ));
+    let import = "import {Widget} from '#kit';\nfunction run() { new Widget(); }";
+    assert_eq!(
+        source_case(
+            &[
+                ("entry.ts", import),
+                ("package.json", r##"{"imports":{"#kit":"./index.ts"}}"##),
+                ("index.ts", dynamic),
+            ],
+            2,
+            78
+        ),
+        unresolved
+    );
+}
+
+#[test]
+fn js_constructor_and_regular_demand_share_an_import_without_losing_dependencies() {
+    let entry = "import {Widget, helper} from './local';\nfunction run(input) { new Widget(); helper(input); }";
+    let module = "export class Widget {}\nexport function helper(name) { import(name); }";
+    assert_eq!(
+        source_case(&[("entry.ts", entry), ("local.ts", module)], 2, 78),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn js_constructor_and_reexport_demands_check_initializers_and_reachable_methods() {
+    let entry = "import {Local} from './barrel'; import {exec} from 'node:child_process';\nfunction run(input) { new Local(); exec(input); }";
+    let barrel = "export {Local} from './local';";
+    for (body, incomplete) in [
+        (
+            "constructor() {} unused() { new namespace.Factory(); }",
+            false,
+        ),
+        (
+            "constructor() { this.helper(); } helper() { new namespace.Factory(); }",
+            true,
+        ),
+    ] {
+        let class = format!("export class Local {{ {body} }}");
+        let result = source_case(
+            &[
+                ("entry.ts", entry),
+                ("barrel.ts", barrel),
+                ("local.ts", &class),
+            ],
+            2,
+            78,
+        );
+        if incomplete {
+            assert_eq!(
+                result,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved
+                }
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Outcome::Evaluated {
+                    classification: Class::CorroboratedSinkFlow,
+                    ..
+                }
+            ));
+        }
+    }
+    let unused = "import {Local} from './barrel'; import {exec} from 'node:child_process';\nfunction run(input: Local) { exec(input); }";
+    let class = "export class Local { constructor() { new namespace.Factory(); } }";
+    assert!(matches!(
+        source_case(
+            &[
+                ("entry.ts", unused),
+                ("barrel.ts", barrel),
+                ("local.ts", class)
+            ],
+            2,
+            78
+        ),
+        Outcome::Evaluated {
+            classification: Class::CorroboratedSinkFlow,
+            ..
+        }
+    ));
+    let initializer = format!("new namespace.Factory(); {class}");
+    assert_eq!(
+        source_case(
+            &[
+                ("entry.ts", unused),
+                ("barrel.ts", barrel),
+                ("local.ts", &initializer)
+            ],
+            2,
+            78
+        ),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn js_opaque_constructor_cannot_bypass_symlinked_package_code() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = "import Widget from 'external-kit'; new Widget();";
+    std::fs::write(root.path().join("entry.ts"), entry).unwrap();
+    std::fs::create_dir(root.path().join("node_modules")).unwrap();
+    std::fs::create_dir(root.path().join("local")).unwrap();
+    std::fs::write(
+        root.path().join("local/index.ts"),
+        "export default factory();",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../local", root.path().join("node_modules/external-kit")).unwrap();
+    assert_eq!(
+        outcome(root.path(), "entry.ts", test_limits()),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+}
+
+#[test]
+fn python_package_child_reexport_preserves_static_and_dynamic_resolution() {
+    let entry =
+        "from package import child\ndef run(path):\n    return open(path) if child else None\n";
+    let child = "tag = 'local module'\n";
+    for (initializer, incomplete) in [
+        ("from . import child as child\n", false),
+        ("from . import child\n", false),
+        ("if enabled:\n    from . import child\n", true),
+        ("from .other import child\n", true),
+        ("from . import child\nchild = other\n", true),
+        (
+            "def __getattr__(name): return other\nfrom . import child\n",
+            true,
+        ),
+        ("from . import child\nfrom .other import *\n", true),
+        (
+            "from . import child\nimport sys\nsys.path.append('/somewhere')\n",
+            true,
+        ),
+        (
+            "from . import child\nimport importlib\nimportlib.import_module(name)\n",
+            true,
+        ),
+    ] {
+        let result = source_case(
+            &[
+                ("entry.py", entry),
+                ("package/__init__.py", initializer),
+                ("package/child.py", child),
+            ],
+            3,
+            22,
+        );
+        if incomplete {
+            assert_eq!(
+                result,
+                Outcome::Incomplete {
+                    reason: IncompleteReason::DynamicImportUnresolved
+                },
+                "{initializer}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Outcome::Evaluated {
+                        classification: Class::CorroboratedSinkFlow,
+                        ..
+                    }
+                ),
+                "{initializer}: {result:?}"
+            );
+        }
+    }
+    let dynamic_child = "import importlib\nimportlib.import_module(name)\n";
+    assert_eq!(
+        source_case(
+            &[
+                ("entry.py", entry),
+                ("package/__init__.py", "from . import child\n"),
+                ("package/child.py", dynamic_child),
+            ],
+            3,
+            22
+        ),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
+    let modifies_imports = "import sys as runtime\ndef run(path):\n    runtime.modules['child'] = replacement\n    return open(path)\n";
+    assert_eq!(
+        source_case(&[("entry.py", modifies_imports)], 4, 22),
+        Outcome::Incomplete {
+            reason: IncompleteReason::DynamicImportUnresolved
+        }
+    );
 }
 
 #[test]
@@ -4009,15 +4569,15 @@ fn process_constant_arguments_do_not_override_option_checks() {
             Class::Inconclusive,
         ),
         (
-            "subprocess.run(['git', value], input=value)",
+            "subprocess.run(['git', 'status', '--', value], input=value)",
             Class::Inconclusive,
         ),
         (
-            "subprocess.run(['git', value], env=value)",
+            "subprocess.run(['git', 'status', '--', value], env=value)",
             Class::Inconclusive,
         ),
         (
-            "subprocess.run(['git', value], cwd=value)",
+            "subprocess.run(['git', 'status', '--', value], cwd=value)",
             Class::Inconclusive,
         ),
         (

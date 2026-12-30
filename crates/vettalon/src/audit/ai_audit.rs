@@ -1104,6 +1104,7 @@ fn module_engine_run(
     err: Option<String>,
 ) -> EngineRun {
     EngineRun {
+        unparsed_files: Vec::new(),
         engine: format!("ai_audit:{}", module.module_path),
         findings_count: count,
         duration_ms: ms,
