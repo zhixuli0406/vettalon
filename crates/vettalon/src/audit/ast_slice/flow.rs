@@ -22,6 +22,7 @@ struct Flow<'a> {
     remaining_hops: usize,
     local_depth: usize,
     bindings: RefCell<BTreeMap<&'a Path, super::super::sink_catalog::Bindings<'a, 'a>>>,
+    forwarding: BTreeMap<(&'a Path, usize), ForwardingIndex<'a>>,
 }
 
 struct ImportBudget<'a> {
@@ -32,15 +33,28 @@ struct ImportBudget<'a> {
 type Result<T> = std::result::Result<T, IncompleteReason>;
 
 #[derive(Clone, Copy)]
-struct LiteralArgument {
+struct LiteralArgument<'a> {
+    literal: bool,
     string: bool,
-    non_shell_binary: bool,
+    command: Option<&'a str>,
+    argv: Option<ArgvProof>,
+    shell: Option<bool>,
 }
 
-type LiteralArguments<'a> = BTreeMap<&'a str, LiteralArgument>;
+type LiteralArguments<'a> = BTreeMap<&'a str, LiteralArgument<'a>>;
+
+#[derive(Clone, Copy)]
+struct ArgvProof {
+    literal: bool,
+    git_operands: bool,
+}
 
 fn field<'a>(node: Node<'a>, name: &str) -> Option<Node<'a>> {
     node.child_by_field_name(name)
+}
+
+fn encloses(outer: Node<'_>, inner: Node<'_>) -> bool {
+    outer.start_byte() <= inner.start_byte() && outer.end_byte() >= inner.end_byte()
 }
 
 fn step(path: &Path, module: &Module, node: Node<'_>) -> Step {
@@ -219,7 +233,12 @@ fn mutation_or_shadow(
     if Some(node) == allow {
         return false;
     }
-    let target = match node.kind() {
+    mutation_target(node).is_some_and(|target| contains_identifier(module, target, name, deadline))
+        || children(node).any(|child| mutation_or_shadow(module, child, name, allow, deadline))
+}
+
+fn mutation_target(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
         "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
             field(node, "left")
         }
@@ -230,9 +249,84 @@ fn mutation_or_shadow(
         "function_expression" => field(node, "name"),
         "formal_parameters" => Some(node),
         _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ForwardingIndex<'a> {
+    uses: BTreeMap<&'a str, usize>,
+    writes: BTreeSet<&'a str>,
+    parameter_names: BTreeMap<&'a str, usize>,
+    dynamic_scope: bool,
+}
+
+fn identifier_names<'a>(
+    module: &'a Module,
+    root: Node<'a>,
+    names: &mut BTreeSet<&'a str>,
+    deadline: Deadline,
+) -> Result<()> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        deadline.check()?;
+        if matches!(
+            node.kind(),
+            "identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ) {
+            names.insert(module.text(node));
+        }
+        pending.extend(children(node));
+    }
+    Ok(())
+}
+
+fn index_forwarding<'a>(
+    module: &'a Module,
+    function: Node<'a>,
+    body: Node<'a>,
+    params: &[Node<'a>],
+    deadline: Deadline,
+) -> Result<ForwardingIndex<'a>> {
+    let mut index = ForwardingIndex {
+        dynamic_scope: has_dynamic_scope(module, function, deadline),
+        ..ForwardingIndex::default()
     };
-    target.is_some_and(|target| contains_identifier(module, target, name, deadline))
-        || children(node).any(|child| mutation_or_shadow(module, child, name, allow, deadline))
+    if index.dynamic_scope {
+        deadline.check()?;
+        return Ok(index);
+    }
+    for &param in params {
+        let mut names = BTreeSet::new();
+        let binding = field(param, "pattern")
+            .or_else(|| field(param, "left"))
+            .unwrap_or(param);
+        identifier_names(module, binding, &mut names, deadline)?;
+        let mut pending = vec![param];
+        while let Some(node) = pending.pop() {
+            deadline.check()?;
+            if let Some(target) = mutation_target(node) {
+                identifier_names(module, target, &mut names, deadline)?;
+            }
+            pending.extend(children(node));
+        }
+        for name in names {
+            *index.parameter_names.entry(name).or_default() += 1;
+        }
+    }
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        deadline.check()?;
+        if matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
+            *index.uses.entry(module.text(node)).or_default() += 1;
+        }
+        if let Some(target) = mutation_target(node) {
+            identifier_names(module, target, &mut index.writes, deadline)?;
+        }
+        pending.extend(children(node));
+    }
+    Ok(index)
 }
 
 fn simple_scope(
@@ -421,6 +515,22 @@ fn cjs_member<'a>(module: &'a Module, node: Node<'a>) -> Option<(Node<'a>, Optio
 }
 
 impl<'a> Flow<'a> {
+    fn opaque_can_affect_sink(&self, path: &Path, call: Node<'_>) -> bool {
+        self.slice.opaque_metadata_import
+            || self.slice.opaque_constructors.iter().any(|(owner, sites)| {
+                let root = self.slice.files[owner].tree.root_node();
+                owner != path
+                    || sites.iter().any(|&(start, end)| {
+                        self.deadline.check().is_err()
+                            || root
+                                .named_descendant_for_byte_range(start, end)
+                                .filter(|node| node.kind() == "new_expression")
+                                .and_then(|site| field(site, "arguments"))
+                                .is_none_or(|arguments| !encloses(arguments, call))
+                    })
+            })
+    }
+
     fn follow_spec(
         &self,
         path: &'a Path,
@@ -827,7 +937,7 @@ impl<'a> Flow<'a> {
         path: &'a Path,
         module: &'a Module,
         call: Node<'a>,
-        bound: &LiteralArguments<'_>,
+        bound: &LiteralArguments<'a>,
         chain: &[Step],
     ) -> Result<()> {
         self.deadline.check()?;
@@ -850,6 +960,13 @@ impl<'a> Flow<'a> {
             Target::Via(..) => unreachable!("cross-file hops were collected"),
             Target::Builtin(spec, name) => {
                 let class = self.sink_class(path, module, call, (spec, name), &args, bound)?;
+                let class = if class == Class::GuardedOrBenignCandidate
+                    && self.opaque_can_affect_sink(path, call)
+                {
+                    Class::Inconclusive
+                } else {
+                    class
+                };
                 if class > self.best.0 {
                     self.best = (class, chain);
                 }
@@ -865,14 +982,25 @@ impl<'a> Flow<'a> {
                     return Ok(());
                 }
                 if let Some(body) = field(function, "body") {
-                    let params = || {
-                        field(function, "parameters")
-                            .into_iter()
-                            .flat_map(children)
-                            .chain(field(function, "parameter"))
-                    };
+                    let params: Vec<_> = field(function, "parameters")
+                        .into_iter()
+                        .flat_map(children)
+                        .chain(field(function, "parameter"))
+                        .collect();
                     let mut forwarded = LiteralArguments::new();
-                    for (param, arg) in params().zip(args.iter().copied()) {
+                    let scope = match self.forwarding.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(index_forwarding(
+                                target_module,
+                                function,
+                                body,
+                                &params,
+                                self.deadline,
+                            )?)
+                        }
+                    };
+                    for (param, arg) in params.into_iter().zip(args.iter().copied()) {
                         self.deadline.check()?;
                         if arg.kind() == "spread_element" {
                             break;
@@ -883,29 +1011,18 @@ impl<'a> Flow<'a> {
                             continue;
                         };
                         let name = target_module.text(binding);
-                        if literal_for(module, arg, bound, self.deadline)
-                            && !params().filter(|&other| other != param).any(|other| {
-                                let binding = field(other, "pattern")
-                                    .or_else(|| field(other, "left"))
-                                    .unwrap_or(other);
-                                contains_identifier(target_module, binding, name, self.deadline)
-                                    || mutation_or_shadow(
-                                        target_module,
-                                        other,
-                                        name,
-                                        None,
-                                        self.deadline,
-                                    )
-                            })
-                            && !mutation_or_shadow(target_module, body, name, None, self.deadline)
+                        if !scope.dynamic_scope
+                            && scope.parameter_names.get(name) == Some(&1)
+                            && !scope.writes.contains(name)
+                            && let Some(value) = forwarded_argument(
+                                module,
+                                arg,
+                                bound,
+                                self.deadline,
+                                self.family == Family::Command && scope.uses.get(name) == Some(&1),
+                            )
                         {
-                            forwarded.insert(
-                                name,
-                                LiteralArgument {
-                                    string: constant_string(module, arg, bound, self.deadline),
-                                    non_shell_binary: non_shell_literal(module, arg, bound),
-                                },
-                            );
+                            forwarded.insert(name, value);
                         }
                     }
                     if let Some(name) = field(function, "name") {
@@ -932,7 +1049,7 @@ impl<'a> Flow<'a> {
         module: &'a Module,
         root: Node<'a>,
         line: Option<usize>,
-        bound: &LiteralArguments<'_>,
+        bound: &LiteralArguments<'a>,
         chain: &[Step],
     ) -> Result<()> {
         self.deadline.check()?;
@@ -973,16 +1090,20 @@ fn literal_for(
     deadline: Deadline,
 ) -> bool {
     literal(module, arg, deadline)
-        || (arg.kind() == "identifier" && bound.contains_key(module.text(arg)))
+        || (arg.kind() == "identifier"
+            && bound.get(module.text(arg)).is_some_and(|arg| arg.literal))
 }
 
-fn non_shell_literal(module: &Module, node: Node<'_>, bound: &LiteralArguments<'_>) -> bool {
+fn static_command<'a>(
+    module: &'a Module,
+    node: Node<'a>,
+    bound: &LiteralArguments<'a>,
+    deadline: Deadline,
+) -> Option<&'a str> {
     let node = unwrap_node(node);
-    specifier(module, node).is_some_and(super::super::sink_catalog::non_shell_binary)
-        || (node.kind() == "identifier"
-            && bound
-                .get(module.text(node))
-                .is_some_and(|arg| arg.non_shell_binary))
+    specifier(module, node)
+        .or_else(|| bound.get(module.text(node)).and_then(|arg| arg.command))
+        .or_else(|| stable_const(module, node, deadline).and_then(|node| specifier(module, node)))
 }
 
 fn constant_string(
@@ -1121,6 +1242,7 @@ pub(super) fn classify(
         remaining_hops: max_hops,
         local_depth: 0,
         bindings: RefCell::default(),
+        forwarding: BTreeMap::new(),
     };
     let module = &slice.files[&slice.entry];
     flow.walk_calls(
@@ -1695,16 +1817,10 @@ fn tracked_collection<'a>(
     }
     let initializer = stable_const(module, node, deadline)?;
     let name = module.text(node);
-    let mut stable = true;
-    let checked: Result<()> = super::super::sink_catalog::walk(&module.tree, |reference| {
-        deadline.check()?;
-        if reference != node
-            && matches!(
-                reference.kind(),
-                "identifier" | "shorthand_property_identifier"
-            )
-            && module.text(reference) == name
-        {
+    for &key in module.js_names(name, deadline).ok()? {
+        deadline.check().ok()?;
+        let reference = module.node(key)?;
+        if reference != node {
             let push = allow_push
                 && initializer.kind() == "array"
                 && reference.parent().is_some_and(|member| {
@@ -1717,7 +1833,7 @@ fn tracked_collection<'a>(
                                 && field(call, "function") == Some(member)
                         })
                 });
-            stable &= push
+            let stable = push
                 || initializer
                     .parent()
                     .and_then(|binding| field(binding, "name"))
@@ -1727,10 +1843,163 @@ fn tracked_collection<'a>(
                         .and_then(|binding| binding.parent())
                         .and_then(|decl| decl.parent())
                         .is_some_and(|statement| statement.kind() == "export_statement");
+            if !stable {
+                return None;
+            }
         }
-        Ok(())
-    });
-    (checked.is_ok() && stable).then_some(initializer)
+    }
+    Some(initializer)
+}
+
+fn literal_argv_parts<'a>(
+    module: &'a Module,
+    expression: Node<'a>,
+    fuel: u8,
+    deadline: Deadline,
+) -> Option<Vec<Node<'a>>> {
+    deadline.check().ok()?;
+    let expression = unwrap_node(expression);
+    if expression.kind() == "identifier" && fuel > 0 {
+        let value = tracked_collection(module, expression, deadline, false)?;
+        return literal_argv_parts(module, value, fuel - 1, deadline);
+    }
+    if expression.kind() == "array" {
+        let items: Vec<_> = children(expression).take(129).collect();
+        return (items.len() <= 128 && items.iter().all(|item| item.kind() != "spread_element"))
+            .then_some(items);
+    }
+    if expression.kind() != "call_expression" || fuel == 0 {
+        return None;
+    }
+    let mut parts = literal_argv_parts(
+        module,
+        method(module, expression, "concat")?,
+        fuel - 1,
+        deadline,
+    )?;
+    let arguments = field(expression, "arguments")?;
+    for item in children(arguments) {
+        parts.extend(literal_argv_parts(module, item, fuel - 1, deadline)?);
+        if parts.len() > 128 {
+            return None;
+        }
+    }
+    Some(parts)
+}
+
+fn argv_proof<'a>(
+    module: &'a Module,
+    expression: Node<'a>,
+    bound: &LiteralArguments<'a>,
+    deadline: Deadline,
+) -> Option<ArgvProof> {
+    let expression = unwrap_node(expression);
+    let items = if expression.kind() == "identifier" {
+        if let Some(proof) = bound.get(module.text(expression)).and_then(|arg| arg.argv) {
+            return Some(proof);
+        }
+        let initializer = tracked_collection(module, expression, deadline, true)?;
+        let mut items = literal_argv_parts(module, initializer, 2, deadline)?;
+        let declaration = initializer.parent()?.parent()?;
+        let block = declaration.parent()?;
+        let function = enclosing_function(expression);
+        let mut pushes = Vec::new();
+        for &key in module.js_names(module.text(expression), deadline).ok()? {
+            deadline.check().ok()?;
+            let reference = module.node(key)?;
+            if let Some(node) = reference.parent().and_then(|member| member.parent())
+                && method(module, node, "push") == Some(reference)
+            {
+                let valid = enclosing_function(node) == function
+                    && node.parent().is_some_and(|stmt| {
+                        stmt.kind() == "expression_statement" && stmt.parent() == Some(block)
+                    })
+                    && declaration.end_byte() < node.start_byte()
+                    && node.end_byte() < expression.start_byte();
+                if !valid {
+                    return None;
+                }
+                pushes.push(node);
+            }
+        }
+        pushes.sort_by_key(Node::start_byte);
+        for push in pushes {
+            for item in children(field(push, "arguments")?) {
+                if item.kind() == "spread_element" || items.len() == 128 {
+                    return None;
+                }
+                items.push(item);
+            }
+        }
+        items
+    } else {
+        literal_argv_parts(module, expression, 2, deadline)?
+    };
+    let git_operands = items.len() >= 2
+        && specifier(module, items[0]) == Some("status")
+        && specifier(module, items[1]) == Some("--");
+    Some(ArgvProof {
+        literal: items.iter().all(|item| literal(module, *item, deadline)),
+        git_operands,
+    })
+}
+
+fn known_options<'a>(
+    module: &'a Module,
+    node: Node<'a>,
+    bound: &LiteralArguments<'a>,
+    deadline: Deadline,
+) -> Option<bool> {
+    let node = unwrap_node(node);
+    if node.kind() != "identifier" {
+        return (node.kind() == "object")
+            .then(|| shell_option(module, Some(node), deadline))
+            .flatten();
+    }
+    if let Some(value) = bound.get(module.text(node)).and_then(|arg| arg.shell) {
+        return Some(value);
+    }
+    let value = stable_const(module, node, deadline)?;
+    let binding = field(value.parent()?, "name")?;
+    let declaration = binding.parent()?.parent()?;
+    if declaration
+        .parent()
+        .is_some_and(|parent| parent.kind() == "export_statement")
+    {
+        return None;
+    }
+    for &key in module.js_names(module.text(node), deadline).ok()? {
+        deadline.check().ok()?;
+        let reference = module.node(key)?;
+        if reference != node && reference != binding {
+            return None;
+        }
+    }
+    (value.kind() == "object")
+        .then(|| shell_option(module, Some(value), deadline))
+        .flatten()
+}
+
+fn forwarded_argument<'a>(
+    module: &'a Module,
+    arg: Node<'a>,
+    bound: &LiteralArguments<'a>,
+    deadline: Deadline,
+    command_options: bool,
+) -> Option<LiteralArgument<'a>> {
+    let value = LiteralArgument {
+        literal: literal_for(module, arg, bound, deadline),
+        string: constant_string(module, arg, bound, deadline),
+        command: static_command(module, arg, bound, deadline),
+        argv: command_options
+            .then(|| argv_proof(module, arg, bound, deadline))
+            .flatten(),
+        shell: command_options
+            .then(|| known_options(module, arg, bound, deadline))
+            .flatten(),
+    };
+    (value.literal || value.string || value.argv.is_some() || value.shell.is_some())
+        .then_some(value)
 }
 
 impl<'a> Flow<'a> {
@@ -1835,7 +2104,7 @@ impl<'a> Flow<'a> {
         call: Node<'a>,
         (spec, name): (&str, &str),
         args: &[Node<'a>],
-        bound: &LiteralArguments<'_>,
+        bound: &LiteralArguments<'a>,
     ) -> Result<Class> {
         let Some(&first) = args.first() else {
             return Ok(Class::Inconclusive);
@@ -1871,13 +2140,8 @@ impl<'a> Flow<'a> {
                         if command_guarded
                             && (args.len() == 1
                                 || args.len() == 2
-                                    && args[1].kind() == "object"
-                                    && shell_option(
-                                        module,
-                                        args.get(1).copied(),
-                                        self.deadline,
-                                    )
-                                    .is_some()) =>
+                                    && known_options(module, args[1], bound, self.deadline)
+                                        .is_some()) =>
                     {
                         Class::GuardedOrBenignCandidate
                     }
@@ -1893,33 +2157,26 @@ impl<'a> Flow<'a> {
                             args.get(1)
                         }
                         .copied();
-                        let constant_argv = argv.map(unwrap_node).is_some_and(|arg| {
-                            arg.kind() == "array" && literal(module, arg, self.deadline)
-                        });
+                        let proof =
+                            argv.and_then(|arg| argv_proof(module, arg, bound, self.deadline));
+                        let constant_argv = proof.is_some_and(|proof| proof.literal);
+                        let command = static_command(module, first, bound, self.deadline);
+                        let safe_operands = matches!(command, Some("git" | "git.exe"))
+                            && proof.is_some_and(|proof| proof.git_operands);
                         let dynamic = !command_guarded || argv.is_some() && !constant_argv;
-                        let safe_binary = non_shell_literal(module, first, bound);
-                        match shell_option(module, options, self.deadline) {
+                        let shell = match options {
+                            None => Some(false),
+                            Some(options) => known_options(module, options, bound, self.deadline),
+                        };
+                        match shell {
                             Some(_)
                                 if command_guarded
                                     && constant_argv
-                                    && (args.len() == 2
-                                        || args.len() == 3
-                                            && options
-                                                .is_some_and(|node| node.kind() == "object")) =>
+                                    && matches!(args.len(), 2 | 3) =>
                             {
                                 Class::GuardedOrBenignCandidate
                             }
-                            Some(false)
-                                if safe_binary
-                                    && (args.len() == 2
-                                        || args.len() == 3
-                                            && options
-                                                .is_some_and(|node| node.kind() == "object"))
-                                    && argv.is_some_and(|arg| {
-                                        tracked_collection(module, arg, self.deadline, true)
-                                            .is_some_and(|value| value.kind() == "array")
-                                    }) =>
-                            {
+                            Some(false) if safe_operands && matches!(args.len(), 2 | 3) => {
                                 Class::GuardedOrBenignCandidate
                             }
                             Some(_) if dynamic => Class::CorroboratedSinkFlow,
@@ -2510,7 +2767,7 @@ impl<'a> Flow<'a> {
         call: Node<'a>,
         resolved: Node<'a>,
     ) -> Result<bool> {
-        let Some((target_path, target_module, function, _)) =
+        let Some((mut target_path, mut target_module, function, remaining)) =
             self.guard_target(path, module, call, 2)?
         else {
             return Ok(false);
@@ -2518,12 +2775,48 @@ impl<'a> Flow<'a> {
         if async_function(function) {
             return Ok(false);
         }
-        let Some(body) = field(function, "body") else {
+        let Some(mut body) = field(function, "body") else {
             return Ok(false);
         };
-        let Some(bindings) = self.guard_arguments(call, target_module, function) else {
+        let Some(mut bindings) = self.guard_arguments(call, target_module, function) else {
             return Ok(false);
         };
+        let delegate = if body.kind() == "statement_block" {
+            only_js_statement(body).and_then(returned)
+        } else {
+            Some(body)
+        };
+        if let Some(delegate) = delegate.filter(|delegate| delegate.kind() == "call_expression")
+            && let Some((next_path, next_module, next_function, _)) =
+                self.guard_target(target_path, target_module, delegate, remaining)?
+        {
+            if async_function(next_function) {
+                return Ok(false);
+            }
+            let Some(next_body) = field(next_function, "body") else {
+                return Ok(false);
+            };
+            let Some(next_bindings) = self.guard_arguments(delegate, next_module, next_function)
+            else {
+                return Ok(false);
+            };
+            let Some(mapped) = next_bindings
+                .into_iter()
+                .map(|(name, value)| {
+                    (value.kind() == "identifier")
+                        .then(|| bindings.get(target_module.text(value)).copied())
+                        .flatten()
+                        .map(|original| (name, original))
+                })
+                .collect()
+            else {
+                return Ok(false);
+            };
+            target_path = next_path;
+            target_module = next_module;
+            body = next_body;
+            bindings = mapped;
+        }
         let bound = |node: Node<'a>| {
             (node.kind() == "identifier")
                 .then(|| bindings.get(target_module.text(node)).copied())
@@ -2993,6 +3286,12 @@ impl<'a> Flow<'a> {
         let statements: Vec<_> = children(body).take(13).collect();
         if statements.len() > 12 {
             return Ok(false);
+        }
+        if let [statement] = statements.as_slice()
+            && let Some(inner) = returned(*statement)
+            && inner.kind() == "call_expression"
+        {
+            return self.sanitizer_return(target_path, target_module, inner, remaining);
         }
         let statements = if let [attempt] = statements.as_slice()
             && attempt.kind() == "try_statement"

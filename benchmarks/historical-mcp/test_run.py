@@ -119,7 +119,7 @@ class ScoringTests(unittest.TestCase):
         self.assertIn("residual=0 affected-range=0", run.post_text(post))
         mixed = run.score_mode(document([finding(PRE[0], GUARDED), finding(PRE[1])]), PRE, False)
         self.assertEqual(run.post_target_residual(mixed), 1)
-        self.assertEqual(run.post_target_residual({"error": "incomplete_engine_run"}), 0)
+        self.assertIsNone(run.post_target_residual({"error": "incomplete_engine_run"}))
 
     def test_semgrep_credits_only_direct_and_merged_findings(self):
         baseline = run.score_mode(document([finding(item) for item in PRE], semgrep=True), PRE, True)
@@ -152,12 +152,66 @@ class ScoringTests(unittest.TestCase):
     def test_strict_static_engine_exit_is_incomplete_and_unscored(self):
         failed = document([], status="incomplete", complete=False) | {"exit": 2}
         strict = run.score_mode(failed, PRE, False)
-        self.assertEqual(strict, {"error": "incomplete_engine_run", "exit": 2})
+        self.assertEqual(strict["error"], "incomplete_engine_run")
+        self.assertEqual(strict["stage"], "engine")
         self.assertFalse(run.locator_hit(strict))
         self.assertIn("strict incomplete_engine_run rc=2", run.post_text({"strict": strict}))
         complete = run.score_mode(document([finding(item) for item in PRE]), PRE, False)
         self.assertFalse(run.lane_pair({"quick": complete, "strict": strict},
                                        {"quick": complete, "strict": strict}))
+
+    def test_post_failure_retains_other_lanes_and_partial_source_coverage(self):
+        report = document([finding(item) for item in PRE])
+        report["engines"][0].update(source_coverage="partial_syntax",
+                                    unparsed_files=["syntax_error.py"])
+        quick = run.score_mode(report, PRE, False)
+        shadow = {"error": "unavailable_or_invalid_output", "stage": "metadata", "exit": 0}
+        report["engines"][0]["complete"] = False
+        report["exit"] = 2
+        strict = run.score_mode(report, PRE, False)
+        result = run.post_text({"quick": quick, "shadow": shadow, "strict": strict})
+        self.assertIn("residual=unknown affected-range=unknown", result)
+        self.assertIn("post quick rc=0 complete targets=2/2", result)
+        self.assertIn("coverage=partial_syntax unparsed=1", result)
+        self.assertIn("shadow rc=0 unavailable_or_invalid_output stage=metadata coverage=unknown", result)
+        self.assertIn("strict rc=2 incomplete_engine_run stage=engine coverage=partial_syntax unparsed=1", result)
+        self.assertNotIn("syntax_error.py", result)
+
+    def test_post_strict_incomplete_with_partial_syntax_keeps_residuals_unknown(self):
+        report = document([])
+        report["engines"][0].update(source_coverage="partial_syntax",
+                                    unparsed_files=["syntax_error.py"])
+        quick = run.score_mode(report, PRE, False)
+        shadow = run.score_mode(report, PRE, False)
+        strict = run.score_mode(report | {"exit": 2}, PRE, False)
+        result = run.post_text({"quick": quick, "shadow": shadow, "strict": strict})
+        self.assertIn("strict rc=2 complete residual=unknown affected-range=unknown", result)
+        self.assertIn("post quick rc=0 complete targets=0/2", result)
+        self.assertIn("shadow rc=0 complete targets=0/2", result)
+        self.assertIn("strict rc=2 complete targets=0/2", result)
+        self.assertIn("stage=verdict coverage=partial_syntax unparsed=1", result)
+
+    def test_post_strict_finding_exit_keeps_exact_residuals(self):
+        report = document([finding(PRE[0])]) | {"exit": 1}
+        strict = run.score_mode(report, PRE, False, ("entry.py", [(2, 2)]))
+        self.assertIn("strict rc=1 complete residual=1 affected-range=1",
+                      run.post_text({"strict": strict}))
+
+    def test_metadata_adapter_projects_the_cli_report_and_checks_exit(self):
+        def scan(command, **kwargs):
+            path = Path(command[command.index("--report") + 1])
+            path.write_text("cli receipt")
+            return SimpleNamespace(returncode=2)
+
+        def adapter(command, *_):
+            self.assertIn(command[-2], ("--report-quick", "--report-shadow", "--report-strict"))
+            self.assertEqual(Path(command[-1]).read_text(), "cli receipt")
+            return document([]) | {"version": "0.20.0", "exit": 0}
+
+        with patch.object(run.subprocess, "run", side_effect=scan), patch.object(run, "subprocess_json", side_effect=adapter):
+            result = run.lane("cli", "oracle", ".", [], {}, [], False, "0.20.0")
+        self.assertEqual(result["strict"], {"error": "metadata_adapter_exit_mismatch",
+                                            "stage": "exit_parity", "exit": 2})
 
     def test_version_mismatch_is_fatal_even_with_matching_exit(self):
         manifest = Path(__file__).with_name("dev-manifest.json")
@@ -195,6 +249,17 @@ class ScoringTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_dev3_pins_18_cases_across_14_repositories(self):
+        manifest = json.loads(Path(__file__).with_name("dev-manifest.json").read_text())
+        run.validate_manifest(manifest)
+        self.assertEqual(manifest["split"], "dev")
+        self.assertEqual(manifest["experiment"], "EXP-v020-DEV3-03")
+        self.assertEqual(len(manifest["cases"]), 18)
+        self.assertEqual(len({case["repo"] for case in manifest["cases"]}), 14)
+        kubernetes = next(case for case in manifest["cases"] if case["cve"] == "CVE-2025-53355")
+        self.assertEqual(kubernetes["pre"]["sha"], "e4a68628c53a408dc8b94de415cf935855979662")
+        self.assertEqual([len(kubernetes[phase]["locations"]) for phase in run.PHASES], [18, 18])
+
     def test_schema_types_keys_positive_lines_and_deletion_shape(self):
         original = json.loads(Path(__file__).with_name("dev-manifest.json").read_text())
         run.validate_manifest(original)

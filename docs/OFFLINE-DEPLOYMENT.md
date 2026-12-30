@@ -1,6 +1,6 @@
 # Offline (air-gapped) deployment
 
-This guide covers Vettalon CLI 0.17.0 and Desktop 0.8.0 on hosts with no outbound network. The CLI steps use local models, preloaded container images and copied scanner data. Desktop uses its air-gapped settings and bundled notices.
+This guide covers Vettalon CLI 0.19.0 and Desktop 0.8.1 on hosts with no outbound network. The CLI steps use local models, preloaded container images and copied scanner data. Desktop uses its air-gapped settings and bundled notices.
 
 The pattern is two machines. A **staging host** with network access downloads, verifies and builds everything. The **target host** never reaches the internet; you carry files across by whatever transfer your site allows. Both hosts must run the same Vettalon version, because some image tags are derived from the binary (see [step 3](#step-3-preload-the-container-images)).
 
@@ -8,16 +8,16 @@ Read [data flow and network boundaries](DATA-FLOW.md) first. It lists every flow
 
 Statements marked *(not verified)* were not checked against the code or a test run. Treat them as things to confirm on your own hosts.
 
-## Desktop 0.8.0
+## Desktop 0.8.1
 
 Desktop provides `THIRD_PARTY_NOTICES.md` and `NOTICE` in its application
 resource directory and includes an offline notice viewer in Settings. See
 [Desktop updates](DESKTOP-UPDATES.md) for the updater restrictions in air-gapped mode.
 
-## CLI 0.17.0 offline setup
+## CLI 0.19.0 offline setup
 
 The command inventory below comes from the CLI 0.8 guide. These workflows were
-not reverified end-to-end for 0.17.0 as part of this document update.
+not reverified end-to-end for 0.19.0 as part of this document update.
 
 | Command | Needs a model | Network on the target host |
 |---|---|---|
@@ -208,7 +208,7 @@ What does not:
 
 - **Projects with dependencies.** They need an npm lockfile (`package-lock.json` or `npm-shrinkwrap.json`); without one the run stops with `node_lockfile_missing`. With one, Vettalon installs once per command in the only container that has network: `--network=bridge`, running `npm ci --ignore-scripts --no-audit --no-fund --bin-links=false --prefer-online`. The registry is fixed to `https://registry.npmjs.org/`, and every `resolved` URL in the lockfile must point there or the lockfile is refused (`node_lockfile_refused`). On an air-gapped host this install cannot reach the registry. A failed `npm ci` maps to `node_deps_install_failed` *(the mapping is in the code; the offline run itself is not verified)*.
 
-The CLI 0.8 guide recorded no supported registry mirror or prepared `node_modules` input. Offline Node dependency provisioning has not been reverified for CLI 0.17.0.
+The CLI 0.8 guide recorded no supported registry mirror or prepared `node_modules` input. Offline Node dependency provisioning has not been reverified for CLI 0.19.0.
 
 ## Step 5: Scanners and their data
 

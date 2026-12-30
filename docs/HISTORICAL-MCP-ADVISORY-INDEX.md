@@ -45,6 +45,6 @@ check and an open.
   outside it. When filesystem state can change concurrently, enforce
   containment at the I/O operation with platform-appropriate primitives.
 
-Dev-2 combines seven Dev-1 cases and five former Holdout-1 cases. The pinned
-revision pairs and source locators are stored in the Dev-2 manifest. Holdout-2
-remains a separate split.
+Dev-3 covers 18 cases across 14 repositories, including the 12 Dev-2 cases
+and six former Holdout-2 cases. The Dev-3 manifest records the pinned revision
+pairs and source locators. Holdout-3 remains a separate frozen split.

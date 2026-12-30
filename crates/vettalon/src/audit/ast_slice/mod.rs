@@ -86,6 +86,7 @@ pub enum SkipReason {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialOrd, Ord, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Classification {
+    /// The analyzed code leaves the sink's behavior undetermined.
     Inconclusive,
     GuardedOrBenignCandidate,
     CorroboratedSinkFlow,

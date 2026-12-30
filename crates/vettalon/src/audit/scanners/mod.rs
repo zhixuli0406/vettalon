@@ -85,6 +85,7 @@ pub async fn run_all(repo_root: &Path) -> (Vec<EngineRun>, Vec<EngineMissing>, V
             findings.extend(candidates);
         }
         Err(error) => engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: tree_sitter_static::ENGINE_NAME.into(),
             findings_count: 0,
             duration_ms: 0,
@@ -247,6 +248,7 @@ fn record_stdout_scanner_inner(
 ) {
     if let Some(err) = outcome.spawn_error {
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: engine.to_string(),
             findings_count: 0,
             duration_ms: outcome.duration.as_millis(),
@@ -257,6 +259,7 @@ fn record_stdout_scanner_inner(
     }
     if outcome.timed_out {
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: engine.to_string(),
             findings_count: 0,
             duration_ms: outcome.duration.as_millis(),
@@ -271,6 +274,7 @@ fn record_stdout_scanner_inner(
         // when the failure mode would otherwise be silently-incomplete
         // findings instead of an honest, explicit report.
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: engine.to_string(),
             findings_count: 0,
             duration_ms: outcome.duration.as_millis(),
@@ -287,6 +291,7 @@ fn record_stdout_scanner_inner(
             let count = parsed.len();
             findings.extend(parsed);
             engines_run.push(EngineRun {
+                unparsed_files: Vec::new(),
                 engine: engine.to_string(),
                 findings_count: count,
                 duration_ms: outcome.duration.as_millis(),
@@ -310,6 +315,7 @@ fn record_stdout_scanner_inner(
         }
         Err(e) => {
             engines_run.push(EngineRun {
+                unparsed_files: Vec::new(),
                 engine: engine.to_string(),
                 findings_count: 0,
                 duration_ms: outcome.duration.as_millis(),
@@ -415,6 +421,7 @@ async fn run_gitleaks_with_bin(
         Ok(dir) => dir,
         Err(error) => {
             engines_run.push(EngineRun {
+                unparsed_files: Vec::new(),
                 engine: gitleaks::ENGINE_NAME.to_string(),
                 findings_count: 0,
                 duration_ms: 0,
@@ -430,6 +437,7 @@ async fn run_gitleaks_with_bin(
         .and_then(|_| std::fs::write(&ignore_path, ""))
     {
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: gitleaks::ENGINE_NAME.to_string(),
             findings_count: 0,
             duration_ms: 0,
@@ -465,6 +473,7 @@ fn record_gitleaks_outcome(
     if let Some(err) = outcome.spawn_error {
         let _ = std::fs::remove_file(report_path);
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: gitleaks::ENGINE_NAME.to_string(),
             findings_count: 0,
             duration_ms: outcome.duration.as_millis(),
@@ -476,6 +485,7 @@ fn record_gitleaks_outcome(
     if outcome.timed_out {
         let _ = std::fs::remove_file(report_path);
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: gitleaks::ENGINE_NAME.to_string(),
             findings_count: 0,
             duration_ms: outcome.duration.as_millis(),
@@ -493,6 +503,7 @@ fn record_gitleaks_outcome(
     // fail-open in a security scanner.
     if outcome.exit_code != Some(0) && !report_path.exists() {
         engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: gitleaks::ENGINE_NAME.to_string(),
             findings_count: 0,
             duration_ms: outcome.duration.as_millis(),
@@ -534,6 +545,7 @@ fn record_gitleaks_outcome(
             let count = parsed.len();
             findings.extend(parsed);
             engines_run.push(EngineRun {
+                unparsed_files: Vec::new(),
                 engine: gitleaks::ENGINE_NAME.to_string(),
                 findings_count: count,
                 duration_ms: outcome.duration.as_millis(),
@@ -546,6 +558,7 @@ fn record_gitleaks_outcome(
         }
         Err(e) => {
             engines_run.push(EngineRun {
+                unparsed_files: Vec::new(),
                 engine: gitleaks::ENGINE_NAME.to_string(),
                 findings_count: 0,
                 duration_ms: outcome.duration.as_millis(),
@@ -913,6 +926,7 @@ mod tests {
             "missing engines use a separate scope record"
         );
         let mut run = EngineRun {
+            unparsed_files: Vec::new(),
             engine: "fixture".into(),
             findings_count: 0,
             duration_ms: 1,

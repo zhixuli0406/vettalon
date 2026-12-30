@@ -494,6 +494,7 @@ mod tests {
     fn explicit_timeout_and_untrusted_output_are_not_clean_runs() {
         let mut r = report();
         r.engines_run = vec![EngineRun {
+            unparsed_files: Vec::new(),
             engine: "fixture".into(),
             findings_count: 0,
             duration_ms: 1,
@@ -626,6 +627,7 @@ mod tests {
             assert!(!d.issues.iter().any(|i| i.code == "engine_missing"));
         }
         r.engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
             engine: "fixture-scanner".into(),
             findings_count: 0,
             duration_ms: 1,

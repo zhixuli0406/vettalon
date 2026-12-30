@@ -1036,7 +1036,7 @@ pub async fn cmd_scan(home_dir: &Path, opts: ScanOptions) -> i32 {
 pub(crate) fn static_engine_failed(evaluated: &AuditReport) -> bool {
     evaluated.engines_run.iter().any(|run| {
         run.engine == scanners::tree_sitter_static::ENGINE_NAME
-            && scanners::runs_failed(std::slice::from_ref(run))
+            && (!run.unparsed_files.is_empty() || scanners::runs_failed(std::slice::from_ref(run)))
     })
 }
 

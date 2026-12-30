@@ -479,7 +479,663 @@
           }
         ]
       }
+    },
+    {
+      "cve": "CVE-2026-33989",
+      "advisory": "https://github.com/advisories/GHSA-3p2m-h2v6-g9mx",
+      "repo": "mobile-next/mobile-mcp",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src",
+        "full": "."
+      },
+      "pre": {
+        "sha": "bf1a0bd0c7964cb775feefba730987786ceb61f7",
+        "locations": [
+          {
+            "file": "src/server.ts",
+            "line": 591
+          }
+        ]
+      },
+      "post": {
+        "sha": "f5e32295903128c1e71cf915ae6c0b76c7b0153b",
+        "locations": [
+          {
+            "file": "src/server.ts",
+            "line": 598
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-53355",
+      "advisory": "https://github.com/advisories/GHSA-gjv4-ghm7-q58q",
+      "repo": "Flux159/mcp-server-kubernetes",
+      "cwe": "CWE-77",
+      "scopes": {
+        "subpackage": "src",
+        "full": "."
+      },
+      "pre": {
+        "sha": "e4a68628c53a408dc8b94de415cf935855979662",
+        "locations": [
+          {
+            "file": "src/tools/helm-operations.ts",
+            "line": 94
+          },
+          {
+            "file": "src/tools/kubectl-apply.ts",
+            "line": 93
+          },
+          {
+            "file": "src/tools/kubectl-context.ts",
+            "line": 228
+          },
+          {
+            "file": "src/tools/kubectl-create.ts",
+            "line": 395
+          },
+          {
+            "file": "src/tools/kubectl-delete.ts",
+            "line": 137
+          },
+          {
+            "file": "src/tools/kubectl-describe.ts",
+            "line": 67
+          },
+          {
+            "file": "src/tools/kubectl-generic.ts",
+            "line": 116
+          },
+          {
+            "file": "src/tools/kubectl-get.ts",
+            "line": 143
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 104
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 122
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 178
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 267
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 304
+          },
+          {
+            "file": "src/tools/kubectl-operations.ts",
+            "line": 71
+          },
+          {
+            "file": "src/tools/kubectl-patch.ts",
+            "line": 112
+          },
+          {
+            "file": "src/tools/kubectl-rollout.ts",
+            "line": 97
+          },
+          {
+            "file": "src/tools/kubectl-rollout.ts",
+            "line": 112
+          },
+          {
+            "file": "src/tools/kubectl-scale.ts",
+            "line": 52
+          }
+        ]
+      },
+      "post": {
+        "sha": "ab165f5a0eea917fef5dbae954506fff6f4bf514",
+        "locations": [
+          {
+            "file": "src/tools/helm-operations.ts",
+            "line": 99
+          },
+          {
+            "file": "src/tools/kubectl-apply.ts",
+            "line": 96
+          },
+          {
+            "file": "src/tools/kubectl-context.ts",
+            "line": 265
+          },
+          {
+            "file": "src/tools/kubectl-create.ts",
+            "line": 427
+          },
+          {
+            "file": "src/tools/kubectl-delete.ts",
+            "line": 148
+          },
+          {
+            "file": "src/tools/kubectl-describe.ts",
+            "line": 65
+          },
+          {
+            "file": "src/tools/kubectl-generic.ts",
+            "line": 118
+          },
+          {
+            "file": "src/tools/kubectl-get.ts",
+            "line": 147
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 104
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 145
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 210
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 309
+          },
+          {
+            "file": "src/tools/kubectl-logs.ts",
+            "line": 351
+          },
+          {
+            "file": "src/tools/kubectl-operations.ts",
+            "line": 71
+          },
+          {
+            "file": "src/tools/kubectl-patch.ts",
+            "line": 116
+          },
+          {
+            "file": "src/tools/kubectl-rollout.ts",
+            "line": 105
+          },
+          {
+            "file": "src/tools/kubectl-rollout.ts",
+            "line": 122
+          },
+          {
+            "file": "src/tools/kubectl-scale.ts",
+            "line": 59
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2025-53107",
+      "advisory": "https://github.com/advisories/GHSA-3q26-f695-pp76",
+      "repo": "cyanheads/git-mcp-server",
+      "cwe": "CWE-77",
+      "scopes": {
+        "subpackage": "src",
+        "full": "."
+      },
+      "pre": {
+        "sha": "f30169ec3a2520990e5467c19ef42ea7d6d9270e",
+        "locations": [
+          {
+            "file": "src/mcp-server/tools/gitAdd/logic.ts",
+            "line": 169
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 239
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 281
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 301
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 323
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 340
+          },
+          {
+            "file": "src/mcp-server/tools/gitCheckout/logic.ts",
+            "line": 136
+          },
+          {
+            "file": "src/mcp-server/tools/gitCheckout/logic.ts",
+            "line": 147
+          },
+          {
+            "file": "src/mcp-server/tools/gitCherryPick/logic.ts",
+            "line": 156
+          },
+          {
+            "file": "src/mcp-server/tools/gitClean/logic.ts",
+            "line": 171
+          },
+          {
+            "file": "src/mcp-server/tools/gitClone/logic.ts",
+            "line": 172
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 168
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 243
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 289
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 367
+          },
+          {
+            "file": "src/mcp-server/tools/gitDiff/logic.ts",
+            "line": 172
+          },
+          {
+            "file": "src/mcp-server/tools/gitDiff/logic.ts",
+            "line": 191
+          },
+          {
+            "file": "src/mcp-server/tools/gitDiff/logic.ts",
+            "line": 220
+          },
+          {
+            "file": "src/mcp-server/tools/gitFetch/logic.ts",
+            "line": 137
+          },
+          {
+            "file": "src/mcp-server/tools/gitInit/logic.ts",
+            "line": 138
+          },
+          {
+            "file": "src/mcp-server/tools/gitLog/logic.ts",
+            "line": 220
+          },
+          {
+            "file": "src/mcp-server/tools/gitMerge/logic.ts",
+            "line": 177
+          },
+          {
+            "file": "src/mcp-server/tools/gitPull/logic.ts",
+            "line": 156
+          },
+          {
+            "file": "src/mcp-server/tools/gitPush/logic.ts",
+            "line": 222
+          },
+          {
+            "file": "src/mcp-server/tools/gitRebase/logic.ts",
+            "line": 220
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 152
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 210
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 238
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 266
+          },
+          {
+            "file": "src/mcp-server/tools/gitReset/logic.ts",
+            "line": 134
+          },
+          {
+            "file": "src/mcp-server/tools/gitShow/logic.ts",
+            "line": 149
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 181
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 212
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 258
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 277
+          },
+          {
+            "file": "src/mcp-server/tools/gitStatus/logic.ts",
+            "line": 263
+          },
+          {
+            "file": "src/mcp-server/tools/gitStatus/logic.ts",
+            "line": 287
+          },
+          {
+            "file": "src/mcp-server/tools/gitTag/logic.ts",
+            "line": 203
+          },
+          {
+            "file": "src/mcp-server/tools/gitTag/logic.ts",
+            "line": 227
+          },
+          {
+            "file": "src/mcp-server/tools/gitTag/logic.ts",
+            "line": 244
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 293
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 334
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 361
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 388
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 409
+          }
+        ]
+      },
+      "post": {
+        "sha": "0dbd6995ccdf76ab770b58013034365b2d06c4d9",
+        "locations": [
+          {
+            "file": "src/mcp-server/tools/gitAdd/logic.ts",
+            "line": 131
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 241
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 287
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 309
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 331
+          },
+          {
+            "file": "src/mcp-server/tools/gitBranch/logic.ts",
+            "line": 348
+          },
+          {
+            "file": "src/mcp-server/tools/gitCheckout/logic.ts",
+            "line": 135
+          },
+          {
+            "file": "src/mcp-server/tools/gitCheckout/logic.ts",
+            "line": 146
+          },
+          {
+            "file": "src/mcp-server/tools/gitCherryPick/logic.ts",
+            "line": 167
+          },
+          {
+            "file": "src/mcp-server/tools/gitClean/logic.ts",
+            "line": 174
+          },
+          {
+            "file": "src/mcp-server/tools/gitClone/logic.ts",
+            "line": 174
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 165
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 228
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 253
+          },
+          {
+            "file": "src/mcp-server/tools/gitCommit/logic.ts",
+            "line": 338
+          },
+          {
+            "file": "src/mcp-server/tools/gitDiff/logic.ts",
+            "line": 176
+          },
+          {
+            "file": "src/mcp-server/tools/gitDiff/logic.ts",
+            "line": 199
+          },
+          {
+            "file": "src/mcp-server/tools/gitDiff/logic.ts",
+            "line": 237
+          },
+          {
+            "file": "src/mcp-server/tools/gitFetch/logic.ts",
+            "line": 137
+          },
+          {
+            "file": "src/mcp-server/tools/gitInit/logic.ts",
+            "line": 141
+          },
+          {
+            "file": "src/mcp-server/tools/gitLog/logic.ts",
+            "line": 210
+          },
+          {
+            "file": "src/mcp-server/tools/gitMerge/logic.ts",
+            "line": 184
+          },
+          {
+            "file": "src/mcp-server/tools/gitPull/logic.ts",
+            "line": 155
+          },
+          {
+            "file": "src/mcp-server/tools/gitPush/logic.ts",
+            "line": 216
+          },
+          {
+            "file": "src/mcp-server/tools/gitRebase/logic.ts",
+            "line": 233
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 152
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 210
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 238
+          },
+          {
+            "file": "src/mcp-server/tools/gitRemote/logic.ts",
+            "line": 266
+          },
+          {
+            "file": "src/mcp-server/tools/gitReset/logic.ts",
+            "line": 134
+          },
+          {
+            "file": "src/mcp-server/tools/gitShow/logic.ts",
+            "line": 150
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 181
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 212
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 258
+          },
+          {
+            "file": "src/mcp-server/tools/gitStash/logic.ts",
+            "line": 276
+          },
+          {
+            "file": "src/mcp-server/tools/gitStatus/logic.ts",
+            "line": 265
+          },
+          {
+            "file": "src/mcp-server/tools/gitStatus/logic.ts",
+            "line": 289
+          },
+          {
+            "file": "src/mcp-server/tools/gitTag/logic.ts",
+            "line": 203
+          },
+          {
+            "file": "src/mcp-server/tools/gitTag/logic.ts",
+            "line": 227
+          },
+          {
+            "file": "src/mcp-server/tools/gitTag/logic.ts",
+            "line": 244
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 295
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 344
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 373
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 407
+          },
+          {
+            "file": "src/mcp-server/tools/gitWorktree/logic.ts",
+            "line": 434
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-77604",
+      "advisory": "https://github.com/advisories/GHSA-vvr2-h2jp-838m",
+      "repo": "vitali87/code-graph-rag",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "codebase_rag/mcp",
+        "full": "."
+      },
+      "pre": {
+        "sha": "daea785ded2d3924c8d88907dde9c32be0613c18",
+        "locations": [
+          {
+            "file": "codebase_rag/mcp/tools.py",
+            "line": 565
+          }
+        ]
+      },
+      "post": {
+        "sha": "6541e920a27961fa8f3ff49ef38c0e0bd09cd626",
+        "locations": [
+          {
+            "file": "codebase_rag/mcp/tools.py",
+            "line": 572
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-34935",
+      "advisory": "https://github.com/advisories/GHSA-9gm9-c8mq-vq7m",
+      "repo": "MervinPraison/PraisonAI",
+      "cwe": "CWE-78",
+      "scopes": {
+        "subpackage": "src/praisonai/praisonai/cli",
+        "full": "."
+      },
+      "pre": {
+        "sha": "66bd9ee2a9c8c1e14514fe4d135b7e73e96a66fc",
+        "locations": [
+          {
+            "file": "src/praisonai/praisonai/cli/features/mcp.py",
+            "line": 104
+          }
+        ]
+      },
+      "post": {
+        "sha": "47bff65413beaa3c21bf633c1fae4e684348368c",
+        "locations": [
+          {
+            "file": "src/praisonai/praisonai/cli/features/mcp.py",
+            "line": 134
+          }
+        ]
+      }
+    },
+    {
+      "cve": "CVE-2026-158812",
+      "advisory": "https://github.com/advisories/GHSA-gcqx-c52p-7phm",
+      "repo": "MarcusJellinghaus/mcp-workspace",
+      "cwe": "CWE-22",
+      "scopes": {
+        "subpackage": "src/mcp_workspace",
+        "full": "."
+      },
+      "pre": {
+        "sha": "918002bff0dcee45be2f77cce99ff2e555e21be4",
+        "locations": [
+          {
+            "file": "src/mcp_workspace/file_tools/search.py",
+            "line": 99
+          }
+        ]
+      },
+      "post": {
+        "sha": "5e270c29f81d4916ed30758b2cfcb3db93a97cff",
+        "locations": [
+          {
+            "file": "src/mcp_workspace/file_tools/search.py",
+            "line": 102
+          }
+        ]
+      }
     }
   ],
-  "experiment": "EXP-v019-DEV2-04"
+  "experiment": "EXP-v020-DEV3-03"
 }

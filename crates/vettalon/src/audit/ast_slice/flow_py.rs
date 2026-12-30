@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
@@ -8,7 +9,7 @@ use super::super::sink_catalog::{
     python_annotation, python_context, python_dominates, python_file_api, python_member_targets,
     python_targets,
 };
-use super::source::{Module, Slice, children, python_method_class, python_receiver};
+use super::source::{Module, NodeKey, Slice, children, python_method_class, python_receiver};
 use super::{Classification as Class, Deadline, Family, IncompleteReason as Reason, Step};
 
 type Result<T> = std::result::Result<T, Reason>;
@@ -23,6 +24,7 @@ enum Value {
         tainted: bool,
         unknown: bool,
         literals: bool,
+        git_operands: bool,
     },
     Dict {
         tainted: bool,
@@ -82,6 +84,7 @@ enum Binding<'a> {
 
 #[derive(Clone, Copy)]
 struct Scope<'a> {
+    slice: &'a Slice,
     path: &'a Path,
     module: &'a Module,
     function: Option<Node<'a>>,
@@ -89,7 +92,12 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn at(path: &'a Path, module: &'a Module, mut node: Node<'a>) -> Option<Self> {
+    fn at(
+        slice: &'a Slice,
+        path: &'a Path,
+        module: &'a Module,
+        mut node: Node<'a>,
+    ) -> Option<Self> {
         let mut function = None;
         let definition_site = node.kind() == "function_definition";
         while let Some(parent) = node.parent() {
@@ -110,6 +118,7 @@ impl<'a> Scope<'a> {
             node = parent;
         }
         Some(Self {
+            slice,
             path,
             module,
             function,
@@ -178,35 +187,115 @@ fn walk<'a>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct BindingSite {
+    order: usize,
+    node: NodeKey,
+    global: bool,
+}
+
+#[derive(Default)]
+pub(super) struct BindingSites {
+    names: BTreeMap<String, Vec<BindingSite>>,
+    wildcards: Vec<BindingSite>,
+}
+
 impl<'a> Scope<'a> {
-    fn has_global_declaration(
-        self,
-        root: Node<'a>,
-        name: &str,
-        deadline: Deadline,
-    ) -> Result<bool> {
-        let mut cursor = root.walk();
-        loop {
+    fn binding_sites(self, body: Node<'a>, deadline: Deadline) -> Result<Rc<BindingSites>> {
+        deadline.check()?;
+        if let Some(sites) = self.module.python_bindings.borrow().get(&body.id()) {
+            return Ok(Rc::clone(sites));
+        }
+        let mut sites = BindingSites::default();
+        let mut pending = vec![body];
+        let mut order = 0;
+        while let Some(node) = pending.pop() {
             deadline.check()?;
-            let node = cursor.node();
-            if node.kind() == "global_statement" {
-                let mut found = false;
-                walk(node, deadline, &mut |id| {
-                    found |= id.kind() == "identifier" && self.text(id) == name;
-                    !found
-                })?;
-                if found {
-                    return Ok(true);
+            order += 1;
+            let mut names = BTreeMap::new();
+            match node.kind() {
+                "function_definition" | "class_definition" | "decorated_definition" => {
+                    let definition = field(node, "definition").unwrap_or(node);
+                    if let Some(name) = field(definition, "name") {
+                        names.insert(self.text(name), false);
+                    }
+                    if self.function.is_none() {
+                        walk(node, deadline, &mut |part| {
+                            if part.kind() == "global_statement" {
+                                for id in children(part).filter(|id| id.kind() == "identifier") {
+                                    names.insert(self.text(id), true);
+                                }
+                                return false;
+                            }
+                            true
+                        })?;
+                    }
                 }
-            } else if cursor.goto_first_child() {
-                continue;
+                "import_statement" | "import_from_statement" => {
+                    let from = field(node, "module_name");
+                    for item in children(node).filter(|item| Some(*item) != from) {
+                        deadline.check()?;
+                        if item.kind() == "wildcard_import" {
+                            sites.wildcards.push(BindingSite {
+                                order,
+                                node: node.into(),
+                                global: false,
+                            });
+                        }
+                        let imported = field(item, "name").unwrap_or(item);
+                        if matches!(imported.kind(), "dotted_name" | "identifier") {
+                            let spec = self.text(imported);
+                            let name = field(item, "alias")
+                                .map(|alias| self.text(alias))
+                                .unwrap_or_else(|| spec.split('.').next().unwrap_or(spec));
+                            names.insert(name, false);
+                        }
+                    }
+                }
+                _ => {
+                    if matches!(
+                        node.kind(),
+                        "assignment"
+                            | "augmented_assignment"
+                            | "global_statement"
+                            | "nonlocal_statement"
+                            | "delete_statement"
+                            | "for_statement"
+                            | "for_in_clause"
+                            | "named_expression"
+                            | "as_pattern"
+                            | "except_clause"
+                            | "case_clause"
+                    ) {
+                        names.extend(
+                            python_targets(node)
+                                .into_iter()
+                                .map(|name| (self.text(name), false)),
+                        );
+                    }
+                    let start = pending.len();
+                    pending.extend(children(node));
+                    pending[start..].reverse();
+                }
             }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    return Ok(false);
-                }
+            for (name, global) in names {
+                sites
+                    .names
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(BindingSite {
+                        order,
+                        node: node.into(),
+                        global,
+                    });
             }
         }
+        let sites = Rc::new(sites);
+        self.module
+            .python_bindings
+            .borrow_mut()
+            .insert(body.id(), Rc::clone(&sites));
+        Ok(sites)
     }
 
     fn local_binding(self, name: &str, before: usize, deadline: Deadline) -> Result<Binding<'a>> {
@@ -232,12 +321,20 @@ impl<'a> Scope<'a> {
                 }
             }
         }
-        let mut cursor = body.walk();
-        loop {
+        let sites = self.binding_sites(body, deadline)?;
+        let assigned = sites.names.get(name).map_or(&[][..], Vec::as_slice);
+        let mut named = assigned.iter().peekable();
+        let mut wildcard = sites.wildcards.iter().peekable();
+        while let Some(site) = match (named.peek(), wildcard.peek()) {
+            (Some(left), Some(right)) if left.order <= right.order => named.next(),
+            (_, Some(_)) => wildcard.next(),
+            (Some(_), None) => named.next(),
+            (None, None) => None,
+        } {
             deadline.check()?;
-            let node = cursor.node();
+            let node = self.module.node(site.node).ok_or(Reason::ParseError)?;
             let stable = python_dominates(node, body, before);
-            let descend = match node.kind() {
+            match node.kind() {
                 "function_definition" | "class_definition" | "decorated_definition" => {
                     let definition = field(node, "definition").unwrap_or(node);
                     if field(definition, "name").is_some_and(|n| self.text(n) == name) {
@@ -249,19 +346,33 @@ impl<'a> Scope<'a> {
                             _ => Binding::Unknown,
                         });
                     }
-                    if self.function.is_none()
-                        && self.has_global_declaration(node, name, deadline)?
-                    {
+                    if site.global {
                         record(Binding::Unknown);
                     }
-                    false
                 }
                 "import_statement" | "import_from_statement" => {
                     let from = field(node, "module_name");
                     for item in children(node).filter(|item| Some(*item) != from) {
                         deadline.check()?;
                         if item.kind() == "wildcard_import" {
-                            record(Binding::Unknown);
+                            let Some(spec) = from.map(|from| self.text(from)) else {
+                                record(Binding::Unknown);
+                                continue;
+                            };
+                            let exports = self
+                                .slice
+                                .imports
+                                .get(&(self.path.to_owned(), spec.to_owned()))
+                                .and_then(|target| self.slice.python_wildcard_exports.get(target));
+                            match exports {
+                                Some(exports) if stable && exports.contains(name) => {
+                                    if let Some(export) = exports.get(name) {
+                                        record(Binding::Import(spec, Some(export.as_str())));
+                                    }
+                                }
+                                Some(exports) if !exports.contains(name) => {}
+                                _ => record(Binding::Unknown),
+                            }
                             continue;
                         }
                         let imported = field(item, "name").unwrap_or(item);
@@ -283,7 +394,6 @@ impl<'a> Scope<'a> {
                             });
                         }
                     }
-                    false
                 }
                 "assignment"
                 | "augmented_assignment"
@@ -296,56 +406,42 @@ impl<'a> Scope<'a> {
                 | "as_pattern"
                 | "except_clause"
                 | "case_clause" => {
-                    if python_targets(node)
-                        .iter()
-                        .any(|target| self.text(*target) == name)
+                    if node.kind() == "assignment"
+                        && field(node, "left").is_some_and(|target| target.kind() == "identifier")
+                        && let Some(rhs) = field(node, "right")
                     {
-                        if node.kind() == "assignment"
-                            && field(node, "left")
-                                .is_some_and(|target| target.kind() == "identifier")
-                            && let Some(rhs) = field(node, "right")
+                        let mut input = false;
+                        walk(rhs, deadline, &mut |part| {
+                            input |= part.kind() == "identifier" && self.text(part) == name;
+                            !input
+                        })?;
+                        if input
+                            && matches!(rhs.kind(), "call" | "binary_operator")
+                            && self.function.is_some()
                         {
-                            let mut input = false;
-                            walk(rhs, deadline, &mut |part| {
-                                input |= part.kind() == "identifier" && self.text(part) == name;
-                                !input
-                            })?;
-                            if input
-                                && matches!(rhs.kind(), "call" | "binary_operator")
-                                && self.function.is_some()
-                            {
-                                if rhs.end_byte() <= before {
-                                    record(Binding::ParameterUpdate(rhs, stable));
-                                } else if !rhs.byte_range().contains(&before) {
-                                    record(Binding::Unknown);
-                                }
-                            } else if stable {
-                                record(Binding::Assignment(rhs));
-                            } else {
+                            if rhs.end_byte() <= before {
+                                record(Binding::ParameterUpdate(rhs, stable));
+                            } else if !rhs.byte_range().contains(&before) {
                                 record(Binding::Unknown);
                             }
-                        } else if let Some((value, block)) = python_context(node)
-                            && block.start_byte() <= before
-                            && before < block.end_byte()
-                        {
-                            record(Binding::Assignment(value));
+                        } else if stable {
+                            record(Binding::Assignment(rhs));
                         } else {
                             record(Binding::Unknown);
                         }
+                    } else if let Some((value, block)) = python_context(node)
+                        && block.start_byte() <= before
+                        && before < block.end_byte()
+                    {
+                        record(Binding::Assignment(value));
+                    } else {
+                        record(Binding::Unknown);
                     }
-                    true
                 }
-                _ => true,
-            };
-            if descend && cursor.goto_first_child() {
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    return Ok(result);
-                }
+                _ => {}
             }
         }
+        Ok(result)
     }
 
     fn binding(self, name: &str, before: usize, deadline: Deadline) -> Result<(Self, Binding<'a>)> {
@@ -359,7 +455,7 @@ impl<'a> Scope<'a> {
             if !matches!(local, Binding::Missing) {
                 return Ok((scope, local));
             }
-            scope = match Self::at(self.path, self.module, function) {
+            scope = match Self::at(self.slice, self.path, self.module, function) {
                 Some(parent) => parent,
                 None => return Ok((scope, Binding::Unknown)),
             };
@@ -372,6 +468,18 @@ impl<'a> Scope<'a> {
 struct Args<'a> {
     positional: Vec<Node<'a>>,
     keywords: BTreeMap<&'a str, Node<'a>>,
+}
+
+fn python_git_operands(scope: Scope<'_>, argv: &[Node<'_>]) -> bool {
+    if let [program, command, separator, ..] = argv {
+        matches!(
+            simple_python_key(scope.text(*program)),
+            Some("git" | "git.exe")
+        ) && simple_python_key(scope.text(*command)) == Some("status")
+            && simple_python_key(scope.text(*separator)) == Some("--")
+    } else {
+        false
+    }
 }
 
 impl<'a> Args<'a> {
@@ -784,6 +892,7 @@ impl<'a> Flow<'a> {
                 tainted,
                 unknown,
                 literals,
+                git_operands,
             } = result
             else {
                 return Ok(Value::Unknown);
@@ -800,6 +909,7 @@ impl<'a> Flow<'a> {
                 tainted: tainted || input,
                 unknown: unknown || unresolved,
                 literals: literals && constant,
+                git_operands,
             };
             allowed.push(receiver);
         }
@@ -863,6 +973,10 @@ impl<'a> Flow<'a> {
                     tainted,
                     unknown,
                     literals,
+                    git_operands: python_git_operands(
+                        scope,
+                        &children(node).take(3).collect::<Vec<_>>(),
+                    ),
                 }
             }
             "dictionary" => {
@@ -896,6 +1010,7 @@ impl<'a> Flow<'a> {
                             tainted,
                             unknown,
                             literals,
+                            git_operands,
                         },
                         Value::Sequence {
                             kind: right_kind,
@@ -903,7 +1018,7 @@ impl<'a> Flow<'a> {
                             tainted: right_input,
                             unknown: right_unknown,
                             literals: right_literals,
-                            ..
+                            git_operands: right_git_operands,
                         },
                     ) if kind == right_kind => Value::Sequence {
                         kind,
@@ -915,6 +1030,8 @@ impl<'a> Flow<'a> {
                         tainted: tainted || right_input,
                         unknown: unknown || right_unknown,
                         literals: literals && right_literals,
+                        git_operands: git_operands
+                            || executable == Atom::Empty && right_git_operands,
                     },
                     _ => Value::Unknown,
                 }
@@ -1251,10 +1368,9 @@ impl<'a> Flow<'a> {
             return match scope.binding(scope.text(node), node.start_byte(), self.deadline)? {
                 (owner, Binding::Assignment(rhs)) => self.git_repo(owner, rhs, fuel - 1),
                 (owner, Binding::Parameter(Some(annotation))) => {
-                    let Some(outer) = owner
-                        .function
-                        .and_then(|function| Scope::at(owner.path, owner.module, function))
-                    else {
+                    let Some(outer) = owner.function.and_then(|function| {
+                        Scope::at(owner.slice, owner.path, owner.module, function)
+                    }) else {
                         return Ok(false);
                     };
                     Ok(self.api(outer, annotation)? == Some(("git", "Repo")))
@@ -1440,7 +1556,7 @@ impl<'a> Flow<'a> {
         let Some(body) = field(initializer, "body") else {
             return Ok(None);
         };
-        let Some(init_scope) = Scope::at(scope.path, scope.module, body) else {
+        let Some(init_scope) = Scope::at(scope.slice, scope.path, scope.module, body) else {
             return Ok(None);
         };
         let Some(receiver) = python_receiver(scope.module, initializer) else {
@@ -1693,15 +1809,47 @@ impl<'a> Flow<'a> {
         {
             return Ok(false);
         }
-        let Some(bound) = self.bound_arguments(caller, call, target, function)? else {
+        let Some(mut bound) = self.bound_arguments(caller, call, target, function)? else {
             return Ok(false);
         };
-        let scope = Scope {
+        let mut scope = Scope {
             function: Some(function),
             class: python_method_class(function),
             ..target
         };
-        let statements: Vec<_> = children(scope.body()).take(13).collect();
+        let mut statements: Vec<_> = children(scope.body()).take(13).collect();
+        if let [statement] = statements.as_slice()
+            && let Some(delegate) = python_return(*statement)
+            && delegate.kind() == "call"
+            && let Some(callee) = field(delegate, "function")
+            && let Some((next, definition, used)) = self.target(scope, callee)?
+        {
+            if hops.max(1) + used.max(1) > 2 || decorated(definition) || python_async(definition) {
+                return Ok(false);
+            }
+            let Some(next_bound) = self.bound_arguments(scope, delegate, next, definition)? else {
+                return Ok(false);
+            };
+            let Some(mapped) = next_bound
+                .into_iter()
+                .map(|(name, arg)| {
+                    (arg.kind() == "identifier")
+                        .then(|| bound.get(scope.text(arg)).copied())
+                        .flatten()
+                        .map(|original| (name, original))
+                })
+                .collect()
+            else {
+                return Ok(false);
+            };
+            scope = Scope {
+                function: Some(definition),
+                class: python_method_class(definition),
+                ..next
+            };
+            statements = children(scope.body()).take(13).collect();
+            bound = mapped;
+        }
         if statements.len() > 12 {
             return Ok(false);
         }
@@ -1971,6 +2119,12 @@ impl<'a> Flow<'a> {
             return Ok(false);
         }
         let mut cwd_base = None;
+        if let [statement] = statements.as_slice()
+            && let Some(inner) = python_return(*statement)
+            && matches!(inner.kind(), "call" | "await")
+        {
+            return self.sanitizer_return(scope, inner, fuel - used);
+        }
         if let Some(first) = statements.first()
             && let Some(name) = self.cwd_default(scope, *first)?
             && match params.get(name) {
@@ -2490,7 +2644,7 @@ impl<'a> Flow<'a> {
             return Ok(false);
         }
         for (call, callee) in calls {
-            let Some(caller) = Scope::at(scope.path, scope.module, call)
+            let Some(caller) = Scope::at(scope.slice, scope.path, scope.module, call)
                 .filter(|caller| caller.class == Some(class))
             else {
                 return Ok(false);
@@ -2806,10 +2960,52 @@ impl<'a> Flow<'a> {
                 ),
                 true,
             ),
-            (
-                Family::Command,
-                Some(("asyncio", "create_subprocess_shell" | "create_subprocess_exec")),
-            ) => (args.get(0, "cmd").or_else(|| args.get(0, "program")), true),
+            (Family::Command, Some(("asyncio", "create_subprocess_shell"))) => {
+                (args.get(0, "cmd").or_else(|| args.get(0, "program")), true)
+            }
+            (Family::Command, Some(("asyncio", "create_subprocess_exec"))) => {
+                let Some(program) = args.positional.first().copied() else {
+                    return Ok(Class::Inconclusive);
+                };
+                let mut known_context = true;
+                for (&name, &value) in &args.keywords {
+                    known_context &= match name {
+                        "cwd" => {
+                            value.kind() == "none"
+                                || self.value(scope, value, values, 0)? == Value::String
+                        }
+                        "env" => {
+                            value.kind() == "none"
+                                || self.value(scope, value, values, 0)?
+                                    == (Value::Dict {
+                                        tainted: false,
+                                        unknown: false,
+                                    })
+                        }
+                        "stdin" | "stdout" | "stderr" | "limit" => {
+                            matches!(value.kind(), "none" | "integer")
+                        }
+                        _ => false,
+                    };
+                }
+                let executable = self.value(scope, program, values, 0)?;
+                let mut literal = executable == Value::String;
+                let mut tainted = executable == Value::Input;
+                for &argument in &args.positional[1..] {
+                    let value = self.value(scope, argument, values, 0)?;
+                    literal &= value == Value::String;
+                    tainted |= value == Value::Input;
+                }
+                return Ok(
+                    if known_context && (literal || python_git_operands(scope, &args.positional)) {
+                        Class::GuardedOrBenignCandidate
+                    } else if tainted {
+                        Class::CorroboratedSinkFlow
+                    } else {
+                        Class::Inconclusive
+                    },
+                );
+            }
 
             (
                 Family::Command,
@@ -2910,17 +3106,21 @@ impl<'a> Flow<'a> {
                     return Ok(Class::GuardedOrBenignCandidate);
                 }
                 if !shell
-                    && !unresolved_context
-                    && constant_options
                     && matches!(
                         arg_value,
                         Value::Sequence {
                             executable: Atom::NonShellBinary,
+                            unknown: false,
+                            git_operands: true,
                             ..
                         }
                     )
                 {
-                    return Ok(Class::GuardedOrBenignCandidate);
+                    return Ok(if !unresolved_context && constant_options {
+                        Class::GuardedOrBenignCandidate
+                    } else {
+                        Class::Inconclusive
+                    });
                 }
                 if unresolved_context
                     && !matches!(
@@ -3073,7 +3273,8 @@ impl<'a> Flow<'a> {
                             .is_some_and(|node| node.kind() == "true");
                         if (shell && tainted)
                             || executable == Atom::Input
-                            || (tainted && executable == Atom::Literal)
+                            || (tainted
+                                && matches!(executable, Atom::Literal | Atom::NonShellBinary))
                         {
                             Class::CorroboratedSinkFlow
                         } else {
@@ -3137,6 +3338,7 @@ impl<'a> Flow<'a> {
         }
         let module = &self.slice.files[path];
         let scope = Scope {
+            slice: self.slice,
             path,
             module,
             function: None,
@@ -3279,7 +3481,12 @@ impl<'a> Flow<'a> {
             local
         };
         Ok(function.and_then(|function| {
-            let target = Scope::at(scope.path, scope.module, field(function, "body")?)?;
+            let target = Scope::at(
+                scope.slice,
+                scope.path,
+                scope.module,
+                field(function, "body")?,
+            )?;
             Some((target, function, 0))
         }))
     }
@@ -3615,7 +3822,7 @@ impl<'a> Flow<'a> {
                 node.start_position().row < line && node.end_position().row + 1 >= line
             });
             if applicable && node.kind() == "call" {
-                if let Some(actual) = Scope::at(scope.path, scope.module, node) {
+                if let Some(actual) = Scope::at(scope.slice, scope.path, scope.module, node) {
                     self.call(actual, node, values, hops, chain)?;
                 } else {
                     self.record(Class::Inconclusive, Vec::new);
@@ -3657,6 +3864,7 @@ pub(super) fn classify(
         best: (Class::Inconclusive, Vec::new()),
     };
     let scope = Scope {
+        slice,
         path: &slice.entry,
         module: &slice.files[&slice.entry],
         function: None,

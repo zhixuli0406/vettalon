@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vettalon::audit::{
     self, ScanOptions,
     ast_slice::{self, AstSliceLimits, Mode, Outcome},
-    schema::{Finding, FindingKind, Severity},
+    schema::{AuditReport, Finding, FindingKind, Severity},
 };
 
 #[derive(Deserialize)]
@@ -96,6 +96,58 @@ fn quick(repo_path: PathBuf, ast_slice: Mode) -> ScanOptions {
     }
 }
 
+fn project_report(report: &AuditReport, root: &Path, mode: Mode) -> (Value, u8) {
+    let rc = audit::final_scan_exit(
+        report,
+        Some(Severity::High),
+        false,
+        None,
+        mode,
+        report.ast_slice.as_ref(),
+    );
+    let findings = report.findings.iter().map(|finding| json!({
+        "file": finding.file, "line": finding.line, "cwe": finding.cwe,
+        "engine": finding.source_engine,
+        "semgrep_provenance": finding.evidence.iter().any(|item| item.source == "semgrep"),
+        "slice": report.ast_slice.as_ref().and_then(|slice| slice.by_finding.get(&finding.id)).map(|item| outcome(&item.outcome)),
+    })).collect::<Vec<_>>();
+    let engines = report
+        .engines_run
+        .iter()
+        .map(|run| {
+            json!({
+                "engine": run.engine, "count": run.findings_count,
+                "unparsed_files": run.unparsed_files,
+                "complete": run.parse_error.is_none() && !run.timed_out,
+                "source_coverage": (run.engine == "tree-sitter-static").then_some(
+                    if !run.unparsed_files.is_empty() {
+                        "partial_syntax"
+                    } else if run.parse_error.is_some() || run.timed_out {
+                        "incomplete"
+                    } else {
+                        "complete"
+                    }
+                ),
+                "parse_error": (run.engine == "tree-sitter-static")
+                    .then(|| run.parse_error.as_deref().map(|detail| {
+                        detail.replace(&root.display().to_string(), ".")
+                            .chars().take(384).collect::<String>()
+                    })).flatten(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let missing = report
+        .engines_missing
+        .iter()
+        .map(|engine| &engine.engine)
+        .collect::<Vec<_>>();
+    (
+        json!({"version": env!("CARGO_PKG_VERSION"), "run_status": report.run_status,
+        "engines": engines, "missing": missing, "findings": findings, "exit": rc}),
+        rc as u8,
+    )
+}
+
 async fn run() -> Result<u8, &'static str> {
     let mut args = std::env::args_os().skip(1);
     let root = args
@@ -127,45 +179,19 @@ async fn run() -> Result<u8, &'static str> {
             let report = audit::run_scan(Path::new(&home), &quick(root.clone(), mode))
                 .await
                 .map_err(|_| "scan failed")?;
-            let rc = audit::final_scan_exit(
-                &report,
-                Some(Severity::High),
-                false,
-                None,
-                mode,
-                report.ast_slice.as_ref(),
-            );
-            let findings = report.findings.iter().map(|finding| json!({
-                "file": finding.file, "line": finding.line, "cwe": finding.cwe,
-                "engine": finding.source_engine,
-                "semgrep_provenance": finding.evidence.iter().any(|item| item.source == "semgrep"),
-                "slice": report.ast_slice.as_ref().and_then(|slice| slice.by_finding.get(&finding.id)).map(|item| outcome(&item.outcome)),
-            })).collect::<Vec<_>>();
-            let engines = report
-                .engines_run
-                .iter()
-                .map(|run| {
-                    json!({
-                        "engine": run.engine, "count": run.findings_count,
-                        "complete": run.parse_error.is_none() && !run.timed_out,
-                        "parse_error": (run.engine == "tree-sitter-static")
-                            .then(|| run.parse_error.as_deref().map(|detail| {
-                                detail.replace(&root.display().to_string(), ".")
-                                    .chars().take(384).collect::<String>()
-                            })).flatten(),
-                    })
-                })
-                .collect::<Vec<_>>();
-            let missing = report
-                .engines_missing
-                .iter()
-                .map(|engine| &engine.engine)
-                .collect::<Vec<_>>();
-            (
-                json!({"version": env!("CARGO_PKG_VERSION"), "run_status": report.run_status,
-                "engines": engines, "missing": missing, "findings": findings, "exit": rc}),
-                rc as u8,
-            )
+            project_report(&report, &root, mode)
+        }
+        Some(flag @ ("--report-quick" | "--report-shadow" | "--report-strict")) => {
+            let mode = match flag {
+                "--report-quick" => Mode::Off,
+                "--report-shadow" => Mode::Shadow,
+                _ => Mode::Strict,
+            };
+            let path = value.ok_or("report path required")?;
+            let file = std::fs::File::open(path).map_err(|_| "cannot open scan report")?;
+            let report = serde_json::from_reader(std::io::BufReader::new(file))
+                .map_err(|_| "invalid scan report")?;
+            project_report(&report, &root, mode)
         }
         None | Some("--finding-json") => {
             let mut input = String::new();
