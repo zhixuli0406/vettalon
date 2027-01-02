@@ -1338,3 +1338,88 @@ async fn since_last_ast_slice_rebuilds_final_inventory_and_writes_before_strict_
         }
     }
 }
+
+#[tokio::test]
+async fn workflow_ast_inventory_survives_validate_and_baseline_reuse() {
+    for mixed in [false, true] {
+        let fixture = Fixture::new().await;
+        let workflows = fixture.root.join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("check.yml"),
+            "on: push\njobs:\n  check:\n    steps:\n      - run: echo fixture\n",
+        )
+        .unwrap();
+        if mixed {
+            std::fs::write(fixture.root.join("old/input.py"), "open(path)\n").unwrap();
+        }
+        git(&fixture.root, &["add", "--all"]).await;
+        git(&fixture.root, &["commit", "-qm", "add scanner fixtures"]).await;
+        assert_ok(&fixture.scan(&["--profile", "deep", "--ast-slice", "--fail-on", "none"]));
+        let report = fixture.report();
+        assert_eq!(report["run_status"], "complete");
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), if mixed { 2 } else { 1 });
+        let workflow = findings
+            .iter()
+            .find(|f| f["source_engine"] == "github-actions-static")
+            .unwrap();
+        let workflow_id = workflow["id"].as_str().unwrap();
+        assert_eq!(
+            report["ast_slice"]["by_finding"][workflow_id]["reason"],
+            "out_of_scope_cwe"
+        );
+        assert_eq!(report["ast_slice"]["total_units"], findings.len());
+
+        let baseline_name = "20261101T000000Z.json";
+        fixture.save(baseline_name, &report);
+        let baseline_path = fixture.home.join("reports").join(baseline_name);
+        let validate = || {
+            Command::new(env!("CARGO_BIN_EXE_vettalon"))
+                .arg("validate")
+                .arg(&baseline_path)
+                .output()
+                .unwrap()
+        };
+        assert_ok(&validate());
+        let reuse = || {
+            std::fs::remove_file(fixture.home.join("out.json")).unwrap();
+            fixture.scan(&[
+                "--profile",
+                "deep",
+                "--since-last",
+                "--ast-slice",
+                "--fail-on",
+                "none",
+            ])
+        };
+        assert_ok(&reuse());
+        let reused = fixture.report();
+        assert_eq!(reused["since_last"]["skipped"], true);
+        assert_eq!(
+            reused["ast_slice"]["by_finding"][workflow_id]["reason"],
+            "out_of_scope_cwe"
+        );
+
+        for duplicate in [false, true] {
+            let mut malformed = report.clone();
+            if duplicate {
+                malformed["findings"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(workflow.clone());
+            } else {
+                malformed["ast_slice"]["by_finding"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(workflow_id);
+            }
+            std::fs::write(&baseline_path, malformed.to_string()).unwrap();
+            assert_eq!(validate().status.code(), Some(1));
+            let output = reuse();
+            assert_ok(&output);
+            assert!(String::from_utf8_lossy(&output.stderr).contains("no usable base"));
+            assert!(fixture.report().get("since_last").is_none());
+        }
+    }
+}

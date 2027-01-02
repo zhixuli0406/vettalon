@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 /// Directory names never descended into — either huge generated trees or
 /// irrelevant to a security intake pass. Matched by exact basename.
-const SKIP_DIR_NAMES: &[&str] = &[
+pub(crate) const SKIP_DIR_NAMES: &[&str] = &[
     ".git",
     "node_modules",
     "target",

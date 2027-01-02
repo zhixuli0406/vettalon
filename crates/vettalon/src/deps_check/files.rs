@@ -7,8 +7,19 @@ const MAX_DEPTH: usize = 48;
 #[derive(Default)]
 pub(super) struct Files {
     pub paths: BTreeSet<PathBuf>,
+    pub blocked_node_manifests: BTreeSet<PathBuf>,
     pub incomplete: BTreeSet<String>,
     pub io_error: bool,
+}
+
+impl Files {
+    fn file_limit_reached(&mut self, max_files: usize) -> bool {
+        if self.paths.len() + self.blocked_node_manifests.len() < max_files {
+            return false;
+        }
+        self.incomplete.insert("file_limit".into());
+        true
+    }
 }
 
 pub(super) fn inventory(root: &Path, max_files: usize) -> Files {
@@ -34,7 +45,13 @@ pub(super) fn inventory(root: &Path, max_files: usize) -> Files {
             result.incomplete.insert("directory_entry_limit".into());
             break;
         }
-        entries.sort_unstable_by_key(|e| e.as_ref().ok().map(std::fs::DirEntry::file_name));
+        // If the manifest does not fit, no source from this directory has been admitted.
+        entries.sort_unstable_by_key(|entry| {
+            entry.as_ref().ok().map(|entry| {
+                let name = entry.file_name();
+                (name == "package.json", name)
+            })
+        });
         for entry in entries.into_iter().rev() {
             let Ok(entry) = entry else {
                 result
@@ -47,6 +64,12 @@ pub(super) fn inventory(root: &Path, max_files: usize) -> Files {
             let Ok(kind) = entry.file_type() else {
                 result.incomplete.insert("file_type_unavailable".into());
                 result.io_error = true;
+                if path.ends_with("package.json") {
+                    if result.file_limit_reached(max_files) {
+                        return result;
+                    }
+                    result.blocked_node_manifests.insert(path);
+                }
                 continue;
             };
             let ignored = matches!(
@@ -63,6 +86,12 @@ pub(super) fn inventory(root: &Path, max_files: usize) -> Files {
                         | "vendor"
                 )
             );
+            if path.ends_with("package.json") && !kind.is_file() && !kind.is_dir() {
+                if result.file_limit_reached(max_files) {
+                    return result;
+                }
+                result.blocked_node_manifests.insert(path.clone());
+            }
             if kind.is_symlink() {
                 if !ignored {
                     result.incomplete.insert("symlink_skipped".into());
@@ -72,8 +101,7 @@ pub(super) fn inventory(root: &Path, max_files: usize) -> Files {
             if kind.is_dir() && !ignored {
                 pending.push((path, depth + 1));
             } else if kind.is_file() && relevant(&path) {
-                if result.paths.len() == max_files {
-                    result.incomplete.insert("file_limit".into());
+                if result.file_limit_reached(max_files) {
                     return result;
                 }
                 result.paths.insert(path);

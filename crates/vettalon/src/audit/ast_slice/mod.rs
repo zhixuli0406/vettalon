@@ -116,11 +116,32 @@ pub enum Outcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailReason {
+    DynamicLoaderArg,
+    PythonImportStateMutation,
+    ResolverConfigUnresolved,
+    ConstructorUnresolved,
+    WildcardOrCycleUnresolved,
+    ComputedCallUnresolved,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DetailLocation {
+    pub path: String,
+    pub line: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Evidence {
     pub evidence_kind: EvidenceKind,
     #[serde(flatten)]
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_reason: Option<DetailReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_location: Option<DetailLocation>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -230,8 +251,12 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
             previous.outcome = Outcome::Incomplete {
                 reason: IncompleteReason::DuplicateFindingId,
             };
+            previous.detail_reason = None;
+            previous.detail_location = None;
             continue;
         }
+        let mut detail_reason = None;
+        let mut detail_location = None;
         let outcome = match entry {
             Err(reason) => Outcome::Skipped { reason },
             Ok((family, line)) => {
@@ -241,7 +266,7 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
                 };
                 let result = root
                     .as_ref()
-                    .map_err(|_| IncompleteReason::IoError)
+                    .map_err(|_| source::SourceError::from(IncompleteReason::IoError))
                     .and_then(|root| {
                         source::load(
                             root,
@@ -252,28 +277,37 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
                             &mut cache,
                         )
                     })
-                    .and_then(|slice| match slice.language {
-                        source::Language::JsTs => flow::classify(
-                            &slice,
-                            family,
-                            line as usize,
-                            limits.max_import_hops,
-                            deadline,
-                        ),
-                        source::Language::Python => flow_py::classify(
-                            &slice,
-                            family,
-                            line as usize,
-                            limits.max_import_hops,
-                            deadline,
-                        ),
+                    .and_then(|slice| {
+                        match slice.language {
+                            source::Language::JsTs => flow::classify(
+                                &slice,
+                                family,
+                                line as usize,
+                                limits.max_import_hops,
+                                deadline,
+                            ),
+                            source::Language::Python => flow_py::classify(
+                                &slice,
+                                family,
+                                line as usize,
+                                limits.max_import_hops,
+                                deadline,
+                            ),
+                        }
+                        .map_err(Into::into)
                     });
                 match result {
                     Ok((classification, chain)) => Outcome::Evaluated {
                         classification,
                         chain,
                     },
-                    Err(reason) => Outcome::Incomplete { reason },
+                    Err(error) => {
+                        detail_reason = error.detail_reason;
+                        detail_location = error.detail_location;
+                        Outcome::Incomplete {
+                            reason: error.reason,
+                        }
+                    }
                 }
             }
         };
@@ -282,6 +316,8 @@ pub fn analyze(root: &Path, findings: &[Finding], limits: AstSliceLimits) -> Rep
             Evidence {
                 evidence_kind: EvidenceKind::StaticAstEvidence,
                 outcome,
+                detail_reason,
+                detail_location,
             },
         );
     }

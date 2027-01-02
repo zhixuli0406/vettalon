@@ -2576,6 +2576,10 @@ pub async fn cmd_validate(report_path: &Path) -> i32 {
             return 1;
         }
     };
+    if let Err(error) = ast_slice::validate_or_reconcile_ast_slice(&parsed) {
+        eprintln!("[vettalon validate] {error}");
+        return 1;
+    }
     let violations = validator::validate_report(&parsed);
     if violations.is_empty() {
         println!(

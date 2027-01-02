@@ -60,30 +60,37 @@ pub(super) async fn check_with_policy(
     let mut declarations = Vec::new();
     let mut nodes = BTreeMap::new();
     let mut workspace_names = HashSet::new();
-    let root_node = Path::new("package.json");
-    if files.paths.contains(root_node) {
-        let doc = read_node(&mut project, root_node, &mut declarations);
-        if !doc.manifest_unreadable {
-            let workspaces = doc.workspaces.clone();
-            workspace_names.extend(doc.name.iter().cloned());
-            nodes.insert(PathBuf::new(), doc);
-            for path in files
-                .paths
-                .iter()
-                .filter(|p| *p != root_node && p.ends_with("package.json"))
-            {
-                let dir = path.parent().expect("relative manifest has a parent");
-                if member(dir, &workspaces, &[]) {
-                    let workspace = read_node(&mut project, path, &mut declarations);
-                    workspace_names.extend(workspace.name.iter().cloned());
-                    nodes.insert(dir.to_path_buf(), workspace);
-                }
-                if declarations.len() >= MAX_SITES {
-                    break;
-                }
+    let mut workspace_dirs = HashSet::new();
+    for path in files.paths.iter().filter(|p| p.ends_with("package.json")) {
+        let dir = path.parent().expect("relative manifest has a parent");
+        let node = read_node(&mut project, path, &mut declarations);
+        if declarations.len() > MAX_SITES {
+            declarations.truncate(MAX_SITES);
+            project
+                .report
+                .incomplete_reasons
+                .insert("dependency_site_limit".into());
+        }
+        nodes.insert(dir.to_path_buf(), node);
+    }
+    for path in &files.blocked_node_manifests {
+        let dir = path.parent().expect("relative manifest has a parent");
+        project.report.issue("manifest_unreadable", path);
+        nodes.insert(
+            dir.to_path_buf(),
+            manifest::NodeProject {
+                manifest_unreadable: true,
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(root_node) = nodes.get(Path::new("")) {
+        private.npm |= root_node.manifest_unreadable;
+        for (dir, node) in &nodes {
+            if dir.as_os_str().is_empty() || member(dir, &root_node.workspaces, &[]) {
+                workspace_dirs.insert(dir.clone());
+                workspace_names.extend(node.name.iter().cloned());
             }
-        } else {
-            private.npm = true;
         }
     }
     let requirement_roots: Vec<_> = files
@@ -130,7 +137,12 @@ pub(super) async fn check_with_policy(
         }
     }
     for site in &mut declarations {
-        if site.package.ecosystem == Ecosystem::Npm && workspace_names.contains(&site.package.name)
+        if site.package.ecosystem == Ecosystem::Npm
+            && site
+                .path
+                .parent()
+                .is_some_and(|dir| workspace_dirs.contains(dir))
+            && workspace_names.contains(&site.package.name)
         {
             site.local = true;
         }
@@ -206,7 +218,8 @@ pub(super) async fn check_with_policy(
                 }
                 if let Some(name) = source::npm_root(spec)
                     && !node.names.contains(name)
-                    && !workspace_names.contains(name)
+                    && node.name.as_deref() != Some(name)
+                    && !(workspace_dirs.contains(dir) && workspace_names.contains(name))
                 {
                     add_ghost(&mut declarations, Ecosystem::Npm, name, path, line);
                 }
