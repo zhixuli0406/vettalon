@@ -4,6 +4,19 @@ This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-02
+
+### Added
+
+- Added offline GitHub Actions checks for unpinned action refs, missing permissions, and unsafe pull request target workflows. Unsupported workflow structures are reported as partial scans.
+- Toolchain audits now discover nested agent instructions and the workspace debugger configuration.
+- AST slicing reports a reason and source location for supported unresolved import cases and preserves finding IDs when reading reports back.
+
+### Fixed
+
+- Dependency checks resolve imports against the nearest package manifest, including nested packages outside configured workspaces.
+- Cargo advisory scans discover eligible lockfiles in subdirectories and report findings against the corresponding lockfile.
+
 ## [0.20.1] - 2026-12-30
 
 ### Fixed

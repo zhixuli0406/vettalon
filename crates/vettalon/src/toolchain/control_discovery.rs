@@ -11,6 +11,8 @@ use super::{
 use crate::toolchain::content::read_rule_file;
 
 const RULE_DEPTH: usize = 4;
+const PROJECT_RULE_DEPTH: usize = 16;
+const PROJECT_RULE_NAMES: &[&str] = &["AGENTS.md", "AGENTS.override.md"];
 
 #[derive(Clone, Copy)]
 enum Config {
@@ -61,7 +63,7 @@ impl Discoverer<'_> {
             (Vscode, Project, &[".github/copilot-instructions.md"]),
             (Gemini, Project, &["GEMINI.md"]),
             (Gemini, User, &[".gemini/GEMINI.md"]),
-            (Shared, Project, &["AGENTS.md", "AGENTS.override.md"]),
+            (Shared, Project, PROJECT_RULE_NAMES),
         ] {
             if self.sel.wants(agent, scope) {
                 let root = if scope == User { home } else { project };
@@ -80,6 +82,16 @@ impl Discoverer<'_> {
                     }
                 }
             }
+        }
+
+        if self.sel.wants(Shared, Project) {
+            let spec = RuleTree {
+                agent: Shared,
+                scope: Project,
+                root: project,
+                suffixes: &[],
+            };
+            self.walk_rules(&spec, project, 0, &mut RootWalk::default());
         }
 
         for (agent, scope, relative, suffixes) in [
@@ -216,9 +228,24 @@ impl Discoverer<'_> {
         if walk.stopped {
             return;
         }
+        let project_tree = spec.agent == Agent::Shared;
+        let depth_limit = if project_tree {
+            PROJECT_RULE_DEPTH
+        } else {
+            RULE_DEPTH
+        };
         let Some(target) = self.contained(dir, spec.scope) else {
             return;
         };
+        if project_tree
+            && depth > 0
+            && !self.project_canon.as_ref().is_some_and(|root| {
+                dir.strip_prefix(spec.root)
+                    .is_ok_and(|relative| root.join(relative) == target)
+            })
+        {
+            return self.note("symlink_not_followed", dir);
+        }
         let cap = self.budget.item_max_entries;
         let listing = match list_dir(&target, &mut self.budget, &mut walk.entries, cap) {
             Ok(listing) => listing,
@@ -240,7 +267,21 @@ impl Discoverer<'_> {
                 return;
             }
             let path = dir.join(&name);
-            let matches = rule_filename_matches(&name, spec.suffixes);
+            let matches = if project_tree {
+                depth > 0
+                    && name
+                        .to_str()
+                        .is_some_and(|name| PROJECT_RULE_NAMES.contains(&name))
+            } else {
+                rule_filename_matches(&name, spec.suffixes)
+            };
+            if project_tree
+                && name
+                    .to_str()
+                    .is_some_and(|name| crate::audit::intake::SKIP_DIR_NAMES.contains(&name))
+            {
+                continue;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 self.note("unreadable", &path);
                 continue;
@@ -248,7 +289,9 @@ impl Discoverer<'_> {
             if meta.file_type().is_symlink() {
                 // File aliases inside the scope are okay. Directory links are
                 // refused here to avoid cycles and duplicate rule inventories.
-                if let Some(canonical) = self.contained(&path, spec.scope) {
+                if (!project_tree || matches)
+                    && let Some(canonical) = self.contained(&path, spec.scope)
+                {
                     if canonical.is_dir() {
                         self.note("symlink_not_followed", &path);
                     } else if matches {
@@ -257,17 +300,30 @@ impl Discoverer<'_> {
                 }
                 continue;
             }
-            if meta.is_dir() && depth < RULE_DEPTH {
+            if meta.is_dir() {
+                if project_tree {
+                    match std::fs::symlink_metadata(path.join(".git")) {
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            self.note("unreadable", &path);
+                            continue;
+                        }
+                    }
+                    if depth >= depth_limit {
+                        self.note("depth_limit_reached", &path);
+                    }
+                }
+                if depth >= depth_limit {
+                    continue;
+                }
                 if walk.dirs >= self.budget.item_max_dirs {
                     walk.stopped = true;
                     return self.note("limit_reached", &path);
                 }
                 walk.dirs += 1;
                 self.walk_rules(spec, &path, depth + 1, walk);
-            } else if !meta.is_dir()
-                && matches
-                && let Some(canonical) = self.contained(&path, spec.scope)
-            {
+            } else if matches && let Some(canonical) = self.contained(&path, spec.scope) {
                 self.push_rule(spec.agent, spec.scope, spec.root, &path, &canonical);
             }
         }
@@ -443,6 +499,10 @@ const CONFIGS: &[ConfigSite] = &[
     ConfigSite {
         format: Config::Jsonc,
         ..ConfigSite::settings(Vscode, Project, ".vscode/tasks.json", false)
+    },
+    ConfigSite {
+        format: Config::Jsonc,
+        ..ConfigSite::settings(Vscode, Project, ".vscode/launch.json", false)
     },
     ConfigSite {
         mcp_keys: &["mcpServers"],

@@ -4645,3 +4645,94 @@ fn commands_validated_at_runtime_still_do_not_have_constant_operands() {
         );
     }
 }
+
+#[test]
+fn dynamic_import_details_identify_the_triggering_module_and_line() {
+    let root = tempfile::tempdir().unwrap();
+    for (path, line, source, detail, detail_path, detail_line) in [
+        (
+            "loader.js",
+            3,
+            "// fixture\nrequire(value);\nlaunch(value);",
+            DetailReason::DynamicLoaderArg,
+            "loader.js",
+            2,
+        ),
+        (
+            "module.py",
+            3,
+            "import sys\nsys.path.append(folder)\nlaunch(value)\n",
+            DetailReason::PythonImportStateMutation,
+            "module.py",
+            2,
+        ),
+        (
+            "aliased.py",
+            2,
+            "from importlib import import_module as load\nload(name)\nlaunch(value)\n",
+            DetailReason::DynamicLoaderArg,
+            "aliased.py",
+            2,
+        ),
+        (
+            "entry.js",
+            2,
+            "require('./helper.js');\nlaunch(value);",
+            DetailReason::DynamicLoaderArg,
+            "helper.js",
+            2,
+        ),
+        (
+            "construct.js",
+            3,
+            "// fixture\nnew (factory())();\nlaunch(value);",
+            DetailReason::ConstructorUnresolved,
+            "construct.js",
+            2,
+        ),
+        (
+            "wildcard.py",
+            3,
+            "# fixture\nfrom fixtures import *\nlaunch(value)\n",
+            DetailReason::WildcardOrCycleUnresolved,
+            "wildcard.py",
+            2,
+        ),
+        (
+            "configured.ts",
+            3,
+            "// fixture\nimport 'fixture-mapped';\nlaunch(value);",
+            DetailReason::ResolverConfigUnresolved,
+            "configured.ts",
+            2,
+        ),
+    ] {
+        std::fs::write(root.path().join(path), source).unwrap();
+        std::fs::write(
+            root.path().join("helper.js"),
+            "// fixture\nrequire(value);\n",
+        )
+        .unwrap();
+        if path == "configured.ts" {
+            std::fs::write(root.path().join("tsconfig.json"), "{").unwrap();
+        }
+        let report = analyze(root.path(), &[fixture(path, line, 78)], test_limits());
+        let evidence = report.by_finding.values().next().unwrap();
+        assert_eq!(
+            evidence.outcome,
+            Outcome::Incomplete {
+                reason: IncompleteReason::DynamicImportUnresolved
+            },
+            "{path}"
+        );
+        assert_eq!(evidence.detail_reason, Some(detail), "{path}");
+        assert_eq!(
+            evidence.detail_location,
+            Some(DetailLocation {
+                path: detail_path.into(),
+                line: detail_line
+            }),
+            "{path}"
+        );
+    }
+}

@@ -8,7 +8,63 @@ use std::rc::Rc;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use super::{AstSliceLimits, Deadline, IncompleteReason as Reason};
+use super::DetailReason::*;
+use super::{AstSliceLimits, Deadline, DetailLocation, DetailReason, IncompleteReason as Reason};
+
+#[derive(Debug)]
+pub(super) struct SourceError {
+    pub reason: Reason,
+    pub detail_reason: Option<DetailReason>,
+    pub detail_location: Option<DetailLocation>,
+    line: Option<usize>,
+}
+
+impl From<Reason> for SourceError {
+    fn from(reason: Reason) -> Self {
+        Self {
+            reason,
+            detail_reason: None,
+            detail_location: None,
+            line: None,
+        }
+    }
+}
+
+impl SourceError {
+    fn dynamic(detail: DetailReason, line: Option<usize>) -> Self {
+        Self {
+            detail_reason: Some(detail),
+            line,
+            ..Reason::DynamicImportUnresolved.into()
+        }
+    }
+
+    fn at_node(detail: DetailReason, node: Node<'_>) -> Self {
+        Self::dynamic(detail, Some(node.start_position().row + 1))
+    }
+
+    fn with_path(mut self, path: &Path) -> Self {
+        if self.detail_location.is_none()
+            && let Some(line) = self.line
+        {
+            let path = path
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            self.detail_location = Some(DetailLocation { path, line });
+        }
+        self
+    }
+
+    fn classify(reason: Reason, detail: DetailReason, line: Option<usize>) -> Self {
+        if reason == Reason::DynamicImportUnresolved {
+            Self::dynamic(detail, line)
+        } else {
+            reason.into()
+        }
+    }
+}
 
 const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"];
 
@@ -1244,7 +1300,7 @@ impl ModuleCache {
         demand: &JsDemand,
         max_depth: usize,
         deadline: Deadline,
-    ) -> Result<Rc<JsReferences>, Reason> {
+    ) -> Result<Rc<JsReferences>, SourceError> {
         deadline.check()?;
         let key = line
             .is_none()
@@ -1489,7 +1545,7 @@ fn js_exported_callable<'a>(module: &'a Module, name: &str, deadline: Deadline) 
 }
 
 fn js_reference(
-    result: &mut BTreeMap<String, JsDemand>,
+    result: &mut BTreeMap<String, (JsDemand, usize)>,
     module: &Module,
     source: Node<'_>,
     demand: JsDemand,
@@ -1500,9 +1556,13 @@ fn js_reference(
     }
     match result.entry(spec.to_owned()) {
         std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(demand);
+            entry.insert((demand, source.start_position().row + 1));
         }
-        std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().merge(demand),
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let (previous, line) = entry.get_mut();
+            previous.merge(demand);
+            *line = (*line).min(source.start_position().row + 1);
+        }
     }
     Ok(())
 }
@@ -1656,7 +1716,7 @@ const JS_BUILTIN_CONSTRUCTORS: &[&str] = &[
 
 enum JsConstructorExport<'a> {
     Local(Node<'a>),
-    Import(JsConstructorImport<'a>),
+    Import(JsConstructorImport<'a>, usize),
 }
 
 fn js_constructor_export<'a>(
@@ -1684,11 +1744,14 @@ fn js_constructor_export<'a>(
             let spec = source
                 .and_then(|node| specifier(module, node))
                 .ok_or(Reason::DynamicImportUnresolved)?;
-            Ok(JsConstructorExport::Import(JsConstructorImport {
-                spec,
-                name,
-                member: false,
-            }))
+            Ok(JsConstructorExport::Import(
+                JsConstructorImport {
+                    spec,
+                    name,
+                    member: false,
+                },
+                statement.start_position().row + 1,
+            ))
         };
         let mut record = |target| {
             if explicit.replace(target).is_some() {
@@ -2219,9 +2282,9 @@ impl JsConstructorTarget {
 }
 
 struct JsReferences {
-    imports: BTreeMap<String, JsDemand>,
+    imports: BTreeMap<String, (JsDemand, usize)>,
     constructors: BTreeMap<JsConstructorTarget, BTreeSet<(usize, usize)>>,
-    forwarded: Option<JsConstructorTarget>,
+    forwarded: Option<(JsConstructorTarget, usize)>,
 }
 
 struct JsIndex {
@@ -2284,7 +2347,7 @@ fn references_js<'a>(
     demand: &'a JsDemand,
     max_depth: usize,
     deadline: Deadline,
-) -> Result<JsReferences, Reason> {
+) -> Result<JsReferences, SourceError> {
     let mut result = BTreeMap::new();
     let mut constructor_imports = BTreeMap::<_, BTreeSet<_>>::new();
     let mut defer = line.is_some() || !matches!(demand, JsDemand::All);
@@ -2356,11 +2419,20 @@ fn references_js<'a>(
     constructors.invalidate_writes(module, deadline)?;
 
     let forwarded = if let JsDemand::Constructor(name) = demand {
-        match js_constructor_export(module, name, deadline)? {
-            JsConstructorExport::Local(target) => {
-                constructors.resolve(module, target, false, &mut roots, deadline)?
-            }
-            JsConstructorExport::Import(import) => Some(import),
+        match js_constructor_export(module, name, deadline)
+            .map_err(|reason| SourceError::classify(reason, ConstructorUnresolved, None))?
+        {
+            JsConstructorExport::Local(target) => constructors
+                .resolve(module, target, false, &mut roots, deadline)
+                .map_err(|reason| {
+                    SourceError::classify(
+                        reason,
+                        ConstructorUnresolved,
+                        Some(target.start_position().row + 1),
+                    )
+                })?
+                .map(|import| (import, target.start_position().row + 1)),
+            JsConstructorExport::Import(import, line) => Some((import, line)),
         }
     } else {
         None
@@ -2393,7 +2465,7 @@ fn references_js<'a>(
         while let Some((node, depth)) = pending.pop() {
             deadline.check()?;
             if depth > max_depth {
-                return Err(Reason::DepthLimitExceeded);
+                return Err(Reason::DepthLimitExceeded.into());
             }
             if defer && node != root && js_callable(node) {
                 let deferred = matches!(
@@ -2462,9 +2534,16 @@ fn references_js<'a>(
                                 || js_member_root(*target).kind() == "identifier")
                             && !matches!(module.text(*target), "Function" | "Proxy")
                     })
-                    .ok_or(Reason::DynamicImportUnresolved)?;
-                if let Some(import) =
-                    constructors.resolve(module, target, true, &mut roots, deadline)?
+                    .ok_or_else(|| SourceError::at_node(ConstructorUnresolved, node))?;
+                if let Some(import) = constructors
+                    .resolve(module, target, true, &mut roots, deadline)
+                    .map_err(|reason| {
+                        SourceError::classify(
+                            reason,
+                            ConstructorUnresolved,
+                            Some(node.start_position().row + 1),
+                        )
+                    })?
                 {
                     constructor_imports
                         .entry(import)
@@ -2480,7 +2559,7 @@ fn references_js<'a>(
                     .child_by_field_name("index")
                     .map(unwrap_js)
                     .and_then(|key| specifier(module, key))
-                    .ok_or(Reason::DynamicImportUnresolved)?;
+                    .ok_or_else(|| SourceError::at_node(ComputedCallUnresolved, function))?;
                 if let Some(targets) = names.remove(key) {
                     roots.extend(targets);
                 }
@@ -2499,11 +2578,13 @@ fn references_js<'a>(
                     if matches!(module.text(function), "import" | "require") {
                         let args = node
                             .child_by_field_name("arguments")
-                            .ok_or(Reason::DynamicImportUnresolved)?;
+                            .ok_or_else(|| SourceError::at_node(DynamicLoaderArg, node))?;
                         let mut values = children(args);
-                        let first = values.next().ok_or(Reason::DynamicImportUnresolved)?;
+                        let first = values
+                            .next()
+                            .ok_or_else(|| SourceError::at_node(DynamicLoaderArg, node))?;
                         if values.next().is_some() {
-                            return Err(Reason::DynamicImportUnresolved);
+                            return Err(SourceError::at_node(DynamicLoaderArg, node));
                         }
                         Some(first)
                     } else {
@@ -2521,7 +2602,13 @@ fn references_js<'a>(
                 } else {
                     JsDemand::All
                 };
-                js_reference(&mut result, module, source, demand)?;
+                js_reference(&mut result, module, source, demand).map_err(|reason| {
+                    SourceError::classify(
+                        reason,
+                        DynamicLoaderArg,
+                        Some(source.start_position().row + 1),
+                    )
+                })?;
             }
             pending.extend(children(node).map(|child| (child, depth + 1)));
         }
@@ -2565,7 +2652,14 @@ fn references_js<'a>(
             module,
             source,
             demand.unwrap_or(JsDemand::Named(selected)),
-        )?;
+        )
+        .map_err(|reason| {
+            SourceError::classify(
+                reason,
+                DynamicLoaderArg,
+                Some(source.start_position().row + 1),
+            )
+        })?;
     }
     Ok(JsReferences {
         imports: result,
@@ -2573,7 +2667,7 @@ fn references_js<'a>(
             .into_iter()
             .map(|(import, sites)| (import.into(), sites))
             .collect(),
-        forwarded: forwarded.map(Into::into),
+        forwarded: forwarded.map(|(import, line)| (import.into(), line)),
     })
 }
 
@@ -2651,7 +2745,7 @@ fn checked_initializer<'a>(
     importing_child: bool,
     limit: usize,
     deadline: Deadline,
-) -> Result<BTreeMap<&'a str, Vec<Node<'a>>>, Reason> {
+) -> Result<BTreeMap<&'a str, Vec<Node<'a>>>, SourceError> {
     use super::super::sink_catalog::python_targets;
 
     let mut declarations: BTreeMap<&str, Vec<Node<'_>>> = BTreeMap::new();
@@ -2666,7 +2760,7 @@ fn checked_initializer<'a>(
     while let Some((depth, node, module_scope)) = queue.pop() {
         deadline.check()?;
         if depth > limit {
-            return Err(Reason::DepthLimitExceeded);
+            return Err(Reason::DepthLimitExceeded.into());
         }
         let mut descend = true;
         let mut binds = module_scope;
@@ -2678,7 +2772,7 @@ fn checked_initializer<'a>(
                         if node.parent() != Some(root)
                             || from.is_none_or(|from| from.kind() != "relative_import")
                         {
-                            return Err(Reason::DynamicImportUnresolved);
+                            return Err(SourceError::at_node(WildcardOrCycleUnresolved, item));
                         }
                         continue;
                     }
@@ -2773,7 +2867,10 @@ fn checked_initializer<'a>(
     }
     for name in ["__path__", "__spec__", "__loader__"] {
         if declarations.contains_key(name) {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(SourceError::at_node(
+                PythonImportStateMutation,
+                declarations[name][0],
+            ));
         }
     }
     if symbol.is_some_and(|name| {
@@ -2787,14 +2884,20 @@ fn checked_initializer<'a>(
             binding.is_none() && declarations.contains_key("__getattr__")
         }
     }) {
-        return Err(Reason::DynamicImportUnresolved);
+        return Err(SourceError::at_node(
+            ResolverConfigUnresolved,
+            declarations
+                .get("__getattr__")
+                .or_else(|| symbol.and_then(|name| declarations.get(name)))
+                .expect("ambiguous binding exists")[0],
+        ));
     }
 
     let is_modules = |node| py_import_state(module, node, &sys, &module_tables);
     for target in writes {
         deadline.check()?;
         if is_modules(target) || target.child_by_field_name("value").is_some_and(is_modules) {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(SourceError::at_node(PythonImportStateMutation, target));
         }
     }
     for (call, function) in calls {
@@ -2810,7 +2913,7 @@ fn checked_initializer<'a>(
             .child_by_field_name("object")
             .is_some_and(is_modules)
         {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(SourceError::at_node(PythonImportStateMutation, call));
         }
         if dynamic {
             let literal = call
@@ -2834,7 +2937,7 @@ fn checked_initializer<'a>(
                     symbol.is_some_and(|name| spec.split('.').any(|part| part == name))
                 })
             {
-                return Err(Reason::DynamicImportUnresolved);
+                return Err(SourceError::at_node(DynamicLoaderArg, call));
             }
         }
     }
@@ -2846,7 +2949,7 @@ fn py_initializer_selection<'a>(
     symbol: &'a str,
     max_depth: usize,
     deadline: Deadline,
-) -> Result<(BTreeSet<&'a str>, BTreeSet<usize>), Reason> {
+) -> Result<(BTreeSet<&'a str>, BTreeSet<usize>), SourceError> {
     let declarations = checked_initializer(module, Some(symbol), false, max_depth, deadline)?;
     let mut names = BTreeSet::from([symbol]);
     let mut definitions = BTreeSet::new();
@@ -2857,7 +2960,7 @@ fn py_initializer_selection<'a>(
             continue;
         };
         let [statement] = declarations.as_slice() else {
-            return Err(Reason::AmbiguousImport);
+            return Err(Reason::AmbiguousImport.into());
         };
         let mut owner = *statement;
         while let Some(parent) = owner.parent() {
@@ -2867,7 +2970,7 @@ fn py_initializer_selection<'a>(
             owner = parent;
         }
         if owner != *statement && !matches!(owner.kind(), "expression_statement") {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(SourceError::at_node(ResolverConfigUnresolved, *statement));
         }
         definitions.insert(owner.id());
         if matches!(
@@ -2880,7 +2983,7 @@ fn py_initializer_selection<'a>(
         while let Some((depth, node)) = pending.pop() {
             deadline.check()?;
             if depth > max_depth {
-                return Err(Reason::DepthLimitExceeded);
+                return Err(Reason::DepthLimitExceeded.into());
             }
             if node.kind() == "identifier" {
                 let name = module.text(node);
@@ -3300,7 +3403,7 @@ fn references_py<'a>(
     deadline: Deadline,
     demand: &'a PyDemand,
     include_wildcards: bool,
-) -> Result<BTreeSet<PyImportRef<'a>>, Reason> {
+) -> Result<BTreeMap<PyImportRef<'a>, usize>, SourceError> {
     let selection = match demand {
         PyDemand::CheckInitializer(symbol) => {
             checked_initializer(module, symbol.as_deref(), true, max_depth, deadline)?;
@@ -3341,14 +3444,16 @@ fn references_py<'a>(
         .zip(functions.as_ref())
         .map(|(line, functions)| py_entry_names(module, line, functions, deadline))
         .transpose()?;
-    let mut result = BTreeSet::new();
+    let mut result = BTreeMap::new();
     let mut remaining = MAX_PY_REFERENCE_BYTES;
-    let mut add = |reference: PyImportRef<'a>| {
+    let mut add = |reference: PyImportRef<'a>, node: Node<'_>| -> Result<(), Reason> {
         let bytes = reference.module.len() + reference.member.map_or(0, |name| 1 + name.len());
         remaining = remaining
             .checked_sub(bytes)
             .ok_or(Reason::ImportReferenceLimitExceeded)?;
-        result.insert(reference);
+        result
+            .entry(reference)
+            .or_insert_with(|| node.start_position().row + 1);
         Ok(())
     };
     let root = module.tree.root_node();
@@ -3360,18 +3465,21 @@ fn references_py<'a>(
         let from = statement
             .child_by_field_name("module_name")
             .filter(|from| from.kind() == "relative_import")
-            .ok_or(Reason::DynamicImportUnresolved)?;
+            .ok_or_else(|| SourceError::at_node(WildcardOrCycleUnresolved, statement))?;
         let spec = module.text(from);
         if spec.bytes().all(|byte| byte == b'.') || matches!(demand, PyDemand::Wildcard) {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(SourceError::at_node(WildcardOrCycleUnresolved, statement));
         }
         if include_wildcards {
-            add(PyImportRef {
-                module: spec,
-                member: Some("*"),
-                bare_dots: false,
-                required: true,
-            })?;
+            add(
+                PyImportRef {
+                    module: spec,
+                    member: Some("*"),
+                    bare_dots: false,
+                    required: true,
+                },
+                statement,
+            )?;
         }
     }
     if matches!(demand, PyDemand::CheckInitializer(_)) {
@@ -3379,8 +3487,8 @@ fn references_py<'a>(
     }
     let mut dynamic_import_aliases = BTreeSet::new();
     let mut importlib_aliases = BTreeSet::new();
-    let mut qualified_dynamic_calls = BTreeSet::new();
-    let mut direct_calls = BTreeSet::new();
+    let mut qualified_dynamic_calls = BTreeMap::new();
+    let mut direct_calls = BTreeMap::new();
     let mut sys_aliases = BTreeSet::from(["sys"]);
     let mut module_tables = BTreeSet::new();
     let mut import_state_targets = Vec::new();
@@ -3389,7 +3497,7 @@ fn references_py<'a>(
     loop {
         deadline.check()?;
         if depth > max_depth {
-            return Err(Reason::DepthLimitExceeded);
+            return Err(Reason::DepthLimitExceeded.into());
         }
         let node = cursor.node();
         let descend = !selection.as_ref().is_some_and(|(_, definitions)| {
@@ -3424,12 +3532,15 @@ fn references_py<'a>(
                             {
                                 sys_aliases.insert(alias);
                             }
-                            add(PyImportRef {
-                                module: name,
-                                member: None,
-                                bare_dots: false,
-                                required: false,
-                            })?;
+                            add(
+                                PyImportRef {
+                                    module: name,
+                                    member: None,
+                                    bare_dots: false,
+                                    required: false,
+                                },
+                                node,
+                            )?;
                         }
                     }
                 }
@@ -3463,7 +3574,7 @@ fn references_py<'a>(
                         }
                         let bare_dots = is_relative && mod_text.bytes().all(|b| b == b'.');
                         if has_wildcard && node.parent() != Some(root) {
-                            return Err(Reason::DynamicImportUnresolved);
+                            return Err(SourceError::at_node(WildcardOrCycleUnresolved, node));
                         }
                         if !has_wildcard {
                             for child in children(node).filter(|child| *child != mod_node) {
@@ -3471,12 +3582,15 @@ fn references_py<'a>(
                                 if wanted(child)
                                     && let Some(member) = py_import_item_name(module, child)
                                 {
-                                    add(PyImportRef {
-                                        module: mod_text,
-                                        member: Some(member),
-                                        bare_dots,
-                                        required: bare_dots,
-                                    })?;
+                                    add(
+                                        PyImportRef {
+                                            module: mod_text,
+                                            member: Some(member),
+                                            bare_dots,
+                                            required: bare_dots,
+                                        },
+                                        node,
+                                    )?;
                                 }
                             }
                         }
@@ -3486,7 +3600,7 @@ fn references_py<'a>(
                     if let Some(function) = node.child_by_field_name("function") {
                         let fn_text = module.text(function);
                         if fn_text == "__import__" {
-                            return Err(Reason::DynamicImportUnresolved);
+                            return Err(SourceError::at_node(DynamicLoaderArg, node));
                         }
                         if function.kind() == "attribute"
                             && function
@@ -3494,10 +3608,12 @@ fn references_py<'a>(
                                 .is_some_and(|attr| module.text(attr) == "import_module")
                             && let Some(object) = function.child_by_field_name("object")
                         {
-                            qualified_dynamic_calls.insert(module.text(object));
+                            qualified_dynamic_calls
+                                .entry(module.text(object))
+                                .or_insert(node);
                         }
                         if function.kind() == "identifier" {
-                            direct_calls.insert(fn_text);
+                            direct_calls.entry(fn_text).or_insert(node);
                         }
                         import_state_targets.extend(function.child_by_field_name("object"));
                     }
@@ -3526,15 +3642,21 @@ fn references_py<'a>(
                             .child_by_field_name("value")
                             .is_some_and(is_import_state)
                     {
-                        return Err(Reason::DynamicImportUnresolved);
+                        return Err(SourceError::at_node(PythonImportStateMutation, target));
                     }
                 }
-                return if dynamic_import_aliases.is_disjoint(&direct_calls)
-                    && importlib_aliases.is_disjoint(&qualified_dynamic_calls)
-                {
-                    Ok(result)
-                } else {
-                    Err(Reason::DynamicImportUnresolved)
+                let loader = dynamic_import_aliases
+                    .iter()
+                    .filter_map(|name| direct_calls.get(name))
+                    .chain(
+                        importlib_aliases
+                            .iter()
+                            .filter_map(|name| qualified_dynamic_calls.get(name)),
+                    )
+                    .min_by_key(|node| node.start_byte());
+                return match loader {
+                    Some(node) => Err(SourceError::at_node(DynamicLoaderArg, *node)),
+                    None => Ok(result),
                 };
             }
             depth -= 1;
@@ -3546,10 +3668,13 @@ fn validate_python_exports(
     module: &Module,
     limit: usize,
     deadline: Deadline,
-) -> Result<BTreeSet<String>, Reason> {
+) -> Result<BTreeSet<String>, SourceError> {
     let declarations = checked_initializer(module, None, false, limit, deadline)?;
     if declarations.contains_key("__getattr__") {
-        return Err(Reason::DynamicImportUnresolved);
+        return Err(SourceError::at_node(
+            WildcardOrCycleUnresolved,
+            declarations["__getattr__"][0],
+        ));
     }
     let root = module.tree.root_node();
     let mut pending = vec![(root, 0)];
@@ -3557,7 +3682,7 @@ fn validate_python_exports(
     while let Some((node, depth)) = pending.pop() {
         deadline.check()?;
         if depth > limit {
-            return Err(Reason::DepthLimitExceeded);
+            return Err(Reason::DepthLimitExceeded.into());
         }
         if node.kind() == "identifier" && module.text(node) == "__all__" {
             let literal = node
@@ -3581,7 +3706,7 @@ fn validate_python_exports(
                     })
                 })
             {
-                return Err(Reason::DynamicImportUnresolved);
+                return Err(SourceError::at_node(WildcardOrCycleUnresolved, node));
             }
             explicit_exports = literal.map(|value| {
                 children(value)
@@ -3601,7 +3726,7 @@ fn validate_python_exports(
                 )
             })
         {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(SourceError::at_node(WildcardOrCycleUnresolved, node));
         }
         pending.extend(children(node).map(|child| (child, depth + 1)));
     }
@@ -3621,11 +3746,11 @@ fn load_python(
     limits: AstSliceLimits,
     deadline: Deadline,
     cache: &mut ModuleCache,
-) -> Result<(), Reason> {
+) -> Result<(), SourceError> {
     use PyDemand::{CheckInitializer, Entry, Module as WholeModule, ModuleSymbol, Symbol};
 
     if limits.max_files_per_slice == 0 {
-        return Err(Reason::FileLimitExceeded);
+        return Err(Reason::FileLimitExceeded.into());
     }
     let initial = (slice.entry.clone(), Entry(line));
     let mut seen = BTreeSet::from([initial.clone()]);
@@ -3634,14 +3759,14 @@ fn load_python(
     let mut reexports: BTreeMap<(PathBuf, String), BTreeSet<(PathBuf, String)>> = BTreeMap::new();
     let mut expanded_wildcards = BTreeSet::new();
     let mut dependencies: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
-    let mut wildcard_edges = BTreeSet::new();
+    let mut wildcard_edges = BTreeMap::new();
 
     while let Some((hop, (path, demand))) = queue.pop_first() {
         deadline.check()?;
         if !slice.files.contains_key(&path) {
             let module = cache.load(root, &path, limits, deadline)?;
             if module.language != Language::Python {
-                return Err(Reason::IoError);
+                return Err(Reason::IoError.into());
             }
             slice.files.insert(path.clone(), module);
         }
@@ -3649,7 +3774,8 @@ fn load_python(
         if matches!(demand, PyDemand::Wildcard) {
             slice.python_wildcard_exports.insert(
                 path.clone(),
-                validate_python_exports(module, limits.max_ast_depth, deadline)?,
+                validate_python_exports(module, limits.max_ast_depth, deadline)
+                    .map_err(|error| error.with_path(&path))?,
             );
         }
         let refs = references_py(
@@ -3658,7 +3784,8 @@ fn load_python(
             deadline,
             &demand,
             expanded_wildcards.insert(path.clone()),
-        )?;
+        )
+        .map_err(|error| error.with_path(&path))?;
         let mut enqueue = |target: PathBuf, demand: PyDemand| -> Result<(), Reason> {
             if seen.insert((target.clone(), demand.clone())) {
                 if hop == limits.max_import_hops {
@@ -3672,7 +3799,7 @@ fn load_python(
             }
             Ok(())
         };
-        for reference in refs {
+        for (reference, line) in refs {
             if reference.member == Some("*") {
                 let target = resolve_py_module(
                     root,
@@ -3683,9 +3810,11 @@ fn load_python(
                     |init, child| enqueue(init, CheckInitializer(child)),
                 )?
                 .filter(|target| !initializer(target) && *target != path)
-                .ok_or(Reason::DynamicImportUnresolved)?;
+                .ok_or_else(|| {
+                    SourceError::dynamic(WildcardOrCycleUnresolved, Some(line)).with_path(&path)
+                })?;
                 enqueue(target.clone(), PyDemand::Wildcard)?;
-                wildcard_edges.insert((path.clone(), target.clone()));
+                wildcard_edges.insert((path.clone(), target.clone()), line);
                 dependencies
                     .entry(path.clone())
                     .or_default()
@@ -3722,7 +3851,8 @@ fn load_python(
                 while let Some(node) = pending.pop() {
                     deadline.check()?;
                     if node == &origin {
-                        return Err(Reason::DynamicImportUnresolved);
+                        return Err(SourceError::dynamic(WildcardOrCycleUnresolved, Some(line))
+                            .with_path(&path));
                     }
                     if visited.insert(node)
                         && let Some(edges) = reexports.get(node)
@@ -3746,9 +3876,9 @@ fn load_python(
 
 fn reject_wildcard_cycles(
     dependencies: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    wildcard_edges: &BTreeSet<(PathBuf, PathBuf)>,
+    wildcard_edges: &BTreeMap<(PathBuf, PathBuf), usize>,
     deadline: Deadline,
-) -> Result<(), Reason> {
+) -> Result<(), SourceError> {
     let mut reverse = BTreeMap::<&Path, Vec<&Path>>::new();
     for (source, targets) in dependencies {
         for target in targets {
@@ -3785,10 +3915,12 @@ fn reject_wildcard_cycles(
             }
         }
     }
-    for (source, target) in wildcard_edges {
+    for ((source, target), &line) in wildcard_edges {
         deadline.check()?;
         if component.get(source.as_path()) == component.get(target.as_path()) {
-            return Err(Reason::DynamicImportUnresolved);
+            return Err(
+                SourceError::dynamic(WildcardOrCycleUnresolved, Some(line)).with_path(source)
+            );
         }
     }
     Ok(())
@@ -3801,12 +3933,12 @@ pub(super) fn load(
     limits: AstSliceLimits,
     deadline: Deadline,
     cache: &mut ModuleCache,
-) -> Result<Slice, Reason> {
+) -> Result<Slice, SourceError> {
     cache.check_root(root, deadline)?;
     let expected_lang = language_for(entry).ok_or(Reason::IoError)?;
     let entry = canonical(root, &relative(entry)?, deadline)?.ok_or(Reason::IoError)?;
     if language_for(&entry) != Some(expected_lang) {
-        return Err(Reason::IoError);
+        return Err(Reason::IoError.into());
     }
     let mut slice = Slice {
         language: expected_lang,
@@ -3819,7 +3951,7 @@ pub(super) fn load(
         python_wildcard_exports: BTreeMap::new(),
     };
     if limits.max_files_per_slice == 0 {
-        return Err(Reason::FileLimitExceeded);
+        return Err(Reason::FileLimitExceeded.into());
     }
     if expected_lang == Language::Python {
         load_python(root, &mut slice, line, limits, deadline, cache)?;
@@ -3833,61 +3965,80 @@ pub(super) fn load(
     while let Some((hop, path, demand)) = queue.pop_first() {
         deadline.check()?;
         if hop > limits.max_import_hops {
-            return Err(Reason::HopLimitExceeded);
+            return Err(Reason::HopLimitExceeded.into());
         }
         let module = cache.load(root, &path, limits, deadline)?;
         if module.language != expected_lang {
-            return Err(Reason::IoError);
+            return Err(Reason::IoError.into());
         }
-        let refs = cache.js_references(
-            &path,
-            &module,
-            (hop == 0).then_some(line),
-            &demand,
-            limits.max_ast_depth,
-            deadline,
-        )?;
-        let dependencies = refs
-            .forwarded
-            .iter()
-            .map(|import| (import, None))
-            .chain(
-                refs.constructors
-                    .iter()
-                    .map(|(import, sites)| (import, Some(sites))),
+        let refs = cache
+            .js_references(
+                &path,
+                &module,
+                (hop == 0).then_some(line),
+                &demand,
+                limits.max_ast_depth,
+                deadline,
             )
-            .map(|(import, sites)| {
-                (
-                    import.spec.clone(),
-                    JsDemand::Constructor(import.name.clone()),
-                    Some((import, sites)),
-                )
-            })
-            .chain(
-                refs.imports
-                    .iter()
-                    .map(|(spec, demand)| (spec.clone(), demand.clone(), None)),
-            );
-        for (spec, next, constructor) in dependencies {
+            .map_err(|error| error.with_path(&path))?;
+        let dependencies =
+            refs.forwarded
+                .iter()
+                .map(|(import, line)| (import, None, Some(*line)))
+                .chain(refs.constructors.iter().map(|(import, sites)| {
+                    (
+                        import,
+                        Some(sites),
+                        sites
+                            .first()
+                            .and_then(|(start, end)| {
+                                module
+                                    .tree
+                                    .root_node()
+                                    .descendant_for_byte_range(*start, *end)
+                            })
+                            .map(|node| node.start_position().row + 1),
+                    )
+                }))
+                .map(|(import, sites, line)| {
+                    (
+                        import.spec.clone(),
+                        JsDemand::Constructor(import.name.clone()),
+                        Some((import, sites)),
+                        line,
+                    )
+                })
+                .chain(refs.imports.iter().map(|(spec, (demand, line))| {
+                    (spec.clone(), demand.clone(), None, Some(*line))
+                }));
+        for (spec, next, constructor, line) in dependencies {
+            let resolver_error = |reason| {
+                SourceError::classify(reason, ResolverConfigUnresolved, line).with_path(&path)
+            };
+            let constructor_error =
+                || SourceError::dynamic(ConstructorUnresolved, line).with_path(&path);
             deadline.check()?;
             let resolution = if spec.starts_with(['/', '\\']) {
-                return Err(Reason::PathOutsideRoot);
+                return Err(Reason::PathOutsideRoot.into());
             } else if spec.starts_with('.') {
                 match cache.resolve_js(root, &path, &spec, JsResolveKind::Relative, deadline) {
                     Err(Reason::IoError | Reason::AmbiguousImport) if constructor.is_some() => {
-                        return Err(Reason::DynamicImportUnresolved);
+                        return Err(constructor_error());
                     }
-                    result => result?,
+                    result => result.map_err(resolver_error)?,
                 }
             } else if spec.starts_with("node:") {
                 None
             } else {
-                let mapped =
-                    cache.resolve_js(root, &path, &spec, JsResolveKind::Mapped, deadline)?;
+                let mapped = cache
+                    .resolve_js(root, &path, &spec, JsResolveKind::Mapped, deadline)
+                    .map_err(resolver_error)?;
                 if mapped.is_some() {
                     mapped
                 } else if constructor.is_some() {
-                    cache.resolve_js(root, &path, &spec, JsResolveKind::Constructor, deadline)?
+                    cache
+                        .resolve_js(root, &path, &spec, JsResolveKind::Constructor, deadline)
+                        .map_err(resolver_error)?
                 } else {
                     slice
                         .imports
@@ -3919,7 +4070,7 @@ pub(super) fn load(
                         continue;
                     }
                     JsConstructorResolution::Unresolved => {
-                        return Err(Reason::DynamicImportUnresolved);
+                        return Err(constructor_error());
                     }
                     JsConstructorResolution::Local(target) => {
                         if sites.is_none()
@@ -3930,7 +4081,7 @@ pub(super) fn load(
                         {
                             constructor_edges.insert(
                                 (path.clone(), origin.clone()),
-                                (target, destination.clone()),
+                                ((target, destination.clone()), line),
                             );
                         }
                     }
@@ -3953,10 +4104,10 @@ pub(super) fn load(
             {
                 discovered.insert(target.clone());
                 if hop == limits.max_import_hops {
-                    return Err(Reason::HopLimitExceeded);
+                    return Err(Reason::HopLimitExceeded.into());
                 }
                 if discovered.len() > limits.max_files_per_slice {
-                    return Err(Reason::FileLimitExceeded);
+                    return Err(Reason::FileLimitExceeded.into());
                 }
                 queue.insert((hop + 1, target.clone(), next));
             }
@@ -3967,13 +4118,15 @@ pub(super) fn load(
     for origin in constructor_edges.keys() {
         let mut seen = BTreeSet::new();
         let mut cursor = origin;
-        while let Some(target) = constructor_edges.get(cursor) {
+        while let Some((target, line)) = constructor_edges.get(cursor) {
             deadline.check()?;
             if !seen.insert(cursor) {
-                return Err(Reason::DynamicImportUnresolved);
+                return Err(
+                    SourceError::dynamic(WildcardOrCycleUnresolved, *line).with_path(&cursor.0)
+                );
             }
             if seen.len() > limits.max_import_hops {
-                return Err(Reason::HopLimitExceeded);
+                return Err(Reason::HopLimitExceeded.into());
             }
             cursor = target;
         }

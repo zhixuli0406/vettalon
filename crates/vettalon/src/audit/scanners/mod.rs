@@ -30,15 +30,17 @@ pub use exec::{
 /// Test fixtures that build Git repositories use the same environment.
 #[cfg(test)]
 pub(crate) use exec::{git_for_security_test, git_test_command};
+mod github_actions;
 pub mod gitleaks;
 pub mod semgrep;
 pub(super) mod tree_sitter_static;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use exec::{RunLimits, run_capped};
 
@@ -94,6 +96,21 @@ pub async fn run_all(repo_root: &Path) -> (Vec<EngineRun>, Vec<EngineMissing>, V
         }),
     }
 
+    let root = repo_root.to_path_buf();
+    match tokio::task::spawn_blocking(move || github_actions::run(&root)).await {
+        Ok((run, candidates)) => {
+            engines_run.push(run);
+            findings.extend(candidates);
+        }
+        Err(error) => engines_run.push(EngineRun {
+            unparsed_files: Vec::new(),
+            engine: github_actions::ENGINE_NAME.into(),
+            findings_count: 0,
+            duration_ms: 0,
+            parse_error: Some(format!("workflow worker failed: {error}")),
+            timed_out: false,
+        }),
+    }
     (engines_run, engines_missing, findings)
 }
 
@@ -627,9 +644,105 @@ fn run_osv_scanner(engines_missing: &mut Vec<EngineMissing>) {
     engines_missing.push(osv_scanner_missing(installed));
 }
 
-/// Pure filesystem check, extracted for direct unit testing.
-fn cargo_lock_present(repo_root: &Path) -> bool {
-    repo_root.join("Cargo.lock").exists()
+const MAX_LOCKFILES: usize = 32;
+const MAX_LOCKFILE_DEPTH: usize = 16;
+const MAX_LOCKFILE_ENTRIES: usize = 80_000;
+const MAX_LOCKFILE_BYTES: u64 = 16 * 1024 * 1024;
+const CARGO_LOCK_TIME: Duration = Duration::from_secs(15);
+const CARGO_AUDIT_TIME: Duration = Duration::from_secs(60);
+
+struct CargoLockInventory {
+    root: PathBuf,
+    locks: Vec<PathBuf>,
+    diagnostic: Option<String>,
+}
+
+fn cargo_lockfiles(root: &Path, deadline: Instant) -> std::io::Result<CargoLockInventory> {
+    let root = root.canonicalize()?;
+    let mut pending = vec![(PathBuf::new(), 0)];
+    let mut locks = Vec::new();
+    let mut diagnostic = None;
+    let mut entries = 0;
+    'walk: while let Some((dir, depth)) = pending.pop() {
+        let absolute = root.join(&dir);
+        if absolute.canonicalize().ok().as_deref() != Some(absolute.as_path()) {
+            diagnostic.get_or_insert_with(|| format!("unreadable directory: {}", dir.display()));
+            continue;
+        }
+        let listing = match std::fs::read_dir(absolute) {
+            Ok(listing) => listing,
+            Err(error) => {
+                diagnostic.get_or_insert_with(|| format!("{}: {error}", dir.display()));
+                continue;
+            }
+        };
+        let mut children = Vec::new();
+        for entry in listing {
+            if Instant::now() >= deadline || entries >= MAX_LOCKFILE_ENTRIES {
+                diagnostic = Some("Cargo.lock discovery time or entry limit reached".into());
+                break 'walk;
+            }
+            entries += 1;
+            let Ok((name, kind)) =
+                entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?)))
+            else {
+                diagnostic.get_or_insert_with(|| format!("unreadable entry in {}", dir.display()));
+                continue;
+            };
+            if name == "Cargo.lock" && kind.is_file() {
+                if locks.len() == MAX_LOCKFILES {
+                    diagnostic = Some("Cargo.lock discovery file limit reached".into());
+                    break 'walk;
+                }
+                locks.push(dir.join(name));
+            } else if kind.is_dir()
+                && !name
+                    .to_str()
+                    .is_some_and(|name| super::intake::SKIP_DIR_NAMES.contains(&name))
+            {
+                if depth == MAX_LOCKFILE_DEPTH {
+                    diagnostic.get_or_insert_with(|| {
+                        format!(
+                            "Cargo.lock discovery depth limit reached: {}",
+                            dir.join(name).display()
+                        )
+                    });
+                } else {
+                    children.push((dir.join(name), depth + 1));
+                }
+            }
+        }
+        children.sort_unstable();
+        pending.extend(children.into_iter().rev());
+    }
+    locks.sort_unstable();
+    locks.dedup();
+    Ok(CargoLockInventory {
+        root,
+        locks,
+        diagnostic,
+    })
+}
+
+fn cargo_audit_error(error: String, lock: Option<&Path>) -> EngineRun {
+    EngineRun {
+        engine: cargo_audit::ENGINE_NAME.into(),
+        unparsed_files: lock.map(lockfile_location).into_iter().collect(),
+        findings_count: 0,
+        duration_ms: 0,
+        parse_error: Some(match lock {
+            Some(lock) => format!("{}: {error}", lockfile_location(lock)),
+            None => error,
+        }),
+        timed_out: false,
+    }
+}
+
+fn lockfile_location(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 async fn run_cargo_audit(
@@ -638,54 +751,150 @@ async fn run_cargo_audit(
     engines_missing: &mut Vec<EngineMissing>,
     findings: &mut Vec<Finding>,
 ) {
-    if !cargo_lock_present(repo_root) {
+    let deadline = Instant::now() + CARGO_AUDIT_TIME;
+    let CargoLockInventory {
+        root,
+        locks,
+        diagnostic,
+    } = match cargo_lockfiles(repo_root, deadline) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            engines_run.push(cargo_audit_error(
+                format!("unreadable repository root: {error}"),
+                None,
+            ));
+            return;
+        }
+    };
+    if let Some(error) = diagnostic {
+        engines_run.push(cargo_audit_error(error, None));
+    } else if locks.is_empty() {
         engines_missing.push(EngineMissing {
-            engine: cargo_audit::ENGINE_NAME.to_string(),
-            reason: "not applicable: no Cargo.lock found at repo root".to_string(),
+            engine: cargo_audit::ENGINE_NAME.into(),
+            reason: "not applicable: no Cargo.lock found".into(),
         });
+    }
+    if locks.is_empty() {
         return;
     }
-    let Some(bin) = crate::util::which_cli_for_scan("cargo-audit", repo_root) else {
+    let Some(bin) = crate::util::which_cli_for_scan("cargo-audit", &root) else {
         engines_missing.push(EngineMissing {
-            engine: cargo_audit::ENGINE_NAME.to_string(),
-            reason: "not installed (install via `cargo install cargo-audit`)".to_string(),
+            engine: cargo_audit::ENGINE_NAME.into(),
+            reason: "not installed (install via `cargo install cargo-audit`)".into(),
         });
         return;
     };
-    run_cargo_audit_with_bin(repo_root, &bin, engines_run, findings).await;
+    let reader = match crate::remediation::CanonicalReadRoot::open(&root) {
+        Ok(reader) => reader,
+        Err(error) => {
+            engines_run.push(cargo_audit_error(error, None));
+            return;
+        }
+    };
+    for lock in locks {
+        let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+            engines_run.push(cargo_audit_error(
+                "total audit time limit reached".into(),
+                Some(&lock),
+            ));
+            continue;
+        };
+        run_cargo_audit_with_bin(
+            &reader,
+            &lock,
+            &bin,
+            timeout.min(CARGO_LOCK_TIME),
+            engines_run,
+            findings,
+        )
+        .await;
+    }
 }
 
-fn cargo_audit_args() -> [&'static str; 2] {
-    ["--json", "--no-fetch"]
+fn stage_lockfile(
+    root: &crate::remediation::CanonicalReadRoot,
+    lock: &Path,
+) -> Result<tempfile::TempDir, String> {
+    use std::io::Read;
+
+    root.verify()?;
+    let (file, meta) = root.file(&root.path().join(lock))?;
+    if meta.len() > MAX_LOCKFILE_BYTES {
+        return Err("lockfile exceeds byte limit".into());
+    }
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let mut copy =
+        std::fs::File::create(temp.path().join("Cargo.lock")).map_err(|e| e.to_string())?;
+    let count = std::io::copy(&mut file.take(MAX_LOCKFILE_BYTES + 1), &mut copy)
+        .map_err(|e| e.to_string())?;
+    if count != meta.len() {
+        return Err("lockfile size changed while reading".into());
+    }
+    root.verify()?;
+    Ok(temp)
 }
+
+const CARGO_AUDIT_ARGS: [&str; 5] = ["audit", "--json", "--no-fetch", "--file", "Cargo.lock"];
 
 async fn run_cargo_audit_with_bin(
-    repo_root: &Path,
+    reader: &crate::remediation::CanonicalReadRoot,
+    lock: &Path,
     bin: &str,
+    timeout: Duration,
     engines_run: &mut Vec<EngineRun>,
     findings: &mut Vec<Finding>,
 ) {
-    // Invoke the resolved cargo-audit binary directly. Going through
-    // `cargo audit` would load repository-local Cargo aliases/configuration
-    // before the scanner starts, turning an untrusted repository into code.
-    // `--no-fetch` uses whatever advisory-db is already cached locally
-    // instead of git-fetching an update (zero-network discipline; if no
-    // cache exists at all the command fails, which surfaces below as a
-    // normal parse_error, not a crash).
-    let outcome = run_capped(bin, &cargo_audit_args(), repo_root, &RunLimits::default()).await;
+    // Run from a private directory so repository-local audit settings cannot
+    // suppress findings. The snapshot is opened through the pinned read root.
+    let start = Instant::now();
+    let snapshot = match stage_lockfile(reader, lock) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            engines_run.push(cargo_audit_error(error, Some(lock)));
+            return;
+        }
+    };
+    let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+        engines_run.push(cargo_audit_error(
+            "lockfile staging exceeded the time limit".into(),
+            Some(lock),
+        ));
+        return;
+    };
+    let limits = RunLimits {
+        timeout: remaining,
+        ..RunLimits::default()
+    };
+    let outcome = run_capped(bin, &CARGO_AUDIT_ARGS, snapshot.path(), &limits).await;
+    let cleanup_error = outcome.cleanup_error.clone();
+    let location = lockfile_location(lock);
+    let first_run = engines_run.len();
     record_stdout_scanner(
         cargo_audit::ENGINE_NAME,
         outcome,
-        |raw| cargo_audit::parse(raw).map(|findings| (findings, None)),
+        |raw| cargo_audit::parse_at(raw, &location).map(|findings| (findings, None)),
         engines_run,
         findings,
     );
+    record_cleanup_error(engines_run, cleanup_error);
+    for run in &mut engines_run[first_run..] {
+        if run.timed_out || run.parse_error.is_some() {
+            run.unparsed_files.push(location.clone());
+        }
+        run.parse_error = run
+            .parse_error
+            .take()
+            .map(|error| format!("{location}: {error}"))
+            .or_else(|| {
+                run.timed_out
+                    .then(|| format!("{location}: scanner timed out"))
+            });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn ok_outcome(stdout: &str) -> exec::RunOutcome {
         exec::RunOutcome {
@@ -740,7 +949,10 @@ mod tests {
 
     #[test]
     fn cargo_audit_is_invoked_directly_without_cargo_alias_resolution() {
-        assert_eq!(cargo_audit_args(), ["--json", "--no-fetch"]);
+        assert_eq!(
+            CARGO_AUDIT_ARGS,
+            ["audit", "--json", "--no-fetch", "--file", "Cargo.lock"]
+        );
     }
 
     #[test]
@@ -945,11 +1157,70 @@ mod tests {
     }
 
     #[test]
-    fn cargo_lock_present_detects_file_existence() {
+    fn cargo_lock_discovery_is_bounded_and_excludes_generated_paths() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!cargo_lock_present(dir.path()));
-        std::fs::write(dir.path().join("Cargo.lock"), "").unwrap();
-        assert!(cargo_lock_present(dir.path()));
+        let root = dir.path().canonicalize().unwrap();
+        let locks = || {
+            let inventory =
+                cargo_lockfiles(&root, Instant::now() + Duration::from_secs(5)).unwrap();
+            (inventory.locks, inventory.diagnostic)
+        };
+        assert_eq!(locks(), (vec![], None));
+        for directory in ["", "modules/tool", "target", "vendor", ".git"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::write(root.join(directory).join("Cargo.lock"), "").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("modules"), root.join("alias")).unwrap();
+            std::fs::create_dir(root.join("linked")).unwrap();
+            std::os::unix::fs::symlink(root.join("Cargo.lock"), root.join("linked/Cargo.lock"))
+                .unwrap();
+        }
+        assert_eq!(
+            locks(),
+            (
+                vec![
+                    PathBuf::from("Cargo.lock"),
+                    PathBuf::from("modules/tool/Cargo.lock")
+                ],
+                None
+            )
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn lockfile_discovery_resolves_aliased_root_without_following_internal_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let nested = root.join("nested");
+        let external = temp.path().join("outside");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        for directory in [&root, &nested, &external] {
+            std::fs::write(directory.join("Cargo.lock"), "").unwrap();
+        }
+        let alias = temp.path().join("repo-alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        std::os::unix::fs::symlink(&external, root.join("linked-dir")).unwrap();
+        let linked_file_dir = root.join("linked-file");
+        std::fs::create_dir(&linked_file_dir).unwrap();
+        std::os::unix::fs::symlink(
+            external.join("Cargo.lock"),
+            linked_file_dir.join("Cargo.lock"),
+        )
+        .unwrap();
+
+        let inventory = cargo_lockfiles(&alias, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(inventory.root, root.canonicalize().unwrap());
+        assert!(inventory.diagnostic.is_none(), "{:?}", inventory.diagnostic);
+        assert_eq!(
+            inventory.locks,
+            [
+                PathBuf::from("Cargo.lock"),
+                PathBuf::from("nested/Cargo.lock")
+            ]
+        );
     }
 }
 
@@ -987,10 +1258,31 @@ mod subprocess_contract_tests {
             let dir = tempfile::tempdir().unwrap();
             let bin = stub(dir.path(), &emit(raw, exit));
             let (mut runs, mut findings) = (vec![], vec![]);
-            run_cargo_audit_with_bin(dir.path(), &bin, &mut runs, &mut findings).await;
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("nested")).unwrap();
+            std::fs::write(root.join("nested/Cargo.lock"), "").unwrap();
+            let reader = crate::remediation::CanonicalReadRoot::open(&root).unwrap();
+            run_cargo_audit_with_bin(
+                &reader,
+                Path::new("nested/Cargo.lock"),
+                &bin,
+                Duration::from_secs(5),
+                &mut runs,
+                &mut findings,
+            )
+            .await;
             assert_eq!(findings.len(), count, "{raw} / {exit}");
             assert_eq!(runs_failed(&runs), failed, "{raw} / {exit}: {runs:?}");
             assert_eq!(runs[0].findings_count, count);
+            assert!(
+                findings
+                    .iter()
+                    .all(|finding| finding.file == "nested/Cargo.lock")
+            );
+            assert_eq!(
+                runs[0].unparsed_files.contains(&"nested/Cargo.lock".into()),
+                failed
+            );
             assert!(
                 findings
                     .iter()

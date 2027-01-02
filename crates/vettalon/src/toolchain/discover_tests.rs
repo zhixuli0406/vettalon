@@ -571,3 +571,70 @@ fn malformed_plugin_records_share_one_diagnostic_and_consume_inventory_quota() {
         assert_eq!(d.out.incomplete, expected);
     }
 }
+
+#[test]
+fn project_rule_discovery_reports_depth_and_entry_caps() {
+    let f = fake();
+    let deep = (0..17).fold(f.project.clone(), |path, _| path.join("leaf"));
+    write(&deep.join("AGENTS.md"), "Outside the depth budget.");
+    write(&f.project.join("target/AGENTS.md"), "Generated content.");
+    write(&f.project.join("nested/.git"), "gitdir: somewhere");
+    write(&f.project.join("nested/AGENTS.md"), "Separate repository.");
+    write(
+        &f.project.join("src/AGENTS.override.md"),
+        "Project conventions.",
+    );
+    let discovery = run(&f, &[Agent::Shared], &[Scope::Project]);
+    assert_eq!(
+        ids(&discovery),
+        ["shared:rules:project:src/AGENTS.override.md"]
+    );
+    assert!(
+        discovery
+            .incomplete
+            .iter()
+            .any(|reason| reason.starts_with("depth_limit_reached:"))
+    );
+
+    let selection = Selection {
+        home: f.home.clone(),
+        project: f.project.clone(),
+        agents: vec![Agent::Shared],
+        scopes: vec![Scope::Project],
+    };
+    let display = PathDisplay::new(&f.home);
+    let mut discoverer = Discoverer::new(
+        &selection,
+        1024 * 1024,
+        &display,
+        Budget::with_entry_limits(1, 1000, 1000),
+    );
+    discoverer.control_plane(&f.home, &f.project, false);
+    assert!(
+        discoverer
+            .out
+            .incomplete
+            .iter()
+            .any(|reason| reason.starts_with("limit_reached:"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_rule_discovery_rejects_directory_and_external_file_links() {
+    let f = fake();
+    let outside = f.home.join("elsewhere");
+    write(&outside.join("AGENTS.md"), "Outside project.");
+    std::os::unix::fs::symlink(&outside, f.project.join("external")).unwrap();
+    let src = f.project.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::os::unix::fs::symlink(outside.join("AGENTS.md"), src.join("AGENTS.md")).unwrap();
+    let discovery = run(&f, &[Agent::Shared], &[Scope::Project]);
+    assert!(discovery.items.is_empty());
+    assert!(
+        discovery
+            .incomplete
+            .iter()
+            .any(|reason| reason.starts_with("symlink_outside_trusted_roots:"))
+    );
+}

@@ -124,6 +124,8 @@ fn all_agents_discover_documented_paths_and_filter_by_agent() {
         ("gemini", "user", ".gemini/GEMINI.md"),
         ("shared", "project", "AGENTS.md"),
         ("shared", "project", "AGENTS.override.md"),
+        ("shared", "project", "components/AGENTS.md"),
+        ("shared", "project", "components/child/AGENTS.override.md"),
     ];
     for (_, scope, path) in rules {
         f.put(scope, path, "Follow the project conventions.");
@@ -148,6 +150,12 @@ fn all_agents_discover_documented_paths_and_filter_by_agent() {
         ("cursor", "user", ".cursor/hooks.json", "{}"),
         ("cursor", "user", ".cursor/permissions.json", "{}"),
         ("vscode", "project", ".vscode/tasks.json", "{}"),
+        (
+            "vscode",
+            "project",
+            ".vscode/launch.json",
+            "{ // local debug settings\n \"configurations\": [],\n}",
+        ),
         ("gemini", "project", ".gemini/settings.json", "{}"),
         ("gemini", "user", ".gemini/settings.json", "{}"),
     ];

@@ -88,9 +88,14 @@ fn map_severity(advisory: &Advisory) -> Severity {
     }
 }
 
-/// Parse `cargo audit --json` output. Malformed top-level JSON is an `Err`;
-/// missing/inconsistent vulnerability fields are errors, never a clean scan.
-pub fn parse(raw: &str) -> Result<Vec<Finding>, String> {
+#[cfg(test)]
+fn parse(raw: &str) -> Result<Vec<Finding>, String> {
+    parse_at(raw, "Cargo.lock")
+}
+
+/// Parse `cargo audit --json` and associate its findings with a lockfile.
+/// Malformed or inconsistent output is an error.
+pub(super) fn parse_at(raw: &str, lockfile: &str) -> Result<Vec<Finding>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("cargo-audit returned empty stdout".to_string());
@@ -141,13 +146,6 @@ pub fn parse(raw: &str) -> Result<Vec<Finding>, String> {
                 .to_string(),
                 recorded_at: chrono::Utc::now().to_rfc3339(),
             }];
-            // Dependency findings have no line number — the "location" is
-            // the resolved package, not a code line.
-            let file = if package.name.is_empty() {
-                "Cargo.lock".to_string()
-            } else {
-                format!("Cargo.lock ({} {})", package.name, package.version)
-            };
             // CVE Record Format ids only (4–19 digit sequence); the local
             // advisory database is not a published-record check, so these
             // stay `unverified` in the report.
@@ -178,7 +176,7 @@ pub fn parse(raw: &str) -> Result<Vec<Finding>, String> {
                 FindingKind::DependencyVulnerability,
                 severity,
                 title,
-                file,
+                lockfile,
                 None,
                 &snippet,
                 advisory.id,
@@ -237,7 +235,7 @@ mod tests {
         assert_eq!(f.severity, Severity::High); // has cvss
         assert_eq!(f.rule_id, "RUSTSEC-2021-0001");
         assert!(f.title.contains("Use-after-free"));
-        assert!(f.file.contains("somepkg"));
+        assert_eq!(f.file, "Cargo.lock");
         assert!(f.line.is_none());
         assert_eq!(
             f.cve,
@@ -254,6 +252,18 @@ mod tests {
         let cvss = f.cvss.as_ref().expect("source-supplied vector is scored");
         assert_eq!(cvss.base_score, 9.8);
         assert_eq!(cvss.cvss_version, "3.1");
+    }
+
+    #[test]
+    fn findings_keep_the_lockfile_location_and_distinct_ids() {
+        let root = parse(FIXTURE).unwrap().pop().unwrap();
+        let nested = parse_at(FIXTURE, "modules/tool/Cargo.lock")
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(nested.file, "modules/tool/Cargo.lock");
+        assert_ne!(root.id, nested.id);
+        assert_eq!(root.package, nested.package);
     }
 
     #[test]

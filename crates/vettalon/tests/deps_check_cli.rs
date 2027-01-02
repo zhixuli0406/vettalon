@@ -139,6 +139,152 @@ import('computed-' + suffix);
 }
 
 #[test]
+fn nearest_node_manifest_defines_each_source_boundary() {
+    for rooted in [false, true] {
+        let p = Project::new();
+        if rooted {
+            p.write(
+                "package.json",
+                r#"{"dependencies":{"fixture-root-only":"^1"}}"#,
+            );
+        }
+        p.write(
+            "modules/unit/package.json",
+            r#"{"name":"@fixture/unit","devDependencies":{"fixture-dev":"^1"},"peerDependencies":{"fixture-peer":"^1"},"optionalDependencies":{"fixture-opt":"^1"}}"#,
+        );
+        p.write(
+            "modules/sibling/package.json",
+            r#"{"name":"fixture-sibling"}"#,
+        );
+        p.write(
+            "modules/unit/src/main.ts",
+            "import '@fixture/unit/feature';
+import 'fixture-dev';
+import 'fixture-peer';
+import 'fixture-opt';
+import 'fixture-transitive';
+import 'fixture-root-only';
+import 'fixture-sibling';
+",
+        );
+        p.write(
+            "modules/unit/package-lock.json",
+            r#"{"packages":{"node_modules/fixture-transitive":{"version":"1.0.0"}}}"#,
+        );
+        p.write("modules/unit/bad/package.json", "{");
+        p.write(
+            "modules/unit/bad/source.js",
+            "import 'fixture-unreadable';
+",
+        );
+        #[cfg(unix)]
+        {
+            p.write(
+                "modules/unit/linked/source.js",
+                "import 'fixture-linked';\n",
+            );
+            std::os::unix::fs::symlink(
+                "../package.json",
+                p.root.join("modules/unit/linked/package.json"),
+            )
+            .unwrap();
+        }
+        let report = p.json();
+        let facts: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding["rule"], "DC003");
+                assert_eq!(finding["path"], "modules/unit/src/main.ts");
+                finding["name"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            ["fixture-transitive", "fixture-root-only", "fixture-sibling"]
+        );
+        assert!(
+            report["incomplete_reasons"]
+                .to_string()
+                .contains("manifest_unreadable:modules/unit/bad/package.json")
+        );
+    }
+}
+
+#[test]
+fn file_limit_preserves_the_nearest_manifest_boundary() {
+    let p = Project::new();
+    p.write("package.json", "{}");
+    p.write(
+        "child/z.js",
+        "require('fixture-direct'); require('fixture-transitive');",
+    );
+    p.write(
+        "child/package.json",
+        r#"{"dependencies":{"fixture-direct":"1.0.0"}}"#,
+    );
+
+    let limited = p.run(&["--max-files", "2", "--format", "json", "--fail-on", "none"]);
+    let limited: Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert!(
+        limited["incomplete_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "file_limit")
+    );
+    assert!(
+        limited["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["rule"] != "DC003")
+    );
+
+    let complete = p.json();
+    let ghosts: Vec<_> = complete["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["rule"] == "DC003")
+        .map(|finding| finding["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ghosts, ["fixture-transitive"]);
+}
+
+#[test]
+fn file_limit_preserves_parent_manifest_when_child_has_no_manifest() {
+    let p = Project::new();
+    p.write("package.json", "{}");
+    p.write("src/z.js", "require('fixture-retained');");
+    p.write("src/a.js", "require('fixture-omitted');");
+
+    let limited = p.run(&["--max-files", "2", "--format", "json", "--fail-on", "none"]);
+    let report: Value = serde_json::from_slice(&limited.stdout).unwrap();
+    let reasons = report["incomplete_reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|reason| reason == "file_limit"));
+    assert!(
+        reasons
+            .iter()
+            .all(|reason| !reason.as_str().unwrap().starts_with("manifest_unreadable"))
+    );
+    let ghosts: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["rule"] == "DC003")
+        .map(|finding| {
+            (
+                finding["path"].as_str().unwrap(),
+                finding["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(ghosts, [("src/z.js", "fixture-retained")]);
+}
+
+#[test]
 fn python_and_cargo_manifests_use_real_lines() {
     let p = Project::new();
     p.index("crates.io", "crates_io.json", "fixture-crate");
